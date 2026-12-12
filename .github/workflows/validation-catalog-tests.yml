@@ -95,6 +95,7 @@ on:
       - rustfs-kms-test.sh
       - rustfs-security-test.sh
       - rustfs-table-test.sh
+      - scripts/table_catalog_credential_errors.py
       - rustfs-upgrade-test.sh
       - scripts/validation_topology.py
       - test_source_procedure_catalog.py
@@ -196,6 +197,7 @@ on:
       - rustfs-kms-test.sh
       - rustfs-security-test.sh
       - rustfs-table-test.sh
+      - scripts/table_catalog_credential_errors.py
       - rustfs-upgrade-test.sh
       - scripts/validation_topology.py
       - test_source_procedure_catalog.py
