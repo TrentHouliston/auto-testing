@@ -656,6 +656,7 @@ In addition to the shell cluster harnesses, zero-dependency Python 3.12 standalo
 | `scripts/ft_degraded_probes.py` | Quorum health, ENOSPC readiness, degraded drive-loss startup, EC:1 rejoin, parity upgrade, and degraded CopyObject (`FT-HEALTH-01..FT-COPY-DEGRADED-01`) | `test_ft_degraded_probes.py` |
 | `scripts/security_hardening_regressions.py` | WORM/Object Lock (`WORM-201..206`), IAM/STS/OIDC/presign/ReDoS (`SEC-201..218`), and KMS (`KMS-610..612`) contracts | `test_security_hardening_regressions.py` |
 | `scripts/storage_enterprise_regressions.py` | Quota v2 & raw movement (`STOR-138..140`), S3 Tables/Vectors (`TBL-108..112`), Notifications/Audit (`EVT-109..112`, `AUD-108`), and Replication (`SITE-107..109`, `REP-112..113`) | `test_storage_enterprise_regressions.py` |
+| `scripts/replica_delete_marker_redelivery.py` | Re-delivered replica delete-marker creation keeps the marker, and a marker purge still removes it (`REP-114`); also run by `./rustfs-replication-test.sh --suite bucket` against the target site | `test_replica_delete_marker_redelivery.py` |
 | `scripts/memory_rss_ratchet_probe.py` | Multi-round list/PUT/DeleteObjects/5-way UploadPart RSS ceiling and idle-recovery verifier | `test_memory_rss_ratchet_probe.py` |
 | `scripts/s3_select_regressions.py` | S3 Select JSON LINES compatibility and bounded SQL/CSV/Parquet resource guards (`SEL-101..104`) | `test_s3_select_regressions.py` |
 | `scripts/metrics_contract_probe.py` | Prometheus millisecond duration histogram buckets and offline server gauge recovery (`MET-101..102`) | `test_metrics_contract_probe.py` |
@@ -671,6 +672,7 @@ python3 -B -m unittest -v \
   test_ft_degraded_probes.py \
   test_security_hardening_regressions.py \
   test_storage_enterprise_regressions.py \
+  test_replica_delete_marker_redelivery.py \
   test_memory_rss_ratchet_probe.py \
   test_s3_select_regressions.py \
   test_metrics_contract_probe.py \
