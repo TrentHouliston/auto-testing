@@ -523,6 +523,8 @@ with exact endpoint mountpoints. The default subdirectory layout keeps the
 same mount relationship as #3283. Each run records its layout and bypass flags;
 a control run has its own result and evidence directory.
 
+Use `--drives-per-node 1 --zero-heal-task-timeout` or the corresponding workflow inputs to run `node-replacement-xfs-admin-deadline` on a candidate that includes the fix for rustfs/rustfs#10282. This case uses exact XFS endpoint mountpoints so RustFS can admit the automatic replacement. A manually requested heal must hit its generic deadline, and the automatic replacement must reach a verified completion for that exact slot. The existing physical and S3 checks then prove that the replacement rebuilt the acknowledged content.
+
 Artifacts include PUT acknowledgments, health responses, independent system
 metadata and object-shard results, stopped physical archives, service logs,
 filesystem identities and `result.json`. An unrepaired replacement retains a
