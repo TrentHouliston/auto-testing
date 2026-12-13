@@ -1228,6 +1228,10 @@ run_all_site_tests() {
 test_site101() {
   local body
   local valid_sites='.enabled == true and (.sites | length == 2) and ([.sites[].deploymentID | strings | select(length > 0)] | unique | length == 2)'
+  # Every site must carry the name the add request gave it, in its own view and
+  # in its peer's. The site that receives the request used to keep a name
+  # inferred from its endpoint host, so the configured name addressed nothing.
+  local named_sites='.name == $own and ([.sites[].name] | sort) == ([$n1, $n2] | sort)'
   [ "${API_ENDPOINT%/}" != "${SITE2_ENDPOINT%/}" ] || { echo "site replication requires different endpoints"; return 1; }
   # The add request must reach a node directly (not the LB): the server
   # derives the local site's endpoint from the request Host header, and with
@@ -1244,11 +1248,15 @@ test_site101() {
   [ "$(signed_code)" = "200" ] || { echo "site-replication/info HTTP $(signed_code): ${body}"; return 1; }
   printf '%s' "${body}" | jq -e "${valid_sites}" >/dev/null 2>&1 \
     || { echo "site info does not show 2 distinct enabled deployments: ${body}"; return 1; }
+  printf '%s' "${body}" | jq -e --arg own "${SITE1_NAME}" --arg n1 "${SITE1_NAME}" --arg n2 "${SITE2_NAME}" "${named_sites}" >/dev/null 2>&1 \
+    || { echo "site info does not name the sites ${SITE1_NAME} and ${SITE2_NAME} as the add request did: ${body}"; return 1; }
   # The peer entry must be visible from site2 as well.
   body="$(site2_admin_api GET "/rustfs/admin/v3/site-replication/info")"
   [ "$(signed_code)" = "200" ] || { echo "site2 info HTTP $(signed_code): ${body}"; return 1; }
   printf '%s' "${body}" | jq -e "${valid_sites}" >/dev/null 2>&1 \
     || { echo "site2 does not show 2 distinct enabled deployments: ${body}"; return 1; }
+  printf '%s' "${body}" | jq -e --arg own "${SITE2_NAME}" --arg n1 "${SITE1_NAME}" --arg n2 "${SITE2_NAME}" "${named_sites}" >/dev/null 2>&1 \
+    || { echo "site2 info does not name the sites ${SITE1_NAME} and ${SITE2_NAME} as the add request did: ${body}"; return 1; }
 }
 
 # admin_wait_user <admin_api_fn> <desc> <access_key> — poll the admin
