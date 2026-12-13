@@ -11,7 +11,7 @@
     "docs/validation-migration-map.md": "b8dd536df1f1e14324f27bbe61cb3ea796aeb3f7220876c36a828e9d80a9dffc",
     "rustfs-kms-test.sh": "8b4f9febc42a14a2b7bdf6b52c2c550eebd4c86b8ff3ff02b06fcfcd3ce42f23",
     "rustfs-s3-compat-test.sh": "17e8110e7d99e98d7672dc0e5a7baa930f41b43140e24d4234693e716cb8acac",
-    "rustfs-security-test.sh": "5de4fb67fb5587b0595cd8120364e955af8bb0210a82c9e068794408b7f99ae6",
+    "rustfs-security-test.sh": "326c0408dee5db00444c9a12d60b1e419eb917fa05b2937580f53466a3b17a2a",
     "rustfs-storage-test.sh": "54198003fea8b4576234cfb07d036557ee30f8db899e3cdb8c48dd08e88e9987",
     "rustfs-table-test.sh": "ecb34565f806db269600c6bd11601f82a7471d4b5163a4f13aabd9cfa03a12e1",
     "rustfs-tier-test.sh": "f8cb20297fb47659d951fa156b59859fbb4764d158f695fb3ec18492bd2d0276",
