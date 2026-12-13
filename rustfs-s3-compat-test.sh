@@ -332,6 +332,27 @@ topology_nodes() {
   esac
 }
 
+# The node probe waits for object admission; liveness only checks the listener.
+# Native restarts also require systemd to report every test node active.
+wait_for_s3_readiness() {
+  local deadline=$((SECONDS + SERVICE_TIMEOUT)) active node code
+  while (( SECONDS < deadline )); do
+    active=1
+    for node in "$@"; do
+      ssh "${SSH_OPTS[@]}" "${SSH_USER}@${node}" "systemctl is-active --quiet ${RUSTFS_SERVICE}" 2>/dev/null || active=0
+    done
+    if [ "${active}" -eq 1 ] &&
+      code="$(curl --noproxy '*' -s --max-time 5 -o /dev/null -w '%{http_code}' "${ENDPOINT}/minio/health/ready")" &&
+      [ "${code}" = "200" ]; then
+      log "S3 endpoint ready: ${ENDPOINT}"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "S3 endpoint ${ENDPOINT} was not ready within ${SERVICE_TIMEOUT}s" >&2
+  return 1
+}
+
 env_setup() {
   local topo="$1" nodes_str nodes=() url script
   resolve_topology "${topo}"
@@ -378,19 +399,10 @@ EOF
   start_and_wait_nodes "${nodes[@]}"
 
   if [ "${DRY_RUN}" -eq 0 ]; then
-    # Wait for the S3 endpoint to answer.
-    local waited=0
-    while [ "${waited}" -lt "${SERVICE_TIMEOUT}" ]; do
-      if curl -fsS --max-time 5 "${ENDPOINT}/minio/health/live" >/dev/null 2>&1; then
-        log "S3 endpoint ready: ${ENDPOINT}"; break
-      fi
-      sleep 5; waited=$((waited+5))
-    done
-    [ "${waited}" -lt "${SERVICE_TIMEOUT}" ] || die "S3 endpoint ${ENDPOINT} not ready"
+    wait_for_s3_readiness || die "S3 endpoint ${ENDPOINT} not ready"
 
     # rc alias (named "local" to match the backlog #2024 table) and AWS env.
-    # Retry briefly after /minio/health/live returns 200 to absorb the fresh-format
-    # credential initialization window (5xx Service error).
+    # Retry credential initialization after the node readiness probe succeeds.
     local rc_attempts="${RC_ALIAS_RETRIES:-24}" rc_delay="${RC_ALIAS_RETRY_DELAY:-5}" rc_try=1
     while :; do
       if rc alias set local "${ENDPOINT}" "${ACCESS_KEY}" "${SECRET_KEY}" >/dev/null 2>&1; then
@@ -445,34 +457,19 @@ set_server_domains() {
     fi
     printf '${SUDO} systemctl restart %s\n' "${RUSTFS_SERVICE}"
   } | run_remote_all_of "${nodes[@]}" || { echo "failed to set RUSTFS_SERVER_DOMAINS"; return 1; }
-  # The overlap crash (#7042) kills the process within ~1s of start, long
-  # before systemd gives up, so poll for real readiness, not just "active".
-  local waited=0 node
-  sleep 3
-  while [ "${waited}" -lt "${SERVICE_TIMEOUT}" ]; do
-    local ready=1
-    for node in "${nodes[@]}"; do
-      ssh "${SSH_OPTS[@]}" "${SSH_USER}@${node}" "systemctl is-active --quiet ${RUSTFS_SERVICE}" 2>/dev/null || ready=0
-    done
-    if [ "${ready}" -eq 1 ] && curl -fsS --max-time 5 "${ENDPOINT}/minio/health/live" >/dev/null 2>&1; then
-      log "endpoint ready with RUSTFS_SERVER_DOMAINS='${domains}'"
-      return 0
-    fi
-    sleep 5; waited=$((waited+5))
-  done
-  echo "endpoint not ready after RUSTFS_SERVER_DOMAINS='${domains}' restart (waited ${waited}s)"
-  return 1
+  wait_for_s3_readiness "${nodes[@]}"
 }
 
-# Restart all nodes in the active topology and wait for live readiness without
+# Restart all nodes in the active topology and wait for S3 readiness without
 # mutating on-disk bucket data. Operators running outside systemd/SSH can supply
 # S3C_RESTART_HOOK to override the restart mechanism.
 restart_topology_nodes() {
   if [ -n "${S3C_RESTART_HOOK:-}" ]; then
     sh -c "${S3C_RESTART_HOOK}" || { echo "S3C_RESTART_HOOK failed"; return 1; }
-    return 0
+    wait_for_s3_readiness
+    return $?
   fi
-  local nodes=() waited=0 node
+  local nodes=()
   read -r -a nodes <<<"$(topology_nodes "${CURRENT_TOPOLOGY}")"
   log "restarting ${RUSTFS_SERVICE} on ${nodes[*]}"
   {
@@ -480,20 +477,7 @@ restart_topology_nodes() {
     printf 'SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo -n"\n'
     printf '${SUDO} systemctl restart %s\n' "${RUSTFS_SERVICE}"
   } | run_remote_all_of "${nodes[@]}" || { echo "failed to restart ${RUSTFS_SERVICE}"; return 1; }
-  sleep 3
-  while [ "${waited}" -lt "${SERVICE_TIMEOUT}" ]; do
-    local ready=1
-    for node in "${nodes[@]}"; do
-      ssh "${SSH_OPTS[@]}" "${SSH_USER}@${node}" "systemctl is-active --quiet ${RUSTFS_SERVICE}" 2>/dev/null || ready=0
-    done
-    if [ "${ready}" -eq 1 ] && curl -fsS --max-time 5 "${ENDPOINT}/minio/health/live" >/dev/null 2>&1; then
-      log "endpoint ready after restart"
-      return 0
-    fi
-    sleep 5; waited=$((waited+5))
-  done
-  echo "endpoint not ready after restart (waited ${waited}s)"
-  return 1
+  wait_for_s3_readiness "${nodes[@]}"
 }
 
 # Like s3_signed_curl but sends a virtual-hosted-style Host header (<bucket>
@@ -1090,7 +1074,7 @@ test_s3c1309() { bulk_delete_regression S3C-1309; }
 test_s3c1310() { bulk_delete_regression S3C-1310; }
 test_s3c1311() { bulk_delete_regression S3C-1311; }
 
-# Standalone wire-level S3 compatibility regressions (S3C-1408..S3C-1420).
+# Standalone wire-level S3 compatibility regressions (S3C-1408..S3C-1424).
 # Invoked via --suite regressions or --cases S3C-1408,... without altering the
 # default catalogued case list checked by test_validation_s3_compatibility.py.
 S3_COMPAT_REGRESSION_ENTRIES=(
@@ -1107,6 +1091,10 @@ S3_COMPAT_REGRESSION_ENTRIES=(
   "S3C-1418:LargeXlMetaOver16MiBListing:test_s3c1418"
   "S3C-1419:KilledMultipartAbortable:test_s3c1419"
   "S3C-1420:EmptyAndInvalidRangeReturns416:test_s3c1420"
+  "S3C-1421:ZeroByteSuffixRange416:test_s3c1421"
+  "S3C-1422:SseCChecksumMpuAndCrossPartRange:test_s3c1422"
+  "S3C-1423:BatchDeleteUnorderedDuplicateIdempotent:test_s3c1423"
+  "S3C-1424:ListObjectsV2FoldedPrefixStartAfter:test_s3c1424"
 )
 
 s3_compat_regression_case() {
@@ -1127,6 +1115,10 @@ test_s3c1417() { s3_compat_regression_case S3C-1417; }
 test_s3c1418() { s3_compat_regression_case S3C-1418; }
 test_s3c1419() { s3_compat_regression_case S3C-1419; }
 test_s3c1420() { s3_compat_regression_case S3C-1420; }
+test_s3c1421() { s3_compat_regression_case S3C-1421; }
+test_s3c1422() { s3_compat_regression_case S3C-1422; }
+test_s3c1423() { s3_compat_regression_case S3C-1423; }
+test_s3c1424() { s3_compat_regression_case S3C-1424; }
 
 run_s3_regression_cases() {
   local entry cid cname fn
@@ -1246,7 +1238,7 @@ run_all_tests() {
   run_test S3C-1405 "CreateBucketUnderLoad"  test_s3c1405
   run_test S3C-1406 "BucketDeletableAfterEmpty" test_s3c1406
   run_test S3C-1407 "VersionOnlyBucketNotEmpty" test_s3c1407
-  run_test S3C-1408 "UnsupportedBucketConfigDelete" test_s3c1408
+  run_test S3C-1420 "BucketConfigurationDelete" test_s3c1420
   run_test SNW-101 "BasicTarExtract"         test_snw101
   run_test SNW-102 "PrefixNormalization"     test_snw102
   run_test SNW-103 "IgnoreDirs"              test_snw103
@@ -1259,6 +1251,19 @@ run_all_tests() {
   run_test SNW-112 "ExtractVersioning"       test_snw112
   run_test SNW-114 "ResponseAndChecksum"     test_snw114
 }
+
+# Check both case lists before selecting tests or setting up a topology.
+validate_case_registry() (
+  local ids=" " handlers=" "
+  run_test() {
+    [[ "${ids}" != *" $1 "* ]] || die "duplicate S3 case ID: $1"
+    [[ "${handlers}" != *" $3 "* ]] || die "duplicate S3 case handler: $3 ($1)"
+    ids+="$1 "
+    handlers+="$3 "
+  }
+  run_all_tests
+  run_s3_regression_cases
+)
 
 # Keep the validation fixture together so CRUD, ETag, metadata, and errors
 # describe the same object rather than separate S3C-* fixtures.
@@ -1437,27 +1442,31 @@ test_s3c1407() {
   [ "${case_rc}" -eq 0 ] && [ "${cleanup_rc}" -eq 0 ]
 }
 
-test_s3c1408() (
-  local bucket status subresource root marker configuration replacement
-  local xml="${TEST_TMP}/s3c1408-config.xml" payload="${TEST_TMP}/s3c1408-object"
-  bucket="s3c1408-$(openssl rand -hex 8)" || exit 1
+test_s3c1420() (
+  local bucket status subresource root marker configuration replacement delete_status attempt attempts
+  local response="${TEST_TMP}/curl.out"
+  local xml="${TEST_TMP}/s3c1420-config.xml" payload="${TEST_TMP}/s3c1420-object"
+  bucket="s3c1420-$(openssl rand -hex 8)" || exit 1
   status="$(s3_signed_curl PUT "/${bucket}")" || exit 1
   [ "${status}" = 200 ] || { echo "fixture bucket creation returned HTTP ${status}"; exit 1; }
   trap 's3_signed_curl DELETE "/${bucket}/fixture" >/dev/null; s3_signed_curl DELETE "/${bucket}" >/dev/null' EXIT
 
-  printf 'objects must survive refused configuration operations\n' > "${payload}" || exit 1
+  printf 'objects must survive bucket configuration operations\n' > "${payload}" || exit 1
   status="$(s3_signed_curl PUT "/${bucket}/fixture" --data "${payload}")" || exit 1
   [ "${status}" = 200 ] || { echo "fixture object upload returned HTTP ${status}"; exit 1; }
 
   for subresource in notification logging requestPayment accelerate; do
     replacement=''
+    delete_status=501
     case "${subresource}" in
       notification)
+        delete_status=204
         root=NotificationConfiguration
         marker='<EventBridgeConfiguration'
         configuration='<EventBridgeConfiguration/>'
         ;;
       logging)
+        delete_status=204
         root=BucketLoggingStatus
         marker='<LoggingEnabled'
         configuration="<LoggingEnabled><TargetBucket>${bucket}</TargetBucket><TargetPrefix>access/</TargetPrefix></LoggingEnabled>"
@@ -1479,31 +1488,70 @@ test_s3c1408() (
     status="$(s3_signed_curl PUT "/${bucket}?${subresource}" -H 'Content-Type: application/xml' --data "${xml}")" || exit 1
     [ "${status}" = 200 ] || { echo "configure ${subresource} returned HTTP ${status}"; exit 1; }
 
-    status="$(s3_signed_curl DELETE "/${bucket}?${subresource}")" || exit 1
-    if [ "${status}" != 501 ] || ! grep -Fq '<Code>NotImplemented</Code>' "${TEST_TMP}/curl.out"; then
-      echo "unsupported ${subresource} operation returned HTTP ${status}, expected 501 NotImplemented"
+    status="$(s3_signed_curl GET "/${bucket}?${subresource}")" || exit 1
+    if [ "${status}" != 200 ] || ! grep -Eq "<${root}([[:space:]/>])" "${response}" \
+      || ! grep -Fq "${marker}" "${response}"; then
+      echo "expected configured ${root} before DELETE ${subresource}, got HTTP ${status}"
       exit 1
     fi
-    status="$(s3_signed_curl GET "/${bucket}?${subresource}")" || exit 1
-    if [ "${status}" != 200 ] || ! grep -Fq "${marker}" "${TEST_TMP}/curl.out"; then
-      echo "${subresource} configuration did not survive the refusal"
-      exit 1
+
+    attempts=1
+    if [ "${delete_status}" = 204 ]; then
+      attempts=2
+    fi
+    for ((attempt=1; attempt<=attempts; attempt++)); do
+      status="$(s3_signed_curl DELETE "/${bucket}?${subresource}")" || exit 1
+      if [ "${status}" != "${delete_status}" ]; then
+        echo "DELETE ${subresource} attempt ${attempt} returned HTTP ${status}, expected ${delete_status}"
+        exit 1
+      fi
+      if [ "${delete_status}" = 204 ]; then
+        [ ! -s "${response}" ] || { echo "DELETE ${subresource} attempt ${attempt} returned a body"; exit 1; }
+      elif ! grep -Fq '<Code>NotImplemented</Code>' "${response}"; then
+        echo "incorrect refusal for ${subresource}"
+        exit 1
+      fi
+
+      status="$(s3_signed_curl GET "/${bucket}?${subresource}")" || exit 1
+      if [ "${status}" != 200 ] || ! grep -Eq "<${root}([[:space:]/>])" "${response}"; then
+        echo "expected a ${root} response after DELETE ${subresource} attempt ${attempt}, got HTTP ${status}"
+        exit 1
+      fi
+      if [ "${delete_status}" = 204 ]; then
+        if grep -Fq "${marker}" "${response}"; then
+          echo "${subresource} configuration remained after DELETE attempt ${attempt}"
+          exit 1
+        fi
+      elif ! grep -Fq "${marker}" "${response}"; then
+        echo "${subresource} configuration did not survive the refusal"
+        exit 1
+      fi
+    done
+    if [ "${delete_status}" = 204 ]; then
+      status="$(s3_signed_curl PUT "/${bucket}?${subresource}" -H 'Content-Type: application/xml' --data "${xml}")" || exit 1
+      [ "${status}" = 200 ] || { echo "restore ${subresource} for PUT reset returned HTTP ${status}"; exit 1; }
+      status="$(s3_signed_curl GET "/${bucket}?${subresource}")" || exit 1
+      if [ "${status}" != 200 ] || ! grep -Eq "<${root}([[:space:]/>])" "${response}" \
+        || ! grep -Fq "${marker}" "${response}"; then
+        echo "expected restored ${root} before PUT reset ${subresource}, got HTTP ${status}"
+        exit 1
+      fi
     fi
 
     printf '<%s>%s</%s>' "${root}" "${replacement}" "${root}" > "${xml}" || exit 1
     status="$(s3_signed_curl PUT "/${bucket}?${subresource}" -H 'Content-Type: application/xml' --data "${xml}")" || exit 1
     [ "${status}" = 200 ] || { echo "reset ${subresource} returned HTTP ${status}"; exit 1; }
     status="$(s3_signed_curl GET "/${bucket}?${subresource}")" || exit 1
-    if [ "${status}" != 200 ] || ! grep -Fq "<${root}" "${TEST_TMP}/curl.out" \
-      || grep -Fq "${marker}" "${TEST_TMP}/curl.out" \
-      || { [ -n "${replacement}" ] && ! grep -Fq "${replacement}" "${TEST_TMP}/curl.out"; }; then
+    if [ "${status}" != 200 ] || ! grep -Eq "<${root}([[:space:]/>])" "${response}" \
+      || grep -Fq "${marker}" "${response}" \
+      || { [ -n "${replacement}" ] && ! grep -Fq "${replacement}" "${response}"; }; then
       echo "${subresource} configuration was not reset by PUT"
       exit 1
     fi
   done
 
   status="$(s3_signed_curl GET "/${bucket}/fixture")" || exit 1
-  if [ "${status}" != 200 ] || ! cmp -s "${payload}" "${TEST_TMP}/curl.out"; then
+  if [ "${status}" != 200 ] || ! cmp -s "${payload}" "${response}"; then
     echo "configuration operations changed object bytes"
     exit 1
   fi
@@ -1512,6 +1560,13 @@ test_s3c1408() (
   status="$(s3_signed_curl DELETE "/${bucket}")" || exit 1
   [ "${status}" = 204 ] || { echo "ordinary bucket deletion returned HTTP ${status}"; exit 1; }
   trap - EXIT
+  for subresource in notification logging; do
+    status="$(s3_signed_curl DELETE "/${bucket}?${subresource}")" || exit 1
+    if [ "${status}" != 404 ] || ! grep -Fq '<Code>NoSuchBucket</Code>' "${response}"; then
+      echo "delete ${subresource} on the removed fixture bucket did not return 404 NoSuchBucket"
+      exit 1
+    fi
+  done
 )
 
 test_s3c104() {
@@ -4037,7 +4092,7 @@ Usage: rustfs-s3-compat-test.sh [options]
 Options:
   --all-topologies           Run all three topologies in order
   --topology NAME            single-single | single-multi | multi-multi (repeatable)
-  --suite NAME               Run a focused subset: worm (S3C-602..605) or regressions (S3C-1408..1419)
+  --suite NAME               Run a focused subset: worm (S3C-602..605) or regressions (S3C-1408..1419,1421..1424)
   --cases ID[,ID...]         Run only these case ids (repeatable flag; commas or repeats)
   --version VER              RustFS release tag to test (default 1.0.0-rc.4-preview.1)
   --package-url URL          Direct .deb URL (overrides --version)
@@ -4087,7 +4142,7 @@ main() {
         suite_set=1
         case "$1" in
           worm|object-lock) append_selected_cases "S3C-602,S3C-603,S3C-604,S3C-605" ;;
-          regressions) append_selected_cases "S3C-1408,S3C-1409,S3C-1410,S3C-1411,S3C-1412,S3C-1413,S3C-1414,S3C-1415,S3C-1416,S3C-1417,S3C-1418,S3C-1419,S3C-1420" ;;
+          regressions) append_selected_cases "S3C-1408,S3C-1409,S3C-1410,S3C-1411,S3C-1412,S3C-1413,S3C-1414,S3C-1415,S3C-1416,S3C-1417,S3C-1418,S3C-1419,S3C-1420,S3C-1421,S3C-1422,S3C-1423,S3C-1424" ;;
           *) die "unknown suite: $1 (supported: worm, regressions)" ;;
         esac
         shift
@@ -4179,6 +4234,7 @@ main() {
     fi
   fi
   [ "${#SELECTED_TOPOLOGIES[@]}" -gt 0 ] || die "no topology selected (--all-topologies / --topology)"
+  validate_case_registry || return 1
   # aws may be installed under a user-local bin not present in the default PATH.
   local _p
   for _p in /root/.local/bin /home/*/.local/bin /usr/local/bin; do
