@@ -772,6 +772,7 @@ run_all_bucket_tests() {
   run_test REP-110 "DeleteReplicatedEndState"           test_rep110
   run_test REP-111 "ExistingObjectsLateVersioning"      test_rep111
   run_test REP-113 "ExistingObjectResyncReportsRefusedVersion" test_rep113
+  run_test REP-115 "RejectedDeleteMarkerResync"         test_rep115
   run_test REP-116 "ExpiredRetentionStopsAutomaticRetry" test_rep116
   run_test REP-117 "ResyncOutlivesWalkBudget"           test_rep117
   run_test REP-114 "ReplicaDeleteMarkerRedelivery"      test_rep114
@@ -888,28 +889,144 @@ test_rep104() {
   rm_bucket_force site2 rep104-dst
 }
 
+# Restrict one temporary target user to the case bucket. The source signs
+# replication requests as this user. Setup, verification and cleanup use the
+# site administrator except for the explicit permission probe.
+marker_iam_request() {
+  local method="$1" path="$2" query="$3" payload="${4:-}"
+  site2_admin_api "${method}" "/rustfs/admin/v3/${path}" "${query}" "${payload}" >/dev/null || return 1
+  case "$(signed_code)" in
+    200|204) return 0 ;;
+    *) echo "${path} HTTP $(signed_code)" >&2; return 1 ;;
+  esac
+}
+
+with_marker_target() (
+  local name="$1" deny="$2" check="$3" user secret policy binding document arn
+  local attached=0 created=0 added=0 configured=0
+  user="repl$(openssl rand -hex 7)" || return 1
+  local src="${name}-${user}-src" dst="${name}-${user}-dst"
+  secret="$(openssl rand -hex 20)" || return 1
+  policy="${user}-policy"
+  binding="$(jq -nc --arg p "${policy}" --arg u "${user}" '{policies:[$p], user:$u}')" || return 1
+  document="$(jq -nc --arg bucket "arn:aws:s3:::${dst}" --arg deny "${deny}" '{
+    Version:"2012-10-17", Statement:[
+      {Effect:"Allow", Action:["s3:*"], Resource:[$bucket, ($bucket+"/*")]},
+      {Effect:"Deny", Action:[$deny], Resource:[($bucket+"/*")]}
+    ]}')" || return 1
+
+  cleanup_marker_target() {
+    local result=$?
+    # Once the assertions have finished, allow cleanup of pending copies in
+    # this disposable bucket before removing its target and credentials.
+    if [ "${configured}" = 1 ]; then
+      marker_iam_request PUT add-canned-policy "name=${policy}" \
+        "$(jq -c 'del(.Statement[1])' <<<"${document}")" || result=1
+    fi
+    rm_bucket_force main "${src}"
+    rm_bucket_force site2 "${dst}"
+    if bucket_exists main "${src}" || bucket_exists site2 "${dst}"; then
+      echo "marker test bucket still exists after cleanup"
+      result=1
+    fi
+    if [ "${attached}" = 1 ]; then
+      marker_iam_request POST idp/builtin/policy/detach "" "${binding}" || result=1
+    fi
+    if [ "${created}" = 1 ]; then
+      marker_iam_request DELETE remove-user "accessKey=${user}" || result=1
+    fi
+    if [ "${added}" = 1 ]; then
+      marker_iam_request DELETE remove-canned-policy "name=${policy}" || result=1
+    fi
+    exit "${result}"
+  }
+  trap cleanup_marker_target EXIT
+  new_versioned_bucket main "${src}" || return 1
+  new_versioned_bucket site2 "${dst}" || return 1
+  marker_iam_request PUT add-canned-policy "name=${policy}" "${document}" || return 1
+  added=1
+  marker_iam_request PUT add-user "accessKey=${user}" "{\"secretKey\":\"${secret}\",\"status\":\"enabled\"}" || return 1
+  created=1
+  marker_iam_request POST idp/builtin/policy/attach "" "${binding}" || return 1
+  attached=1
+  arn="$(register_replication_target "${src}" "${dst}" "${user}" "${secret}")" || return 1
+  put_replication_rule "${src}" "${arn}" Enabled || return 1
+  configured=1
+  "${check}" "${src}" "${dst}" "${arn}" "${user}" "${secret}"
+)
+
 test_rep105() {
-  new_versioned_bucket main rep105-src || return 1
-  new_versioned_bucket site2 rep105-dst || return 1
-  local arn
-  arn="$(register_replication_target rep105-src rep105-dst)" \
-    || { rm_bucket_force main rep105-src; rm_bucket_force site2 rep105-dst; return 1; }
-  put_replication_rule rep105-src "${arn}" "Enabled" \
-    || { rm_bucket_force main rep105-src; rm_bucket_force site2 rep105-dst; return 1; }
+  with_marker_target rep105 s3:DeleteObjectVersion check_restricted_marker
+}
+
+# rustfs/rustfs#10297: a replica may create a marker but cannot purge data.
+check_restricted_marker() {
+  local src="$1" dst="$2" user="$4" secret="$5" version marker
   make_test_file "${TEST_TMP}/rep105-v" 128
-  aws_run s3api put-object --bucket "rep105-src" --key m.txt --body "${TEST_TMP}/rep105-v"
-  assert_aws_ok "put-object m.txt" \
-    || { rm_bucket_force main rep105-src; rm_bucket_force site2 rep105-dst; return 1; }
-  aws_wait_ep "${SITE2_ENDPOINT}" "initial object on target" \
-    s3api head-object --bucket rep105-dst --key m.txt \
-    || { rm_bucket_force main rep105-src; rm_bucket_force site2 rep105-dst; return 1; }
-  aws_run s3api delete-object --bucket "rep105-src" --key m.txt
-  assert_aws_ok "delete-object m.txt" \
-    || { rm_bucket_force main rep105-src; rm_bucket_force site2 rep105-dst; return 1; }
-  wait_for_delete_marker "${SITE2_ENDPOINT}" "delete marker replicated" rep105-dst m.txt \
-    || { rm_bucket_force main rep105-src; rm_bucket_force site2 rep105-dst; return 1; }
-  rm_bucket_force main rep105-src
-  rm_bucket_force site2 rep105-dst
+  aws_run_node1 s3api put-object --bucket "${src}" --key m.txt --body "${TEST_TMP}/rep105-v"
+  assert_aws_ok "put-object m.txt" || return 1
+  version="$(jq -er '.VersionId | select(. and . != "null")' <<<"${AWS_OUT}")" || return 1
+  aws_wait_ep "${SITE2_ENDPOINT}" "initial version on target" \
+    s3api head-object --bucket "${dst}" --key m.txt --version-id "${version}" || return 1
+
+  AWS_ACCESS_KEY_ID="${user}" AWS_SECRET_ACCESS_KEY="${secret}" \
+    aws_run_site2 s3api delete-object --bucket "${dst}" --key m.txt --version-id "${version}" || true
+  [ "${AWS_CODE}" -ne 0 ] && [[ "${AWS_OUT}" == *AccessDenied* ]] \
+    || { echo "replication user must be denied permanent deletion"; return 1; }
+
+  aws_run_node1 s3api delete-object --bucket "${src}" --key m.txt
+  assert_aws_ok "delete-object m.txt" || return 1
+  marker="$(jq -er 'select(.DeleteMarker == true) | .VersionId | select(. and . != "null")' <<<"${AWS_OUT}")" || return 1
+  wait_for_delete_marker "${SITE2_ENDPOINT}" "delete marker replicated" "${dst}" m.txt || return 1
+  aws_run_site2 s3api list-object-versions --bucket "${dst}" --prefix m.txt
+  assert_aws_ok "list target versions" || return 1
+  jq -e --arg id "${marker}" '[.DeleteMarkers[]? | select(.Key == "m.txt" and .IsLatest)] | map(.VersionId) == [$id]' \
+    <<<"${AWS_OUT}" >/dev/null || { echo "unexpected target marker"; return 1; }
+  aws_run_site2 s3api get-object --bucket "${dst}" --key m.txt --version-id "${version}" "${TEST_TMP}/rep105-read"
+  assert_aws_ok "read preserved data version" || return 1
+  cmp "${TEST_TMP}/rep105-v" "${TEST_TMP}/rep105-read" || return 1
+}
+
+test_rep115() {
+  with_marker_target rep112 s3:ReplicateDelete check_rejected_marker_resync
+}
+
+# rustfs/rustfs#10298: the source has one marker and no data versions.
+# A target-only version stays visible when the marker is refused.
+check_rejected_marker_resync() {
+  local src="$1" dst="$2" arn="$3" body id state entry deadline
+  local endpoint="http://$(endpoint_host_prefix)1:9000"
+  make_test_file "${TEST_TMP}/rep112-v" 128
+  aws_run_site2 s3api put-object --bucket "${dst}" --key m.txt --body "${TEST_TMP}/rep112-v"
+  assert_aws_ok "seed visible target object" || return 1
+  aws_run_node1 s3api delete-object --bucket "${src}" --key m.txt
+  assert_aws_ok "create source marker" || return 1
+  jq -e '.DeleteMarker == true and (.VersionId | strings | length > 0)' <<<"${AWS_OUT}" >/dev/null || return 1
+
+  body="$(signed_request "${endpoint}" PUT "/${src}" replication-reset)" || return 1
+  [ "$(signed_code)" = 200 ] || { echo "replication-reset HTTP $(signed_code)"; return 1; }
+  id="$(jq -er --arg arn "${arn}" '.target[] | select(.arn == $arn) | .resetid | strings | select(length > 0)' <<<"${body}")" || return 1
+  deadline=$((SECONDS + CONVERGE_TIMEOUT))
+  while [ "${SECONDS}" -lt "${deadline}" ]; do
+    body="$(signed_request "${endpoint}" GET "/${src}" replication-reset-status)" || return 1
+    [ "$(signed_code)" = 200 ] || { echo "replication-reset-status HTTP $(signed_code)"; return 1; }
+    entry="$(jq -c --arg arn "${arn}" --arg id "${id}" '.target[]? | select(.arn == $arn and .resetid == $id)' <<<"${body}")" || return 1
+    state="$(jq -r '.resyncStatus' <<<"${entry}")" || return 1
+    case "${state}" in
+      Failed)
+        jq -e '.failedReplicationCount == 1 and .replicationCount == 0' <<<"${entry}" >/dev/null \
+          || { echo "unexpected marker counts: ${entry}"; return 1; }
+        aws_run_site2 s3api list-object-versions --bucket "${dst}" --prefix m.txt
+        assert_aws_ok "check rejected marker" || return 1
+        jq -e '([.DeleteMarkers[]?] | length) == 0 and ([.Versions[]? | select(.Key == "m.txt" and .IsLatest)] | length) == 1' \
+          <<<"${AWS_OUT}" >/dev/null || { echo "target data must remain visible without a marker"; return 1; }
+        return 0 ;;
+      Completed|Canceled) echo "missing marker accepted or resync canceled: ${entry}"; return 1 ;;
+    esac
+    sleep "${CONVERGE_INTERVAL}"
+  done
+  echo "timeout waiting for failed marker resync ${id}: ${body}"
+  return 1
 }
 
 test_rep106() {

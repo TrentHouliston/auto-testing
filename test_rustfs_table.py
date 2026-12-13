@@ -46,6 +46,64 @@ signed_rest GET /iceberg/v1/config
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "204")
 
+    def test_warehouse_head_requires_all_peers_and_bounds_correlated_reads(self):
+        def event(method, uri, request_id="probe", status=200):
+            return json.dumps({"request_id": request_id, "event": "http_request_completed",
+                               "method": method, "uri": uri, "status_code": status}) + "\n"
+
+        rpc = "http://peer:9000/node_service.NodeService/ReadVersion"
+        batch = "http://peer:9000/node_service.NodeService/BatchReadVersion"
+        unrelated = (event("POST", rpc, "probe-other") + event("POST", batch, "probe-other")
+                     + event("POST", batch, status=503)
+                     + event("POST", "/node_service.NodeService/ReadVersionExtra"))
+        script = r'''
+source ./rustfs-table-test.sh
+NODES=(ingress a b c)
+remote_root() { sed "s|/var/log/rustfs/|$LOGS/$1/|g" | bash; }
+check_warehouse_read_versions probe
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            for node in ("ingress", "a", "b", "c"):
+                (Path(tmp) / node).mkdir()
+            (Path(tmp) / "ingress/rustfs.log").write_text(event("HEAD", "/bucket/tables/id/data/probe"))
+            scenarios = [
+                ((40, 40, 40), (8, 8, 8), True),
+                ((41, 40, 40), (8, 8, 8), False),  # combined budget
+                ((30, 30, 30), (0, 0, 0), False),  # unary-only regression
+                ((30, 30, 30), (16, 16, 16), False),  # nested checks
+                ((30, 30, 30), (7, 9, 8), False),  # wrong per-peer distribution
+                ((30, 30, 0), (8, 8, 0), False),
+            ]
+            for counts, batches, passed in scenarios:
+                with self.subTest(counts=counts, batches=batches):
+                    for node, count, batched in zip(("a", "b", "c"), counts, batches):
+                        (Path(tmp) / node / "rustfs.log").write_text(
+                            unrelated + event("POST", rpc) * count + event("POST", batch) * batched
+                        )
+                    result = subprocess.run(["bash", "-c", script], cwd=ROOT, capture_output=True, text=True,
+                                            timeout=10, env={**os.environ, "LOGS": tmp})
+                    self.assertEqual(result.returncode == 0, passed, result.stdout + result.stderr)
+                    if batches == (8, 8, 8):
+                        self.assertIn(f"ReadVersion={sum(counts)} BatchReadVersion=24 limit=144", result.stdout)
+                    else:
+                        self.assertIn("incomplete warehouse HEAD evidence", result.stdout)
+
+    def test_warehouse_head_removes_probe_if_warmup_fails(self):
+        script = r'''
+source ./rustfs-table-test.sh
+bucket=table-test
+signed_rest() {
+  echo "$1 $2" >&2
+  case "$1" in PUT) echo 200 ;; HEAD) echo 403 ;; DELETE) echo 204 ;; esac
+}
+check_warehouse_head s3://table-test/tables/id/
+'''
+        result = subprocess.run(["bash", "-c", script], cwd=ROOT, capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stderr.splitlines(), [
+            f"{method} /table-test/tables/id/data/read-version-probe" for method in ("PUT", "HEAD", "DELETE")
+        ])
+
     def test_dry_run_performs_no_remote_or_bucket_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
