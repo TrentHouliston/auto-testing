@@ -145,6 +145,10 @@ Run `python3 scripts/s3_veeam_sosapi_capacity.py --rustfs-bin /absolute/path/to/
 
 Run `python3 -B -m unittest test_s3_veeam_sosapi_capacity.py` to check the response assertions without a RustFS process.
 
+## Capacity after peer inventory expires
+
+Run `scripts/validation_capacity/degraded_capacity.sh <locally available Linux RustFS candidate image>` with Docker Compose, Bash, curl with SigV4 support, OpenSSL, and jq. The `admin.degraded-capacity` case starts a disposable four-node EC 12+4 cluster, captures the healthy usable total, stops one peer, and waits for its four inventory records to report missing capacity. A degraded S3 PUT must still succeed and return the exact bytes on GET. The admin API must continue reporting the same usable total with cached provenance and mark used/free capacity partial. After the peer rejoins, both capacity values must report live provenance and the returning node must serve the acknowledged payload. The runner retains response evidence and removes its cluster. [Reported capacity drop](https://github.com/rustfs/rustfs/issues/10270).
+
 ## S3 request ID parity
 
 Run `python3 scripts/s3_request_id_parity.py --rustfs-bin /absolute/path/to/rustfs` with Python 3.10+ and boto3. The case checks the two request ID headers on a successful GET and a missing object, the ID in the error XML, and the matching HTTP completion event for each request.
