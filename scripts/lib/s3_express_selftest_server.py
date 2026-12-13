@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 import datetime
 import email.utils
 import hashlib
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import re
 import secrets
@@ -22,7 +23,15 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 
 from scripts.lib import s3_express as s3x
-from scripts.lib.s3_sigv4 import parse_query_pairs, xml_find_all, xml_find_text
+from scripts.lib.s3_sigv4 import (
+    UNSIGNED_PAYLOAD,
+    canonical_query_string,
+    hmac_sha256,
+    parse_query_pairs,
+    sha256_hex,
+    xml_find_all,
+    xml_find_text,
+)
 
 
 @dataclass
@@ -103,6 +112,11 @@ class _SessionState:
     revoked: bool = False
 
 
+class _HighBacklogThreadingHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 128
+    daemon_threads = True
+
+
 class ExpressLoopbackServer:
     """Thread-safe in-process S3 Express + S3 Control + General S3 simulator."""
 
@@ -136,8 +150,7 @@ class ExpressLoopbackServer:
         self.revocation_epoch = 0
         self.request_log: list[dict[str, str]] = []
 
-        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), self._make_handler())
-        self._httpd.daemon_threads = True
+        self._httpd = _HighBacklogThreadingHTTPServer(("127.0.0.1", 0), self._make_handler())
         self.port = int(self._httpd.server_address[1])
         self.endpoint = f"http://127.0.0.1:{self.port}"
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
@@ -173,12 +186,121 @@ class ExpressLoopbackServer:
             for sess in self.sessions.values():
                 sess.revoked = True
 
-    def _parse_auth(self, headers: Any) -> tuple[str | None, str | None, str | None]:
+    def seed_legacy_general_bucket(self, name: str) -> None:
+        """Pre-seed a legacy general-purpose bucket (e.g., pre-upgrade --x-s3 bucket)."""
+        with self.lock:
+            self.gen_buckets.setdefault(name, {})
+
+    def _parse_sigv4_header(self, headers: Any) -> dict[str, str] | None:
         auth = headers.get("Authorization", "")
-        m = re.search(r"Credential=([^/]+)/\d{8}/([^/]+)/([^/]+)/aws4_request", auth)
+        m = re.match(
+            r"^\s*AWS4-HMAC-SHA256\s+"
+            r"Credential=([^/]+)/(\d{8})/([^/]+)/([^/]+)/aws4_request\s*,\s*"
+            r"SignedHeaders=([^,]+)\s*,\s*"
+            r"Signature=([0-9a-fA-F]{64})\s*$",
+            auth,
+        )
         if not m:
-            return None, None, None
-        return m.group(1), m.group(2), m.group(3)
+            return None
+        return {
+            "access_key": m.group(1),
+            "date_stamp": m.group(2),
+            "region": m.group(3),
+            "service": m.group(4),
+            "signed_headers": m.group(5).strip(),
+            "signature": m.group(6).lower(),
+        }
+
+    def _verify_sigv4_hmac(
+        self,
+        method: str,
+        wire_path: str,
+        raw_query: str,
+        headers: Any,
+        body: bytes,
+        sig_info: dict[str, str],
+        secret_key: str,
+    ) -> bool:
+        amz_date = headers.get("x-amz-date", "")
+        if not amz_date:
+            return False
+        signed_keys = [k.strip().lower() for k in sig_info["signed_headers"].split(";") if k.strip()]
+        canonical_lines: list[str] = []
+        for k in signed_keys:
+            vals = headers.get_all(k) or []
+            norm = ",".join(" ".join(v.split()) for v in vals)
+            canonical_lines.append(f"{k}:{norm}\n")
+        canonical_headers = "".join(canonical_lines)
+        canonical_query = canonical_query_string(parse_query_pairs(raw_query))
+        payload_hash = headers.get("x-amz-content-sha256")
+        if payload_hash is None:
+            payload_hash = sha256_hex(body)
+        elif payload_hash != UNSIGNED_PAYLOAD and not payload_hash.startswith("STREAMING-"):
+            if not hmac.compare_digest(payload_hash.lower(), sha256_hex(body)):
+                return False
+        canonical_req = "\n".join(
+            [
+                method.upper(),
+                wire_path or "/",
+                canonical_query,
+                canonical_headers,
+                ";".join(signed_keys),
+                payload_hash,
+            ]
+        )
+        scope = f"{sig_info['date_stamp']}/{sig_info['region']}/{sig_info['service']}/aws4_request"
+        string_to_sign = "\n".join(
+            [
+                "AWS4-HMAC-SHA256",
+                amz_date,
+                scope,
+                sha256_hex(canonical_req.encode("utf-8")),
+            ]
+        )
+        k_date = hmac_sha256(("AWS4" + secret_key).encode("utf-8"), sig_info["date_stamp"])
+        k_region = hmac_sha256(k_date, sig_info["region"])
+        k_service = hmac_sha256(k_region, sig_info["service"])
+        k_signing = hmac_sha256(k_service, "aws4_request")
+        expected = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected, sig_info["signature"])
+
+    def _verify_presigned_hmac(
+        self,
+        method: str,
+        wire_path: str,
+        qpairs: list[tuple[str, str]],
+        host: str,
+        secret_key: str,
+    ) -> bool:
+        qmap = dict(qpairs)
+        provided_sig = qmap.get("X-Amz-Signature", "").lower()
+        cred = qmap.get("X-Amz-Credential", "")
+        amz_date = qmap.get("X-Amz-Date", "")
+        parts = cred.split("/")
+        if len(parts) != 5 or not provided_sig or not amz_date:
+            return False
+        _ak, date_stamp, region, service, term = parts
+        if term != "aws4_request":
+            return False
+        unsigned_pairs = [(k, v) for k, v in qpairs if k != "X-Amz-Signature"]
+        canonical_req = "\n".join(
+            [
+                method.upper(),
+                wire_path or "/",
+                canonical_query_string(unsigned_pairs),
+                f"host:{host}\n",
+                "host",
+                UNSIGNED_PAYLOAD,
+            ]
+        )
+        scope = f"{date_stamp}/{region}/{service}/aws4_request"
+        sts = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope, sha256_hex(canonical_req.encode("utf-8"))])
+        k_date = hmac_sha256(("AWS4" + secret_key).encode("utf-8"), date_stamp)
+        k_region = hmac_sha256(k_date, region)
+        k_service = hmac_sha256(k_region, service)
+        k_signing = hmac_sha256(k_service, "aws4_request")
+        expected = hmac.new(k_signing, sts.encode("utf-8"), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected, provided_sig)
 
     def _make_handler(self) -> type[BaseHTTPRequestHandler]:
         srv = self
@@ -232,33 +354,123 @@ class ExpressLoopbackServer:
                     return "zonal", {"target": m.group(1), "az_id": m.group(2), "region": m.group(3)}
                 return "general", {"host": bare}
 
-            def _auth_iam(self) -> tuple[str | None, str | None]:
-                ak, _req_region, req_svc = srv._parse_auth(self.headers)
-                if not ak:
-                    self._send_error(403, "AccessDenied", "Missing Authorization")
+            def _auth_iam(self, body: bytes = b"") -> tuple[str | None, str | None]:
+                split = urllib.parse.urlsplit(self.path)
+                wire_path = split.path or "/"
+                qpairs = parse_query_pairs(split.query)
+                qmap = dict(qpairs)
+                if qmap.get("X-Amz-Algorithm") == "AWS4-HMAC-SHA256":
+                    cred = qmap.get("X-Amz-Credential", "")
+                    parts = cred.split("/")
+                    ak = parts[0] if len(parts) == 5 else ""
+                    svc = parts[3] if len(parts) == 5 else ""
+                    user = srv.users.get(ak)
+                    if not user or not user["enabled"]:
+                        self._send_error(403, "InvalidAccessKeyId", "Principal disabled or unknown")
+                        return None, None
+                    if not srv._verify_presigned_hmac(
+                        self.command, wire_path, qpairs, self.headers.get("Host", ""), user["secret"]
+                    ):
+                        self._send_error(403, "SignatureDoesNotMatch", "Presigned signature mismatch")
+                        return None, None
+                    return ak, svc
+
+                sig_info = srv._parse_sigv4_header(self.headers)
+                if not sig_info:
+                    self._send_error(403, "AccessDenied", "Missing or malformed AWS SigV4 Authorization")
                     return None, None
+                ak = sig_info["access_key"]
                 user = srv.users.get(ak)
                 if not user or not user["enabled"]:
                     self._send_error(403, "InvalidAccessKeyId", "Principal disabled or unknown")
                     return None, None
-                return ak, req_svc
+                if not srv._verify_sigv4_hmac(
+                    self.command, wire_path, split.query, self.headers, body, sig_info, user["secret"]
+                ):
+                    self._send_error(403, "SignatureDoesNotMatch", "SigV4 HMAC-SHA256 verification failed")
+                    return None, None
+                return ak, sig_info["service"]
+
+            def _check_ap_scope_permission(self, ap: _AccessPoint, op_name: str) -> bool:
+                if not ap.scope_permissions:
+                    return True
+                perms = set(ap.scope_permissions)
+                required_map: dict[str, set[str]] = {
+                    "PutObject": {"PutObject"},
+                    "CreateMultipartUpload": {"PutObject"},
+                    "UploadPart": {"PutObject"},
+                    "CompleteMultipartUpload": {"PutObject"},
+                    "AbortMultipartUpload": {"PutObject", "AbortMultipartUpload"},
+                    "CopyObject": {"PutObject"},
+                    "UploadPartCopy": {"PutObject"},
+                    "GetObject": {"GetObject"},
+                    "HeadObject": {"GetObject"},
+                    "GetObjectAttributes": {"GetObject"},
+                    "DeleteObject": {"DeleteObject"},
+                    "DeleteObjects": {"DeleteObject"},
+                    "ListObjectsV2": {"ListBucket"},
+                    "ListMultipartUploads": {"ListBucketMultipartUploads", "ListBucket"},
+                    "ListParts": {"ListBucketMultipartUploads", "ListBucket", "GetObject"},
+                }
+                req = required_map.get(op_name)
+                if req is None:
+                    return True
+                if not (perms & req):
+                    self._send_error(403, "AccessDenied", f"{op_name} denied by access point scope permissions")
+                    return False
+                return True
 
             def _auth_zonal_session_or_iam(
                 self,
                 bucket: _DirBucket,
                 op_name: str,
                 ap: _AccessPoint | None = None,
+                body: bytes = b"",
             ) -> tuple[bool, _SessionState | None, str | None]:
-                sess_tok = self.headers.get("x-amz-s3session-token")
-                sts_tok = self.headers.get("x-amz-security-token")
-                if sess_tok and sts_tok:
+                all_sess_hdrs = self.headers.get_all("x-amz-s3session-token") or []
+                if len(all_sess_hdrs) > 1:
+                    self._send_error(400, "InvalidArgument", "Duplicate x-amz-s3session-token header is not allowed")
+                    return False, None, None
+                split = urllib.parse.urlsplit(self.path)
+                qpairs = parse_query_pairs(split.query)
+                qmap = dict(qpairs)
+                hdr_tok = all_sess_hdrs[0] if all_sess_hdrs else None
+                qry_tok = qmap.get("X-Amz-S3session-Token")
+                if hdr_tok is not None and qry_tok is not None:
+                    self._send_error(400, "InvalidArgument", "Conflicting x-amz-s3session-token in header and query")
+                    return False, None, None
+                sess_tok = hdr_tok if hdr_tok is not None else qry_tok
+                sts_tok = self.headers.get("x-amz-security-token") or qmap.get("X-Amz-Security-Token")
+                if sess_tok is not None and sts_tok is not None:
                     self._send_error(400, "InvalidArgument", "Conflicting session token headers")
                     return False, None, None
+
                 if sess_tok is not None:
+                    if not sess_tok.strip():
+                        self._send_error(400, "InvalidArgument", "Empty x-amz-s3session-token")
+                        return False, None, None
                     sess = srv.sessions.get(sess_tok)
                     if not sess or sess.revoked or time.time() > sess.expires_at:
                         self._send_error(403, "ExpiredToken", "Invalid or expired Express session token")
                         return False, None, None
+                    # Cryptographically verify SigV4 HMAC against session SecretAccessKey!
+                    wire_path = split.path or "/"
+                    if qry_tok is not None and qmap.get("X-Amz-Algorithm") == "AWS4-HMAC-SHA256":
+                        if not srv._verify_presigned_hmac(
+                            self.command, wire_path, qpairs, self.headers.get("Host", ""), sess.secret_access_key
+                        ):
+                            self._send_error(403, "SignatureDoesNotMatch", "Express presigned signature mismatch")
+                            return False, None, None
+                    else:
+                        sig_info = srv._parse_sigv4_header(self.headers)
+                        if not sig_info or sig_info["access_key"] != sess.access_key_id:
+                            self._send_error(403, "InvalidAccessKeyId", "Session AccessKeyId mismatch")
+                            return False, None, None
+                        if not srv._verify_sigv4_hmac(
+                            self.command, wire_path, split.query, self.headers, body, sig_info, sess.secret_access_key
+                        ):
+                            self._send_error(403, "SignatureDoesNotMatch", "Express session HMAC mismatch")
+                            return False, None, None
                     parent = srv.users.get(sess.parent_user)
                     if not parent or not parent["enabled"]:
                         self._send_error(403, "InvalidAccessKeyId", "Parent principal disabled")
@@ -266,20 +478,28 @@ class ExpressLoopbackServer:
                     if sess.bucket_name != bucket.name or sess.bucket_instance_id != bucket.instance_id:
                         self._send_error(403, "AccessDenied", "Session bound to another bucket instance")
                         return False, None, None
-                    if ap is not None and sess.ap_instance_id != ap.ap_instance_id:
-                        self._send_error(403, "AccessDenied", "Session bound to another access point instance")
+                    if ap is not None:
+                        if sess.ap_instance_id != ap.ap_instance_id:
+                            self._send_error(403, "AccessDenied", "Session bound to another access point instance")
+                            return False, None, None
+                    elif sess.ap_instance_id is not None:
+                        self._send_error(403, "AccessDenied", "Access point session token cannot target backing bucket directly")
                         return False, None, None
                     if sess.mode == "ReadOnly" and op_name not in s3x.READONLY_SESSION_OPS:
                         self._send_error(403, "AccessDenied", f"{op_name} denied for ReadOnly session")
                         return False, None, None
+                    if ap is not None and not self._check_ap_scope_permission(ap, op_name):
+                        return False, None, None
                     return True, sess, sess.parent_user
 
                 # Fallback IAM-only auth (for IAM-authenticated zonal ops or session-disabled SDKs)
-                ak, _ = self._auth_iam()
+                ak, _ = self._auth_iam(body)
                 if not ak:
                     return False, None, None
                 if srv.users[ak]["role"] == "readonly" and op_name not in s3x.READONLY_SESSION_OPS and op_name != "HeadBucket":
                     self._send_error(403, "AccessDenied", "ReadOnly principal cannot write")
+                    return False, None, None
+                if ap is not None and not self._check_ap_scope_permission(ap, op_name):
                     return False, None, None
                 return True, None, ak
 
@@ -312,7 +532,12 @@ class ExpressLoopbackServer:
                 body: bytes,
                 info: dict[str, str],
             ) -> None:
-                ak, _req_svc = self._auth_iam()
+                if self.headers.get("x-amz-s3session-token") is not None:
+                    self._send_error(
+                        403, "AccessDenied", "S3 Express zonal session tokens are not accepted on regional control endpoints"
+                    )
+                    return
+                ak, _req_svc = self._auth_iam(body)
                 if not ak:
                     return
                 if path.startswith("/v20180820/"):
@@ -751,7 +976,7 @@ class ExpressLoopbackServer:
 
                 # HeadBucket (IAM auth)
                 if path == "/" and self.command == "HEAD" and not qmap:
-                    ak, _ = self._auth_iam()
+                    ak, _ = self._auth_iam(body)
                     if not ak:
                         return
                     self._send(
@@ -768,7 +993,7 @@ class ExpressLoopbackServer:
 
                 # CreateSession (IAM auth)
                 if path == "/" and self.command == "GET" and "session" in qmap:
-                    ak, _ = self._auth_iam()
+                    ak, _ = self._auth_iam(body)
                     if not ak:
                         return
                     req_mode = self.headers.get("x-amz-create-session-mode")
@@ -795,9 +1020,9 @@ class ExpressLoopbackServer:
                         return
                     exp_ts = time.time() + 300.0
                     exp_iso = datetime.datetime.fromtimestamp(exp_ts, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                    tok = "EXPTOK-" + secrets.token_urlsafe(24)
+                    tok = "v1." + secrets.token_urlsafe(32)
                     sess = _SessionState(
-                        access_key_id="ASIA" + secrets.token_hex(8).upper(),
+                        access_key_id="ASIAX" + secrets.token_hex(10).upper(),
                         secret_access_key="EXPSK-" + secrets.token_urlsafe(24),
                         session_token=tok,
                         bucket_name=b.name,
@@ -864,9 +1089,14 @@ class ExpressLoopbackServer:
                             content_keys = all_keys
                         max_keys = int(qmap.get("max-keys", "1000"))
                         start = int(qmap.get("continuation-token", "0"))
-                        page_keys = content_keys[start : start + max_keys]
-                        is_trunc = (start + max_keys) < len(content_keys)
-                        next_tok = str(start + max_keys) if is_trunc else ""
+                        if max_keys <= 0:
+                            page_keys = []
+                            is_trunc = False
+                            next_tok = ""
+                        else:
+                            page_keys = content_keys[start : start + max_keys]
+                            is_trunc = (start + max_keys) < len(content_keys)
+                            next_tok = str(start + max_keys) if is_trunc else ""
                         parts = [
                             f'<ListBucketResult xmlns="{s3x.S3_XMLNS}"><Name>{b.name}</Name>',
                             f"<KeyCount>{len(page_keys)}</KeyCount><IsTruncated>{'true' if is_trunc else 'false'}</IsTruncated>",
@@ -898,7 +1128,7 @@ class ExpressLoopbackServer:
                         return
 
                     if self.command == "POST" and "delete" in qmap:
-                        ok, _, _ = self._auth_zonal_session_or_iam(b, "DeleteObjects", ap)
+                        ok, _, _ = self._auth_zonal_session_or_iam(b, "DeleteObjects", ap, body)
                         if not ok:
                             return
                         try:
@@ -913,8 +1143,8 @@ class ExpressLoopbackServer:
                             return
                         for o in objs:
                             k = xml_find_text(o, "Key")
-                            if k is None or k == "" or k.strip() == "":
-                                self._send_error(400, "UserKeyMustBeSpecified", "Blank object key rejected")
+                            if k is None or k == "":
+                                self._send_error(400, "UserKeyMustBeSpecified", "Empty object key rejected")
                                 return
                         del_xml: list[str] = []
                         err_xml: list[str] = []
@@ -932,8 +1162,11 @@ class ExpressLoopbackServer:
                                         del_xml.append(f"<Deleted><Key>{s3x._xml_escape(k)}</Key></Deleted>")
                                 continue
                             failed = False
-                            if cond_etag is not None and cond_etag.strip('"') != cur.etag.strip('"'):
-                                failed = True
+                            if cond_etag is not None:
+                                norm_cond = cond_etag[1:-1] if len(cond_etag) >= 2 and cond_etag[0] == '"' and cond_etag[-1] == '"' else cond_etag
+                                norm_cur = cur.etag[1:-1] if len(cur.etag) >= 2 and cur.etag[0] == '"' and cur.etag[-1] == '"' else cur.etag
+                                if not norm_cond or norm_cond != norm_cur:
+                                    failed = True
                             if cond_size is not None and int(cond_size) != len(cur.data):
                                 failed = True
                             if cond_mtime is not None:
@@ -975,11 +1208,13 @@ class ExpressLoopbackServer:
                     if ap is not None:
                         self._send_error(403, "AccessDenied", "RenameObject is not permitted through an access point")
                         return
-                    ok, _, _ = self._auth_zonal_session_or_iam(b, "RenameObject", ap)
+                    ok, _, _ = self._auth_zonal_session_or_iam(b, "RenameObject", ap, body)
                     if not ok:
                         return
                     src_raw = self.headers.get("x-amz-rename-source", "")
-                    src_key = urllib.parse.unquote(src_raw).lstrip("/")
+                    # Strip at most one leading protocol slash; NEVER strip `<bucket>/` prefixes!
+                    without_leading = src_raw[1:] if src_raw.startswith("/") else src_raw
+                    src_key = urllib.parse.unquote(without_leading)
                     if not src_key or src_key.endswith("/") or key.endswith("/"):
                         self._send_error(400, "InvalidArgument", "Trailing slash or empty key invalid for RenameObject")
                         return
@@ -1075,7 +1310,7 @@ class ExpressLoopbackServer:
                     pnum = int(qmap["partNumber"])
                     is_copy = "x-amz-copy-source" in self.headers
                     op_name = "UploadPartCopy" if is_copy else "UploadPart"
-                    ok, _, _ = self._auth_zonal_session_or_iam(b, op_name, ap)
+                    ok, _, _ = self._auth_zonal_session_or_iam(b, op_name, ap, body)
                     if not ok:
                         return
                     mpu = b.mpus.get(uid)
@@ -1116,7 +1351,7 @@ class ExpressLoopbackServer:
 
                 # CompleteMultipartUpload
                 if self.command == "POST" and "uploadId" in qmap:
-                    ok, _, _ = self._auth_zonal_session_or_iam(b, "CompleteMultipartUpload", ap)
+                    ok, _, _ = self._auth_zonal_session_or_iam(b, "CompleteMultipartUpload", ap, body)
                     if not ok:
                         return
                     uid = qmap["uploadId"]
@@ -1134,10 +1369,17 @@ class ExpressLoopbackServer:
                         self._send_error(400, "InvalidPartOrder", "Directory bucket MPU parts must be contiguous 1..N")
                         return
                     assembled = bytearray()
-                    for pn, et in req_parts:
+                    for idx, (pn, et) in enumerate(req_parts):
                         stored = mpu.parts.get(pn)
                         if not stored or stored[0].strip('"') != et:
                             self._send_error(400, "InvalidPart", f"Part {pn} missing or ETag mismatch")
+                            return
+                        if idx < len(req_parts) - 1 and len(stored[1]) < s3x.MIN_MPU_NON_FINAL_PART_BYTES:
+                            self._send_error(
+                                400,
+                                "EntityTooSmall",
+                                "Your proposed upload is smaller than the minimum allowed size (5 MiB)",
+                            )
                             return
                         assembled.extend(stored[1])
                     decl_size = self.headers.get("x-amz-mp-object-size")
@@ -1181,7 +1423,14 @@ class ExpressLoopbackServer:
 
                 # CopyObject (directory destination)
                 if self.command == "PUT" and "x-amz-copy-source" in self.headers:
-                    ok, _, _ = self._auth_zonal_session_or_iam(b, "CopyObject", ap)
+                    if self.headers.get("x-amz-s3session-token") is not None:
+                        self._send_error(
+                            403,
+                            "AccessDenied",
+                            "CopyObject requires caller IAM credentials; single-bucket S3 Express session tokens are not accepted",
+                        )
+                        return
+                    ok, _, _ = self._auth_zonal_session_or_iam(b, "CopyObject", ap, body)
                     if not ok:
                         return
                     src_data = self._resolve_copy_source(self.headers["x-amz-copy-source"])
@@ -1206,7 +1455,7 @@ class ExpressLoopbackServer:
 
                 # PutObject / AppendObject
                 if self.command == "PUT":
-                    ok, sess, _ = self._auth_zonal_session_or_iam(b, "PutObject", ap)
+                    ok, sess, _ = self._auth_zonal_session_or_iam(b, "PutObject", ap, body)
                     if not ok:
                         return
                     if ap and ap.scope_permissions and "PutObject" not in ap.scope_permissions:
@@ -1343,7 +1592,7 @@ class ExpressLoopbackServer:
                 # GetObject / HeadObject
                 if self.command in ("GET", "HEAD"):
                     op_name = "HeadObject" if self.command == "HEAD" else "GetObject"
-                    ok, _, _ = self._auth_zonal_session_or_iam(b, op_name, ap)
+                    ok, _, _ = self._auth_zonal_session_or_iam(b, op_name, ap, body)
                     if not ok:
                         return
                     if ap and ap.scope_permissions and "GetObject" not in ap.scope_permissions and op_name == "GetObject":
@@ -1442,7 +1691,7 @@ class ExpressLoopbackServer:
                 body: bytes,
             ) -> None:
                 del qpairs, qmap
-                ak, _ = self._auth_iam()
+                ak, _ = self._auth_iam(body)
                 if not ak:
                     return
                 if path == "/WriteGetObjectResponse":
@@ -1460,6 +1709,13 @@ class ExpressLoopbackServer:
                 if "/" not in stripped:
                     bname = stripped
                     if self.command == "PUT":
+                        if bname.endswith("--x-s3") or bname.endswith("--xa-s3"):
+                            self._send_error(
+                                400,
+                                "InvalidBucketName",
+                                "General-purpose buckets must not use reserved --x-s3 or --xa-s3 suffixes",
+                            )
+                            return
                         srv.gen_buckets.setdefault(bname, {})
                         self._send(200)
                     elif self.command == "HEAD":

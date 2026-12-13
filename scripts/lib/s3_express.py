@@ -536,9 +536,17 @@ def crc64_b64_from_int(val: int) -> str:
 # Naming, Validation, and Secret Redaction
 # ---------------------------------------------------------------------------
 
-_DIR_BUCKET_RE = re.compile(r"^([a-z0-9][a-z0-9-]{0,61})--([a-z0-9]+-az[0-9]+)--x-s3$")
-_AP_ALIAS_RE = re.compile(r"^([a-z0-9][a-z0-9-]{0,61})--([a-z0-9]+-az[0-9]+)--xa-s3$")
+_LOWER_ALNUM_HYPHEN_RE = re.compile(r"^[a-z0-9-]+$")
+_DIR_BUCKET_RE = re.compile(r"^([a-z0-9](?:[a-z0-9-]{0,60}[a-z0-9])?)--([a-z0-9](?:[a-z0-9-]{1,60}[a-z0-9]))--x-s3$")
+_AP_ALIAS_RE = re.compile(r"^([a-z0-9](?:[a-z0-9-]{0,60}[a-z0-9])?)--([a-z0-9](?:[a-z0-9-]{1,60}[a-z0-9]))--xa-s3$")
 _RESERVED_PREFIXES = ("xn--", "sthree-", "amzn-s3-demo-")
+
+# Valid HTTP rejection status codes for unsupported / unclassified / negative probes.
+# Strictly excludes 500, 502, 503, 504 server failures.
+VALID_REJECTION_STATUSES: frozenset[int] = frozenset({400, 403, 404, 405, 409, 412, 501})
+UNSUPPORTED_REJECTION_STATUSES: frozenset[int] = frozenset({400, 403, 404, 405, 501})
+FORBIDDEN_REJECTION_ERROR_CODES: frozenset[str] = frozenset({"SignatureDoesNotMatch"})
+MIN_MPU_NON_FINAL_PART_BYTES = 5 * 1024 * 1024
 
 
 def format_directory_bucket_name(base: str, az_id: str) -> str:
@@ -568,25 +576,65 @@ def format_access_point_name(base: str, az_id: str) -> str:
     return f"{cleaned}{suffix}"
 
 
+def _starts_and_ends_lower_alnum(s: str) -> bool:
+    return bool(s) and (s[0].isascii() and (s[0].islower() or s[0].isdigit())) and (
+        s[-1].isascii() and (s[-1].islower() or s[-1].isdigit())
+    )
+
+
 def validate_directory_bucket_name(name: str) -> tuple[bool, str]:
+    """Validate directory bucket name against crates/s3express/src/naming.rs rules."""
     if not (3 <= len(name) <= 63):
         return False, f"length {len(name)} outside 3..63"
-    if not name[0].isalnum() or not name[-1].isalnum():
-        return False, "must begin and end with alphanumeric character"
+    if not _LOWER_ALNUM_HYPHEN_RE.match(name):
+        return False, "must contain only lowercase letters, numbers, and hyphens"
+    if not _starts_and_ends_lower_alnum(name):
+        return False, "must begin and end with lowercase alphanumeric character"
     if any(name.startswith(p) for p in _RESERVED_PREFIXES):
         return False, "uses reserved S3 bucket prefix"
-    m = _DIR_BUCKET_RE.match(name)
-    if not m:
-        return False, "must match <base>--<az-id>--x-s3 with lowercase alphanumeric/hyphen"
-    base = m.group(1)
-    if "--" in base:
-        return False, "base prefix must not contain double hyphens"
+    if not name.endswith("--x-s3"):
+        return False, "must end with '--<az-id>--x-s3'"
+    without_suffix = name[: -len("--x-s3")]
+    if "--" not in without_suffix:
+        return False, "must follow '<base>--<az-id>--x-s3'"
+    base, az_id = without_suffix.rsplit("--", 1)
+    if not base or not az_id:
+        return False, "base name and AZ ID must be non-empty"
+    if "--" in base or "--" in az_id:
+        return False, "base name and AZ ID must not contain '--'"
+    if not _starts_and_ends_lower_alnum(base) or not _starts_and_ends_lower_alnum(az_id):
+        return False, "base name and AZ ID must start and end with lowercase alphanumeric characters"
+    if len(az_id) < 3:
+        return False, "AZ ID is too short (<3 chars)"
+    if not _DIR_BUCKET_RE.match(name):
+        return False, "must match <base>--<az-id>--x-s3"
     return True, "ok"
 
 
 def validate_access_point_alias(name: str) -> tuple[bool, str]:
+    """Validate directory bucket access point alias against crates/s3express/src/naming.rs rules."""
     if not (3 <= len(name) <= 63):
         return False, f"length {len(name)} outside 3..63"
+    if not _LOWER_ALNUM_HYPHEN_RE.match(name):
+        return False, "must contain only lowercase letters, numbers, and hyphens"
+    if not _starts_and_ends_lower_alnum(name):
+        return False, "must begin and end with lowercase alphanumeric character"
+    if any(name.startswith(p) for p in _RESERVED_PREFIXES):
+        return False, "uses reserved S3 prefix"
+    if not name.endswith("--xa-s3"):
+        return False, "must end with '--<az-id>--xa-s3'"
+    without_suffix = name[: -len("--xa-s3")]
+    if "--" not in without_suffix:
+        return False, "must follow '<base>--<az-id>--xa-s3'"
+    base, az_id = without_suffix.rsplit("--", 1)
+    if not base or not az_id:
+        return False, "base name and AZ ID must be non-empty"
+    if "--" in base or "--" in az_id:
+        return False, "base name and AZ ID must not contain '--'"
+    if not _starts_and_ends_lower_alnum(base) or not _starts_and_ends_lower_alnum(az_id):
+        return False, "base name and AZ ID must start and end with lowercase alphanumeric characters"
+    if len(az_id) < 3:
+        return False, "AZ ID is too short (<3 chars)"
     if not _AP_ALIAS_RE.match(name):
         return False, "must match <base>--<az-id>--xa-s3"
     return True, "ok"
@@ -601,18 +649,52 @@ def access_point_arn(ap_name: str, region: str = DEFAULT_REGION, account_id: str
 
 
 _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)(\?[^\s\"'<>]*X-Amz-Signature=[^\s\"'<>]+)"), r"?<REDACTED_PRESIGNED_QUERY>"),
+    (re.compile(r"(?i)(Authorization\s*:\s*AWS4-HMAC-SHA256[^\r\n]*)"), r"Authorization: <REDACTED>"),
     (re.compile(r"(?i)(x-amz-s3session-token\s*[:=]\s*)([^\s&;,\"'<>]+)"), r"\1<REDACTED>"),
     (re.compile(r"(?i)(x-amz-security-token\s*[:=]\s*)([^\s&;,\"'<>]+)"), r"\1<REDACTED>"),
+    (re.compile(r"(?i)(X-Amz-Credential=)([^\s&;,\"'<>]+)"), r"\1<REDACTED>"),
     (re.compile(r"(?i)(X-Amz-Signature=)([0-9a-fA-F]+)"), r"\1<REDACTED>"),
     (re.compile(r"(?i)(Signature=)([0-9a-fA-F]+)"), r"\1<REDACTED>"),
     (re.compile(r"(<SecretAccessKey>)([^<]+)(</SecretAccessKey>)"), r"\1<REDACTED>\3"),
     (re.compile(r"(<SessionToken>)([^<]+)(</SessionToken>)"), r"\1<REDACTED>\3"),
-    (re.compile(r"(?i)(\"(?:secret_?access_?key|session_?token|secret_?key|x-amz-s3session-token)\"\s*:\s*\")([^\"]+)(\")"), r"\1<REDACTED>\3"),
+    (re.compile(r"\bASIAX[0-9A-Fa-f]{16,}\b"), "<REDACTED_EXPRESS_AK>"),
+    (re.compile(r"\bv1\.[A-Za-z0-9_-]{16,}\b"), "<REDACTED_SEALED_TOKEN>"),
+    (re.compile(r"\b(?:EXPTOK|EXPSK)-[A-Za-z0-9_-]{8,}\b"), "<REDACTED>"),
+    (
+        re.compile(
+            r"(?i)(\"(?:secret_?access_?key|session_?token|secret_?key|x-amz-s3session-token)\"\s*:\s*\")([^\"]+)(\")"
+        ),
+        r"\1<REDACTED>\3",
+    ),
+)
+
+_SENSITIVE_LEAK_DETECTORS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("rustfs_express_ak", re.compile(r"\bASIAX[0-9A-Fa-f]{20}\b")),
+    ("sealed_session_token", re.compile(r"\bv1\.[A-Za-z0-9_-]{16,}\b")),
+    ("fixture_token", re.compile(r"\b(?:EXPTOK|EXPSK)-[A-Za-z0-9_-]{8,}\b")),
+    ("session_header", re.compile(r"(?i)x-amz-s3session-token\s*[:=]\s*(?!<REDACTED>)[^\s&;,\"'<>]+")),
+    ("presigned_sig", re.compile(r"(?i)X-Amz-Signature=(?!<REDACTED>)[0-9a-f]{16,}")),
+    ("presigned_cred", re.compile(r"(?i)X-Amz-Credential=(?!<REDACTED>)[^\s&;,\"'<>]+")),
+    ("xml_secret_key", re.compile(r"<SecretAccessKey>(?!<REDACTED>)[^<]+</SecretAccessKey>")),
+    ("xml_session_token", re.compile(r"<SessionToken>(?!<REDACTED>)[^<]+</SessionToken>")),
 )
 
 
+def find_sensitive_leaks(text: str, extra_secrets: Sequence[str] = ()) -> list[str]:
+    """Return a list of detected unredacted S3 Express credential/token/presign leaks."""
+    leaks: list[str] = []
+    for secret in extra_secrets:
+        if secret and len(secret) >= 4 and secret in text:
+            leaks.append(f"raw_secret:{secret[:6]}...")
+    for label, pat in _SENSITIVE_LEAK_DETECTORS:
+        if pat.search(text):
+            leaks.append(label)
+    return leaks
+
+
 def redact_express_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
-    """Scrub session tokens, secret keys, signatures, and presigned tokens from text."""
+    """Scrub session tokens, secret keys, ASIAX keys, signatures, and presigned queries from text."""
     out = text
     for secret in extra_secrets:
         if secret and len(secret) >= 4:
@@ -1041,6 +1123,7 @@ def build_create_access_point_xml(
     prefixes: Sequence[str] | None = None,
     permissions: Sequence[str] | None = None,
     vpc_id: str | None = None,
+    scope_xmlns: str | None = None,
 ) -> bytes:
     parts = [
         f'<CreateAccessPointRequest xmlns="{S3CONTROL_XMLNS}">',
@@ -1049,7 +1132,8 @@ def build_create_access_point_xml(
     if vpc_id:
         parts.append(f"  <VpcConfiguration><VpcId>{_xml_escape(vpc_id)}</VpcId></VpcConfiguration>")
     if prefixes is not None or permissions is not None:
-        parts.append("  <Scope>")
+        scope_open = f'  <Scope xmlns="{_xml_escape(scope_xmlns)}">' if scope_xmlns else "  <Scope>"
+        parts.append(scope_open)
         if prefixes:
             parts.append("    <Prefixes>" + "".join(f"<Prefix>{_xml_escape(p)}</Prefix>" for p in prefixes) + "</Prefixes>")
         if permissions:
@@ -1321,6 +1405,7 @@ class ExpressClient:
         sign: bool = True,
         payload_hash: str | None = None,
         timeout: float | None = None,
+        extra_raw_headers: Sequence[tuple[str, str]] | None = None,
     ) -> Response:
         raw_path, _, embedded_q = path.partition("?")
         pairs: list[tuple[str, str]] = parse_query_pairs(embedded_q)
@@ -1369,6 +1454,9 @@ class ExpressClient:
             conn.putrequest(method.upper(), wire_target, skip_host=True, skip_accept_encoding=True)
             for hk, hv in send_headers.items():
                 conn.putheader(hk, hv)
+            if extra_raw_headers:
+                for hk, hv in extra_raw_headers:
+                    conn.putheader(hk, hv)
             conn.endheaders(body if body else None)
             resp = conn.getresponse()
             resp_body = b"" if method.upper() == "HEAD" else resp.read()
@@ -1422,12 +1510,22 @@ class ExpressClient:
             region=region_override,
         )
 
-    def delete_directory_bucket(self, bucket: str, *, host_override: str | None = None) -> Response:
+    def delete_directory_bucket(
+        self,
+        bucket: str,
+        *,
+        host_override: str | None = None,
+        session: SessionCredentials | None = None,
+    ) -> Response:
+        ak, sk, tok = self._zonal_creds(session)
         return self.raw_request(
             "DELETE",
             f"/{bucket}",
             host=host_override or self.config.regional_control_host(),
             service="s3express",
+            access_key=ak,
+            secret_key=sk,
+            s3_session_token=tok,
         )
 
     def list_directory_buckets(
@@ -1437,12 +1535,14 @@ class ExpressClient:
         continuation_token: str | None = None,
         host_override: str | None = None,
         region_override: str | None = None,
+        session: SessionCredentials | None = None,
     ) -> Response:
         query: list[tuple[str, str]] = []
         if max_directory_buckets is not None:
             query.append(("max-directory-buckets", str(max_directory_buckets)))
         if continuation_token is not None:
             query.append(("continuation-token", continuation_token))
+        ak, sk, tok = self._zonal_creds(session)
         return self.raw_request(
             "GET",
             "/",
@@ -1450,6 +1550,9 @@ class ExpressClient:
             query=query,
             service="s3express",
             region=region_override,
+            access_key=ak,
+            secret_key=sk,
+            s3_session_token=tok,
         )
 
     def list_general_buckets(self) -> Response:
@@ -1505,8 +1608,15 @@ class ExpressClient:
 
     # -- Bucket Configuration Regional Ops --
 
-    def put_bucket_policy(self, bucket: str, policy: Mapping[str, Any] | str) -> Response:
+    def put_bucket_policy(
+        self,
+        bucket: str,
+        policy: Mapping[str, Any] | str,
+        *,
+        session: SessionCredentials | None = None,
+    ) -> Response:
         raw = policy.encode("utf-8") if isinstance(policy, str) else json.dumps(policy).encode("utf-8")
+        ak, sk, tok = self._zonal_creds(session)
         return self.raw_request(
             "PUT",
             f"/{bucket}",
@@ -1515,6 +1625,9 @@ class ExpressClient:
             headers={"Content-Type": "application/json"},
             body=raw,
             service="s3express",
+            access_key=ak,
+            secret_key=sk,
+            s3_session_token=tok,
         )
 
     def get_bucket_policy(self, bucket: str) -> Response:
@@ -1554,13 +1667,22 @@ class ExpressClient:
             service="s3express",
         )
 
-    def get_bucket_encryption(self, bucket: str) -> Response:
+    def get_bucket_encryption(
+        self,
+        bucket: str,
+        *,
+        session: SessionCredentials | None = None,
+    ) -> Response:
+        ak, sk, tok = self._zonal_creds(session)
         return self.raw_request(
             "GET",
             f"/{bucket}",
             host=self.config.regional_control_host(),
             query=[("encryption", "")],
             service="s3express",
+            access_key=ak,
+            secret_key=sk,
+            s3_session_token=tok,
         )
 
     def delete_bucket_encryption(self, bucket: str) -> Response:
@@ -2103,18 +2225,23 @@ class ExpressClient:
         dest_key: str,
         copy_source: str,
         *,
+        session: SessionCredentials | None = None,
         headers: Mapping[str, str] | None = None,
         host_override: str | None = None,
     ) -> Response:
         """CopyObject targeting a directory bucket (uses IAM creds per AWS S3 Express spec)."""
         hdrs = dict(headers or {})
         hdrs["x-amz-copy-source"] = copy_source
+        ak, sk, tok = self._zonal_creds(session)
         return self.raw_request(
             "PUT",
             f"/{dest_key}",
             host=host_override or self.config.zonal_bucket_host(dest_bucket),
             headers=hdrs,
             service="s3express",
+            access_key=ak,
+            secret_key=sk,
+            s3_session_token=tok,
         )
 
     def copy_object_to_general(
@@ -2177,15 +2304,18 @@ class ExpressClient:
         prefixes: Sequence[str] | None = None,
         permissions: Sequence[str] | None = None,
         vpc_id: str | None = None,
+        scope_xmlns: str | None = None,
     ) -> Response:
-        body = build_create_access_point_xml(bucket, prefixes=prefixes, permissions=permissions, vpc_id=vpc_id)
+        body = build_create_access_point_xml(
+            bucket, prefixes=prefixes, permissions=permissions, vpc_id=vpc_id, scope_xmlns=scope_xmlns
+        )
         return self.raw_request(
             "PUT",
             f"/v20180820/accesspoint/{name}",
             host=self.config.regional_control_host(),
             headers=self._s3control_headers({"Content-Type": "application/xml"}),
             body=body,
-            service="s3express",
+            service="s3control",
         )
 
     def get_access_point(self, name: str) -> Response:
@@ -2194,7 +2324,7 @@ class ExpressClient:
             f"/v20180820/accesspoint/{name}",
             host=self.config.regional_control_host(),
             headers=self._s3control_headers(),
-            service="s3express",
+            service="s3control",
         )
 
     def delete_access_point(self, name: str) -> Response:
@@ -2203,7 +2333,7 @@ class ExpressClient:
             f"/v20180820/accesspoint/{name}",
             host=self.config.regional_control_host(),
             headers=self._s3control_headers(),
-            service="s3express",
+            service="s3control",
         )
 
     def list_access_points_for_directory_buckets(
@@ -2226,7 +2356,7 @@ class ExpressClient:
             host=self.config.regional_control_host(),
             query=q,
             headers=self._s3control_headers(),
-            service="s3express",
+            service="s3control",
         )
 
     def put_access_point_policy(self, name: str, policy_doc: Mapping[str, Any] | str) -> Response:
@@ -2237,7 +2367,7 @@ class ExpressClient:
             host=self.config.regional_control_host(),
             headers=self._s3control_headers({"Content-Type": "application/xml"}),
             body=body,
-            service="s3express",
+            service="s3control",
         )
 
     def get_access_point_policy(self, name: str) -> Response:
@@ -2246,7 +2376,7 @@ class ExpressClient:
             f"/v20180820/accesspoint/{name}/policy",
             host=self.config.regional_control_host(),
             headers=self._s3control_headers(),
-            service="s3express",
+            service="s3control",
         )
 
     def delete_access_point_policy(self, name: str) -> Response:
@@ -2255,7 +2385,7 @@ class ExpressClient:
             f"/v20180820/accesspoint/{name}/policy",
             host=self.config.regional_control_host(),
             headers=self._s3control_headers(),
-            service="s3express",
+            service="s3control",
         )
 
     def put_access_point_scope(
@@ -2272,7 +2402,7 @@ class ExpressClient:
             host=self.config.regional_control_host(),
             headers=self._s3control_headers({"Content-Type": "application/xml"}),
             body=body,
-            service="s3express",
+            service="s3control",
         )
 
     def get_access_point_scope(self, name: str) -> Response:
@@ -2281,7 +2411,7 @@ class ExpressClient:
             f"/v20180820/accesspoint/{name}/scope",
             host=self.config.regional_control_host(),
             headers=self._s3control_headers(),
-            service="s3express",
+            service="s3control",
         )
 
     def delete_access_point_scope(self, name: str) -> Response:
@@ -2290,7 +2420,7 @@ class ExpressClient:
             f"/v20180820/accesspoint/{name}/scope",
             host=self.config.regional_control_host(),
             headers=self._s3control_headers(),
-            service="s3express",
+            service="s3control",
         )
 
     def tag_resource(self, resource_arn: str, tags: Sequence[tuple[str, str]]) -> Response:
@@ -2301,7 +2431,7 @@ class ExpressClient:
             host=self.config.regional_control_host(),
             headers=self._s3control_headers({"Content-Type": "application/xml"}),
             body=body,
-            service="s3express",
+            service="s3control",
         )
 
     def untag_resource(self, resource_arn: str, tag_keys: Sequence[str]) -> Response:
@@ -2312,7 +2442,7 @@ class ExpressClient:
             host=self.config.regional_control_host(),
             query=q,
             headers=self._s3control_headers(),
-            service="s3express",
+            service="s3control",
         )
 
     def list_tags_for_resource(self, resource_arn: str) -> Response:
@@ -2321,7 +2451,7 @@ class ExpressClient:
             f"/v20180820/tags/{resource_arn}",
             host=self.config.regional_control_host(),
             headers=self._s3control_headers(),
-            service="s3express",
+            service="s3control",
         )
 
     # -- Unsupported / Unclassified Operation Probe --
@@ -2433,6 +2563,8 @@ __all__ = [
     "ExpressClient",
     "ExpressConfig",
     "ExpressOperationSpec",
+    "FORBIDDEN_REJECTION_ERROR_CODES",
+    "MIN_MPU_NON_FINAL_PART_BYTES",
     "MISSING_HANDLER_TARGET_OPS",
     "OPERATIONS_BY_NAME",
     "READONLY_SESSION_OPS",
@@ -2446,7 +2578,9 @@ __all__ = [
     "TARGET_ZONAL_OPS",
     "UNCLASSIFIED_OPS",
     "UNSUPPORTED_OPS",
+    "UNSUPPORTED_REJECTION_STATUSES",
     "UNSIGNED_PAYLOAD",
+    "VALID_REJECTION_STATUSES",
     "build_access_point_policy_xml",
     "build_access_point_scope_xml",
     "build_bucket_encryption_xml",
@@ -2474,6 +2608,7 @@ __all__ = [
     "deterministic_bytes",
     "directory_bucket_arn",
     "access_point_arn",
+    "find_sensitive_leaks",
     "format_access_point_name",
     "format_directory_bucket_name",
     "format_http_date",

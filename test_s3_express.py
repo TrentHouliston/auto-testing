@@ -122,13 +122,54 @@ class ExpressTestCase(unittest.TestCase):
 
     def rw_session(self, bucket: str, **kwargs: object) -> s3x.SessionCredentials:
         resp = self.client.create_session(bucket, session_mode="ReadWrite", **kwargs)  # type: ignore[arg-type]
-        self.assertEqual(resp.status, 200, f"CreateSession(ReadWrite) failed: {resp.status} {resp.text()}")
+        self.assertEqual(
+            resp.status,
+            200,
+            f"CreateSession(ReadWrite) failed: {resp.status} {s3x.redact_express_secrets(resp.text())}",
+        )
         return s3x.parse_create_session_xml(resp.body, resp.headers)
 
     def ro_session(self, bucket: str, **kwargs: object) -> s3x.SessionCredentials:
         resp = self.client.create_session(bucket, session_mode="ReadOnly", **kwargs)  # type: ignore[arg-type]
-        self.assertEqual(resp.status, 200, f"CreateSession(ReadOnly) failed: {resp.status} {resp.text()}")
+        self.assertEqual(
+            resp.status,
+            200,
+            f"CreateSession(ReadOnly) failed: {resp.status} {s3x.redact_express_secrets(resp.text())}",
+        )
         return s3x.parse_create_session_xml(resp.body, resp.headers)
+
+    def assert_rejected(
+        self,
+        resp: s3x.Response,
+        *,
+        allowed_statuses: tuple[int, ...] = (400, 403, 404, 405, 409, 412, 501),
+        expected_code: str | None = None,
+        msg: str = "",
+    ) -> None:
+        """Strictly verify a negative rejection without accepting 500/502/503/504 or SignatureDoesNotMatch."""
+        code = resp.error_code()
+        redacted = s3x.redact_express_secrets(resp.text())[:240]
+        self.assertNotIn(
+            resp.status,
+            (500, 502, 503, 504),
+            f"{msg}: server error HTTP {resp.status} (code={code!r}) must never pass as rejection: {redacted}",
+        )
+        self.assertIn(
+            resp.status,
+            allowed_statuses,
+            f"{msg}: expected HTTP in {allowed_statuses}, got {resp.status} (code={code!r}): {redacted}",
+        )
+        self.assertNotIn(
+            code,
+            s3x.FORBIDDEN_REJECTION_ERROR_CODES,
+            f"{msg}: unexpected auth/signing failure {code!r} (HTTP {resp.status}): {redacted}",
+        )
+        if expected_code is not None:
+            self.assertEqual(
+                code,
+                expected_code,
+                f"{msg}: expected error code {expected_code!r}, got {code!r} (HTTP {resp.status}): {redacted}",
+            )
 
 
 # ===========================================================================
@@ -249,7 +290,7 @@ class TestE2E01DirectoryBucketLifecycle(ExpressTestCase):
         bad_head = self.client.raw_request(
             "HEAD", f"/{bucket}", host=self.cfg.regional_control_host(), service="s3express"
         )
-        self.assertGreaterEqual(bad_head.status, 400, "HeadBucket on regional endpoint must fail")
+        self.assert_rejected(bad_head, allowed_statuses=(400, 403, 404, 405), msg="HeadBucket on regional endpoint")
 
         # CreateBucket and DeleteBucket sent to zonal endpoint root (PUT / and DELETE /) must be rejected
         zonal_create = self.client.raw_request(
@@ -260,23 +301,23 @@ class TestE2E01DirectoryBucketLifecycle(ExpressTestCase):
             body=s3x.build_create_directory_bucket_xml(self.cfg.az_id),
             service="s3express",
         )
-        self.assertGreaterEqual(zonal_create.status, 400, "CreateBucket on zonal endpoint must fail")
+        self.assert_rejected(zonal_create, allowed_statuses=(400, 403, 405), msg="CreateBucket on zonal endpoint")
         zonal_delete = self.client.raw_request(
             "DELETE",
             "/",
             host=self.cfg.zonal_bucket_host(bucket),
             service="s3express",
         )
-        self.assertGreaterEqual(zonal_delete.status, 400, "DeleteBucket on zonal endpoint must fail")
+        self.assert_rejected(zonal_delete, allowed_statuses=(400, 403, 405), msg="DeleteBucket on zonal endpoint")
 
         # Zonal HeadBucket with wrong AZ host must be rejected
         wrong_az_head = self.client.head_bucket_zonal(bucket, az_id=self.cfg.alt_az_id)
-        self.assertGreaterEqual(wrong_az_head.status, 400, "Mismatched AZ zonal HeadBucket must fail")
+        self.assert_rejected(wrong_az_head, allowed_statuses=(400, 403, 404), msg="Mismatched AZ zonal HeadBucket")
 
         # CreateBucket with mismatched AZ in body vs bucket name suffix
         bad_az_bucket = s3x.unique_directory_bucket("e2e01-azmis", self.cfg.az_id)
         bad_az_resp = self.client.create_directory_bucket(bad_az_bucket, az_id=self.cfg.alt_az_id)
-        self.assertGreaterEqual(bad_az_resp.status, 400, "Bucket suffix vs Location.Name mismatch must fail")
+        self.assert_rejected(bad_az_resp, allowed_statuses=(400,), msg="Bucket suffix vs Location.Name mismatch")
 
 
 # ===========================================================================
@@ -290,7 +331,7 @@ class TestE2E02SessionCredentialsAndAuth(ExpressTestCase):
 
         # Explicit ReadWrite
         rw_resp = self.client.create_session(bucket, session_mode="ReadWrite")
-        self.assertEqual(rw_resp.status, 200, rw_resp.text())
+        self.assertEqual(rw_resp.status, 200, s3x.redact_express_secrets(rw_resp.text()))
         rw = s3x.parse_create_session_xml(rw_resp.body, rw_resp.headers)
         self.assertTrue(rw.access_key_id and rw.secret_access_key and rw.session_token and rw.expiration)
         ttl = rw.ttl_seconds()
@@ -299,7 +340,7 @@ class TestE2E02SessionCredentialsAndAuth(ExpressTestCase):
 
         # Omitted SessionMode defaults to ReadWrite for RW principal
         def_resp = self.client.create_session(bucket)
-        self.assertEqual(def_resp.status, 200, def_resp.text())
+        self.assertEqual(def_resp.status, 200, s3x.redact_express_secrets(def_resp.text()))
         def_sess = s3x.parse_create_session_xml(def_resp.body, def_resp.headers)
         self.assertEqual(self.client.put_object(bucket, "default-rw.txt", b"ok", session=def_sess).status, 200)
 
@@ -309,7 +350,11 @@ class TestE2E02SessionCredentialsAndAuth(ExpressTestCase):
             sec_rw = sec.create_session(bucket, session_mode="ReadWrite")
             self.assertEqual(sec_rw.status, 403, "ReadOnly principal must be denied explicit ReadWrite session")
             sec_def = sec.create_session(bucket)
-            self.assertEqual(sec_def.status, 200, f"Default mode fallback to ReadOnly failed: {sec_def.text()}")
+            self.assertEqual(
+                sec_def.status,
+                200,
+                f"Default mode fallback to ReadOnly failed: {s3x.redact_express_secrets(sec_def.text())}",
+            )
             sec_sess = s3x.parse_create_session_xml(sec_def.body, sec_def.headers)
             self.assertEqual(sec.get_object(bucket, "default-rw.txt", session=sec_sess).status, 200)
             self.assertEqual(sec.put_object(bucket, "deny.txt", b"no", session=sec_sess).status, 403)
@@ -380,14 +425,14 @@ class TestE2E02SessionCredentialsAndAuth(ExpressTestCase):
             s3_session_token=sess.session_token,
             sts_security_token="conflicting-sts-token",
         )
-        self.assertGreaterEqual(conflict.status, 400, "Conflicting STS + S3Express tokens must fail")
+        self.assert_rejected(conflict, allowed_statuses=(400, 403), msg="Conflicting STS + S3Express tokens")
 
         # Bucket delete + recreate invalidates old bucket-instance session
         self.assertEqual(self.client.delete_object(bucket, "xnode.txt", session=sess).status, 204)
         self.assertEqual(self.client.delete_directory_bucket(bucket).status, 204)
         self.assertEqual(self.client.create_directory_bucket(bucket).status, 200)
         stale_put = self.client.put_object(bucket, "stale.txt", b"should-fail", session=sess)
-        self.assertEqual(stale_put.status, 403, "Old session must be invalidated after bucket delete & recreate")
+        self.assert_rejected(stale_put, allowed_statuses=(403,), msg="Old session after bucket recreate")
 
         # Selftest-only revocation & parent disable verification
         if _SELFTEST_SERVER is not None:
@@ -396,12 +441,61 @@ class TestE2E02SessionCredentialsAndAuth(ExpressTestCase):
             _SELFTEST_SERVER.revoke_all_sessions()
             self.assertEqual(self.client.get_object(bucket, "ok.txt", session=fresh).status, 403)
             sec = self.client.with_credentials(self.cfg.secondary_access_key, self.cfg.secondary_secret_key)
-            sec_s = s3x.parse_create_session_xml(sec.create_session(bucket, session_mode="ReadOnly").body)
+            sec_s_resp = sec.create_session(bucket, session_mode="ReadOnly")
+            self.assertEqual(sec_s_resp.status, 200, s3x.redact_express_secrets(sec_s_resp.text()))
+            sec_s = s3x.parse_create_session_xml(sec_s_resp.body)
             _SELFTEST_SERVER.disable_user(self.cfg.secondary_access_key)
             try:
                 self.assertEqual(sec.get_object(bucket, "ok.txt", session=sec_s).status, 403)
             finally:
                 _SELFTEST_SERVER.enable_user(self.cfg.secondary_access_key)
+
+    def test_e2e02_zonal_session_rejected_on_regional_ops_and_duplicate_token_header(self) -> None:
+        bucket = self.make_dir_bucket("e2e02-regrej")
+        sess = self.rw_session(bucket)
+        self.assertEqual(self.client.put_object(bucket, "dup.txt", b"ok", session=sess).status, 200)
+
+        # Zonal ReadWrite session token MUST be rejected on ALL regional control-plane ops
+        bkt_arn = s3x.directory_bucket_arn(bucket, self.cfg.region, self.cfg.account_id)
+        policy_doc = {
+            "Version": "2012-10-17",
+            "Statement": [
+                {"Effect": "Allow", "Principal": {"AWS": "*"}, "Action": "s3express:CreateSession", "Resource": bkt_arn}
+            ],
+        }
+        self.assert_rejected(
+            self.client.put_bucket_policy(bucket, policy_doc, session=sess),
+            allowed_statuses=(400, 403),
+            msg="Zonal session token on PutBucketPolicy",
+        )
+        self.assert_rejected(
+            self.client.delete_directory_bucket(bucket, session=sess),
+            allowed_statuses=(400, 403),
+            msg="Zonal session token on DeleteBucket",
+        )
+        self.assert_rejected(
+            self.client.get_bucket_encryption(bucket, session=sess),
+            allowed_statuses=(400, 403),
+            msg="Zonal session token on GetBucketEncryption",
+        )
+        self.assert_rejected(
+            self.client.list_directory_buckets(session=sess),
+            allowed_statuses=(400, 403),
+            msg="Zonal session token on ListDirectoryBuckets",
+        )
+
+        # Duplicate x-amz-s3session-token header on the wire MUST be rejected (400/403)
+        dup_resp = self.client.raw_request(
+            "GET",
+            "/dup.txt",
+            host=self.cfg.zonal_bucket_host(bucket),
+            service="s3express",
+            access_key=sess.access_key_id,
+            secret_key=sess.secret_access_key,
+            s3_session_token=sess.session_token,
+            extra_raw_headers=[("x-amz-s3session-token", sess.session_token)],
+        )
+        self.assert_rejected(dup_resp, allowed_statuses=(400, 403), msg="Duplicate x-amz-s3session-token header")
 
 
 # ===========================================================================
@@ -469,7 +563,7 @@ class TestE2E03S3ControlAccessPointsAndTags(ExpressTestCase):
         # Data ops via AP: allowed in scope, blocked out of scope, RenameObject ALWAYS blocked via AP
         ap_host = self.cfg.access_point_host(ap_alias)
         ap_sess_resp = self.client.create_session(bucket, session_mode="ReadWrite", host_override=ap_host)
-        self.assertEqual(ap_sess_resp.status, 200, ap_sess_resp.text())
+        self.assertEqual(ap_sess_resp.status, 200, s3x.redact_express_secrets(ap_sess_resp.text()))
         ap_sess = s3x.parse_create_session_xml(ap_sess_resp.body, ap_sess_resp.headers)
 
         self.assertEqual(
@@ -484,7 +578,7 @@ class TestE2E03S3ControlAccessPointsAndTags(ExpressTestCase):
         out_put = self.client.put_object(
             bucket, "other/denied.txt", b"blocked", session=ap_sess, host_override=ap_host
         )
-        self.assertEqual(out_put.status, 403, "Out-of-scope prefix write must be denied via AP")
+        self.assert_rejected(out_put, allowed_statuses=(403,), msg="Out-of-scope prefix write via AP")
 
         # Narrow scope to GetObject only -> PutObject must fail
         self.assertEqual(
@@ -493,13 +587,15 @@ class TestE2E03S3ControlAccessPointsAndTags(ExpressTestCase):
         narrow_put = self.client.put_object(
             bucket, "scoped/write-denied.txt", b"no", session=ap_sess, host_override=ap_host
         )
-        self.assertEqual(narrow_put.status, 403, "Scope narrowing to GetObject must block PutObject")
+        self.assert_rejected(narrow_put, allowed_statuses=(403,), msg="Scope narrowing to GetObject blocks PutObject")
 
         # RenameObject MUST be blocked via AP even for in-scope keys
         ap_rename = self.client.rename_object(
             bucket, "scoped/renamed.txt", "scoped/in.txt", session=ap_sess, host_override=ap_host
         )
-        self.assertGreaterEqual(ap_rename.status, 400, "RenameObject must be blocked via Access Point")
+        self.assert_rejected(
+            ap_rename, allowed_statuses=(400, 403, 405, 501), msg="RenameObject blocked via Access Point"
+        )
 
         self.assertIn(self.client.delete_access_point_scope(ap_name).status, (200, 204))
 
@@ -520,9 +616,61 @@ class TestE2E03S3ControlAccessPointsAndTags(ExpressTestCase):
         self.assertIn(self.client.delete_access_point(ap_name).status, (200, 204))
         self.assertEqual(self.client.create_access_point(ap_name, bucket).status, 200)
         stale_ap_get = self.client.get_object(bucket, "scoped/in.txt", session=ap_sess, host_override=ap_host)
-        self.assertEqual(
-            stale_ap_get.status, 403, "Session from deleted AP alias must not work on recreated AP instance"
+        self.assert_rejected(
+            stale_ap_get, allowed_statuses=(403,), msg="Session from deleted AP alias on recreated AP instance"
         )
+
+    def test_e2e03_ap_scope_1_to_1_permissions_backing_bucket_isolation_and_scope_xmlns(self) -> None:
+        bucket = self.make_dir_bucket("e2e03-scp")
+        rw = self.rw_session(bucket)
+        self.assertEqual(self.client.put_object(bucket, "p1/seed.txt", b"seed", session=rw).status, 200)
+
+        # CreateAccessPoint with explicit xmlns on <Scope> must preserve Scope cleanly
+        ap_put_only = s3x.format_access_point_name(f"apput-{secrets.token_hex(3)}", self.cfg.az_id)
+        cr = self.client.create_access_point(
+            ap_put_only,
+            bucket,
+            prefixes=["p1/"],
+            permissions=["PutObject"],
+            scope_xmlns=s3x.S3CONTROL_XMLNS,
+        )
+        self.assertEqual(cr.status, 200, cr.text())
+        self._aps_to_clean.append(ap_put_only)
+        ap_alias = xml_find_text(cr.xml(), "Alias") or ap_put_only
+
+        gs = self.client.get_access_point_scope(ap_put_only)
+        self.assertEqual(gs.status, 200, gs.text())
+        self.assertIn("p1/", gs.text())
+        self.assertIn("PutObject", gs.text())
+
+        ap_host = self.cfg.access_point_host(ap_alias)
+        ap_sess_resp = self.client.create_session(bucket, session_mode="ReadWrite", host_override=ap_host)
+        self.assertEqual(ap_sess_resp.status, 200, s3x.redact_express_secrets(ap_sess_resp.text()))
+        ap_sess = s3x.parse_create_session_xml(ap_sess_resp.body, ap_sess_resp.headers)
+
+        # AP with Permissions=["PutObject"] ONLY allows PutObject and DENIES DeleteObject
+        self.assertEqual(
+            self.client.put_object(bucket, "p1/new.txt", b"ok", session=ap_sess, host_override=ap_host).status, 200
+        )
+        del_denied = self.client.delete_object(bucket, "p1/new.txt", session=ap_sess, host_override=ap_host)
+        self.assert_rejected(del_denied, allowed_statuses=(403,), msg="PutObject-only AP must deny DeleteObject")
+
+        # AP session token presented directly to the backing directory bucket host MUST be rejected!
+        direct_put = self.client.put_object(bucket, "p1/direct.txt", b"escape", session=ap_sess)
+        self.assert_rejected(
+            direct_put, allowed_statuses=(403,), msg="AP session token must be rejected on backing bucket host"
+        )
+
+        # Switch AP scope to Permissions=["ListBucket"] ONLY -> allows ListObjectsV2, denies GetObject
+        self.assertEqual(
+            self.client.put_access_point_scope(ap_put_only, prefixes=["p1/"], permissions=["ListBucket"]).status, 200
+        )
+        self.assertEqual(
+            self.client.list_objects_v2(bucket, prefix="p1/", delimiter="/", session=ap_sess, host_override=ap_host).status,
+            200,
+        )
+        get_denied = self.client.get_object(bucket, "p1/seed.txt", session=ap_sess, host_override=ap_host)
+        self.assert_rejected(get_denied, allowed_statuses=(403,), msg="ListBucket-only AP must deny GetObject")
 
 
 # ===========================================================================
@@ -568,7 +716,7 @@ class TestE2E04BucketPolicyLifecycleInventoryMetrics(ExpressTestCase):
             ("tag_filter", s3x.build_directory_lifecycle_xml(include_tag_filter=True)),
         ]:
             res = self.client.put_bucket_lifecycle(bucket, bad_xml)
-            self.assertGreaterEqual(res.status, 400, f"Lifecycle rule with {label} must be rejected")
+            self.assert_rejected(res, allowed_statuses=(400, 501), msg=f"Lifecycle rule with {label}")
 
         self.assertIn(self.client.delete_bucket_lifecycle(bucket).status, (200, 204))
         self.assertEqual(self.client.get_bucket_lifecycle(bucket).status, 404)
@@ -631,7 +779,7 @@ class TestE2E05EncryptionAndKmsBinding(ExpressTestCase):
                 "x-amz-server-side-encryption-customer-key-MD5": "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
             },
         )
-        self.assertGreaterEqual(ssec_resp.status, 400, "SSE-C must be rejected on directory buckets")
+        self.assert_rejected(ssec_resp, allowed_statuses=(400, 501), msg="SSE-C on directory bucket")
         self.assertEqual(self.client.head_object(bucket, "ssec.bin", session=sess).status, 404)
 
         # DSSE-KMS rejected
@@ -642,7 +790,7 @@ class TestE2E05EncryptionAndKmsBinding(ExpressTestCase):
             session=sess,
             headers={"x-amz-server-side-encryption": "aws:kms:dsse"},
         )
-        self.assertGreaterEqual(dsse_resp.status, 400, "DSSE-KMS must be rejected on directory buckets")
+        self.assert_rejected(dsse_resp, allowed_statuses=(400, 501), msg="DSSE-KMS on directory bucket")
         self.assertEqual(self.client.head_object(bucket, "dsse.bin", session=sess).status, 404)
 
         # Session encryption mismatch rejected
@@ -653,7 +801,7 @@ class TestE2E05EncryptionAndKmsBinding(ExpressTestCase):
             session=sess,
             headers={"x-amz-server-side-encryption": "aws:kms"},
         )
-        self.assertGreaterEqual(mismatch.status, 400, "Mismatched PutObject SSE vs session SSE must fail")
+        self.assert_rejected(mismatch, allowed_statuses=(400, 403), msg="Mismatched PutObject SSE vs session SSE")
 
     def test_e2e05_kms_single_immutable_key_binding_and_alias_rejection(self) -> None:
         if not self.cfg.kms_key_id:
@@ -663,7 +811,7 @@ class TestE2E05EncryptionAndKmsBinding(ExpressTestCase):
         # Reject alias and aws/s3
         for forbidden_key in ("alias/my-express-key", "aws/s3"):
             bad = self.client.put_bucket_encryption(bucket, "aws:kms", kms_key_id=forbidden_key)
-            self.assertGreaterEqual(bad.status, 400, f"KMS key {forbidden_key!r} must be rejected")
+            self.assert_rejected(bad, allowed_statuses=(400,), msg=f"KMS key {forbidden_key!r}")
 
         # Bind primary KMS key
         ok = self.client.put_bucket_encryption(bucket, "aws:kms", kms_key_id=self.cfg.kms_key_id)
@@ -673,8 +821,10 @@ class TestE2E05EncryptionAndKmsBinding(ExpressTestCase):
         self.assertIn(self.client.delete_bucket_encryption(bucket).status, (200, 204))
         alt_key = self.cfg.kms_key_id_alt or (self.cfg.kms_key_id[:-4] + "9999")
         rebind_other = self.client.put_bucket_encryption(bucket, "aws:kms", kms_key_id=alt_key)
-        self.assertGreaterEqual(
-            rebind_other.status, 400, "Re-binding a different KMS key after DeleteBucketEncryption must fail"
+        self.assert_rejected(
+            rebind_other,
+            allowed_statuses=(400, 409),
+            msg="Re-binding a different KMS key after DeleteBucketEncryption",
         )
         # Re-binding the SAME original key succeeds
         self.assertEqual(
@@ -696,8 +846,9 @@ class TestE2E06AppendObjectAndChecksums(ExpressTestCase):
         bad_start = self.client.put_object(
             bucket, "logs/missing-offset.bin", b"nope", session=sess, write_offset_bytes=10
         )
-        self.assertGreaterEqual(bad_start.status, 400)
-        self.assertEqual(bad_start.error_code(), "InvalidWriteOffset")
+        self.assert_rejected(
+            bad_start, allowed_statuses=(400,), expected_code="InvalidWriteOffset", msg="Non-zero offset on missing key"
+        )
 
         # Offset 0 creates object; append multiple segments crossing inline->segmented sizes
         # using a consistent checksum algorithm per object across all three CRC algorithms.
@@ -822,8 +973,40 @@ class TestE2E06AppendObjectAndChecksums(ExpressTestCase):
             self.assertEqual(r.status, 200, f"Append {i + 1}/{max_parts} failed: {r.status} {r.text()}")
             offset += len(chunk)
         over = self.client.put_object(bucket, key, b"overflow", session=sess, write_offset_bytes=offset)
-        self.assertGreaterEqual(over.status, 400)
-        self.assertEqual(over.error_code(), "TooManyParts")
+        self.assert_rejected(
+            over, allowed_statuses=(400,), expected_code="TooManyParts", msg="Append exceeding max parts"
+        )
+
+    def test_e2e06_non_inline_append_without_per_append_checksum_preserves_combined_crc(self) -> None:
+        """Non-inline (> 64 KiB) AppendObject without per-append checksum preserves exact combined CRC."""
+        bucket = self.make_dir_bucket("e2e06-80k")
+        sess = self.rw_session(bucket)
+        seg1 = s3x.deterministic_bytes("e2e06-80k-s1", 80 * 1024)
+        seg2 = s3x.deterministic_bytes("e2e06-80k-s2", 80 * 1024)
+        expected = seg1 + seg2
+
+        for alg_label, key, hdr_name, checksum_fn in (
+            ("crc64nvme", "noninline/crc64.bin", "x-amz-checksum-crc64nvme", s3x.crc64nvme_b64),
+            ("crc32c", "noninline/crc32c.bin", "x-amz-checksum-crc32c", s3x.crc32c_b64),
+            ("crc32", "noninline/crc32.bin", "x-amz-checksum-crc32", s3x.crc32_b64),
+        ):
+            r1 = self.client.put_object(
+                bucket, key, seg1, session=sess, write_offset_bytes=0, headers={hdr_name: checksum_fn(seg1)}
+            )
+            self.assertEqual(r1.status, 200, f"[{alg_label}] initial 80KiB put failed: {r1.text()}")
+            # Append 80 KiB WITHOUT an explicit per-append checksum header
+            r2 = self.client.put_object(bucket, key, seg2, session=sess, write_offset_bytes=len(seg1))
+            self.assertEqual(r2.status, 200, f"[{alg_label}] 80KiB append without checksum failed: {r2.text()}")
+            self.assertEqual(r2.header("x-amz-object-size"), str(len(expected)))
+            self.assertEqual(
+                r2.header(hdr_name),
+                checksum_fn(expected),
+                f"[{alg_label}] combined {hdr_name} not preserved across >64KiB append without checksum header",
+            )
+            got = self.client.get_object(bucket, key, session=sess, headers={"x-amz-checksum-mode": "ENABLED"})
+            self.assertEqual(got.status, 200)
+            self.assertEqual(got.body, expected)
+            self.assertEqual(got.header(hdr_name), checksum_fn(expected))
 
 
 # ===========================================================================
@@ -846,11 +1029,15 @@ class TestE2E07RenameObject(ExpressTestCase):
         orig_crc = orig_head.header("x-amz-checksum-crc64nvme")
 
         # Trailing slash rejected
-        self.assertGreaterEqual(
-            self.client.rename_object(bucket, "dir/bad/", "dir/src.bin", session=sess).status, 400
+        self.assert_rejected(
+            self.client.rename_object(bucket, "dir/bad/", "dir/src.bin", session=sess),
+            allowed_statuses=(400,),
+            msg="Rename destination trailing slash",
         )
-        self.assertGreaterEqual(
-            self.client.rename_object(bucket, "dir/dst.bin", "dir/src/", session=sess).status, 400
+        self.assert_rejected(
+            self.client.rename_object(bucket, "dir/dst.bin", "dir/src/", session=sess),
+            allowed_statuses=(400,),
+            msg="Rename source trailing slash",
         )
 
         # Rename to missing target
@@ -953,7 +1140,7 @@ class TestE2E07RenameObject(ExpressTestCase):
         # Invalid ClientToken (empty, >64 chars, whitespace/non-visible ASCII) rejected
         for bad_tok in ("", "x" * 65, "bad token with space"):
             res = self.client.rename_object(bucket, "c.txt", "a.txt", session=sess, client_token=bad_tok)
-            self.assertGreaterEqual(res.status, 400, f"Invalid ClientToken {bad_tok!r} must fail")
+            self.assert_rejected(res, allowed_statuses=(400,), msg=f"Invalid ClientToken {bad_tok!r}")
 
         # Valid ClientToken: first call succeeds, identical replay returns 200, mutated params -> IdempotentParameterMismatch
         token = "tok-" + secrets.token_hex(8)
@@ -979,14 +1166,39 @@ class TestE2E07RenameObject(ExpressTestCase):
         )
         self.assertEqual(replay.status, 200, f"Idempotent replay failed: {replay.status} {replay.text()}")
 
-        # Omitting a conditional header on replay mutates request parameters -> IdempotentParameterMismatch
+        # Omitting a conditional header on replay mutates request parameters -> exact IdempotentParameterMismatch
         cond_mismatch = self.client.rename_object(bucket, "c.txt", "a.txt", session=sess, client_token=token)
-        self.assertGreaterEqual(cond_mismatch.status, 400)
-        self.assertEqual(cond_mismatch.error_code(), "IdempotentParameterMismatch")
+        self.assert_rejected(
+            cond_mismatch,
+            allowed_statuses=(400,),
+            expected_code="IdempotentParameterMismatch",
+            msg="ClientToken replay omitting conditional header",
+        )
 
         mismatch = self.client.rename_object(bucket, "d.txt", "b.txt", session=sess, client_token=token)
-        self.assertGreaterEqual(mismatch.status, 400)
-        self.assertEqual(mismatch.error_code(), "IdempotentParameterMismatch")
+        self.assert_rejected(
+            mismatch,
+            allowed_statuses=(400,),
+            expected_code="IdempotentParameterMismatch",
+            msg="ClientToken replay with different keys",
+        )
+
+    def test_e2e07_rename_preserves_key_starting_with_bucket_name(self) -> None:
+        """RenameObject on a key literally starting with `<bucket_name>/report.parquet` MUST NOT strip `<bucket_name>/`."""
+        bucket = self.make_dir_bucket("e2e07-bktpref")
+        sess = self.rw_session(bucket)
+        src_key = f"{bucket}/report.parquet"
+        dst_key = f"{bucket}/report-renamed.parquet"
+        payload = s3x.deterministic_bytes("bkt-pref-key", 2048)
+
+        self.assertEqual(self.client.put_object(bucket, src_key, payload, session=sess).status, 200)
+        # x-amz-rename-source carries the key only (with optional single leading '/'), never stripping `<bucket>/`
+        ren = self.client.rename_object(bucket, dst_key, src_key, session=sess)
+        self.assertEqual(ren.status, 200, f"Rename of key starting with bucket name failed: {ren.status} {ren.text()}")
+        self.assertEqual(self.client.head_object(bucket, src_key, session=sess).status, 404)
+        got = self.client.get_object(bucket, dst_key, session=sess)
+        self.assertEqual(got.status, 200)
+        self.assertEqual(got.body, payload)
 
 
 # ===========================================================================
@@ -1000,10 +1212,20 @@ class TestE2E08DirectoryListingAndConditionalDeletes(ExpressTestCase):
         sess = self.rw_session(bucket)
 
         # Reject non-'/' delimiter, start-after, and non-trailing-slash prefix with delimiter='/'
-        self.assertGreaterEqual(self.client.list_objects_v2(bucket, delimiter="-", session=sess).status, 400)
-        self.assertGreaterEqual(self.client.list_objects_v2(bucket, start_after="a", session=sess).status, 400)
-        self.assertGreaterEqual(
-            self.client.list_objects_v2(bucket, prefix="dir", delimiter="/", session=sess).status, 400
+        self.assert_rejected(
+            self.client.list_objects_v2(bucket, delimiter="-", session=sess),
+            allowed_statuses=(400,),
+            msg="ListObjectsV2 non-'/' delimiter",
+        )
+        self.assert_rejected(
+            self.client.list_objects_v2(bucket, start_after="a", session=sess),
+            allowed_statuses=(400,),
+            msg="ListObjectsV2 start-after on directory bucket",
+        )
+        self.assert_rejected(
+            self.client.list_objects_v2(bucket, prefix="dir", delimiter="/", session=sess),
+            allowed_statuses=(400,),
+            msg="ListObjectsV2 non-trailing-slash prefix with delimiter '/'",
         )
 
         # Seed static object set + MPU-only directory
@@ -1042,6 +1264,14 @@ class TestE2E08DirectoryListingAndConditionalDeletes(ExpressTestCase):
             tok = parsed["NextContinuationToken"]
         self.assertEqual(len(collected), len(expected_keys))
         self.assertEqual(set(collected), set(expected_keys))
+
+        # max-keys=0 MUST return IsTruncated=false and NO NextContinuationToken
+        zero_resp = self.client.list_objects_v2(bucket, prefix="data/", delimiter="/", max_keys=0, session=sess)
+        self.assertEqual(zero_resp.status, 200, zero_resp.text())
+        zero_parsed = s3x.parse_list_objects_v2_xml(zero_resp.body)
+        self.assertEqual(zero_parsed["Keys"], [])
+        self.assertFalse(zero_parsed["IsTruncated"], "ListObjectsV2 max-keys=0 must return IsTruncated=false")
+        self.assertIsNone(zero_parsed["NextContinuationToken"], "ListObjectsV2 max-keys=0 must omit NextContinuationToken")
 
     def test_e2e08_conditional_delete_object_and_batch_delete_objects(self) -> None:
         bucket = self.make_dir_bucket("e2e08-del")
@@ -1106,11 +1336,32 @@ class TestE2E08DirectoryListingAndConditionalDeletes(ExpressTestCase):
         self.assertEqual(q_del, [])
         self.assertEqual(q_err, [])
 
-        # Blank-key and malformed XML rejected at request level
-        blank_resp = self.client.delete_objects(bucket, [{"Key": "   "}], session=sess)
-        self.assertGreaterEqual(blank_resp.status, 400, "All-whitespace key in DeleteObjects must fail")
+        # DeleteObjects with <ETag>""</ETag> MUST fail precondition and keep the object intact!
+        self.assertEqual(self.client.put_object(bucket, "batch/empty-etag.bin", b"survive", session=sess).status, 200)
+        empty_etag_resp = self.client.delete_objects(
+            bucket, [{"Key": "batch/empty-etag.bin", "ETag": '""'}], session=sess
+        )
+        self.assertEqual(empty_etag_resp.status, 200, empty_etag_resp.text())
+        ee_del, ee_err = s3x.parse_delete_objects_xml(empty_etag_resp.body)
+        self.assertEqual(ee_del, [], 'DeleteObjects with <ETag>""</ETag> must not delete live object')
+        self.assertEqual(len(ee_err), 1)
+        self.assertEqual(ee_err[0]["Key"], "batch/empty-etag.bin")
+        self.assertEqual(self.client.get_object(bucket, "batch/empty-etag.bin", session=sess).body, b"survive")
+
+        # Whitespace key " " is a valid S3 key and MUST be accepted and deletable via DeleteObjects
+        self.assertEqual(self.client.put_object(bucket, " ", b"space-key", session=sess).status, 200)
+        space_del = self.client.delete_objects(bucket, [{"Key": " "}], session=sess)
+        self.assertEqual(space_del.status, 200, space_del.text())
+        sp_deleted, sp_errors = s3x.parse_delete_objects_xml(space_del.body)
+        self.assertEqual(sp_errors, [], f"Whitespace key ' ' deletion failed: {sp_errors}")
+        self.assertEqual([d["Key"] for d in sp_deleted], [" "])
+        self.assertEqual(self.client.head_object(bucket, " ", session=sess).status, 404)
+
+        # Empty key "" and malformed XML rejected at request level
+        empty_resp = self.client.delete_objects(bucket, [{"Key": ""}], session=sess)
+        self.assert_rejected(empty_resp, allowed_statuses=(400,), msg="Empty key in DeleteObjects")
         bad_xml_resp = self.client.delete_objects(bucket, [], raw_body=b"<Delete><Broken", session=sess)
-        self.assertGreaterEqual(bad_xml_resp.status, 400, "Malformed DeleteObjects XML must fail")
+        self.assert_rejected(bad_xml_resp, allowed_statuses=(400,), msg="Malformed DeleteObjects XML")
 
 
 # ===========================================================================
@@ -1128,7 +1379,7 @@ class TestE2E09MultipartUploadAndBidirectionalCopy(ExpressTestCase):
         self.assertEqual(init.status, 200, init.text())
         uid = xml_find_text(init.xml(), "UploadId") or ""
 
-        p1 = s3x.deterministic_bytes("mpu-p1", 8192)
+        p1 = s3x.deterministic_bytes("mpu-p1", s3x.MIN_MPU_NON_FINAL_PART_BYTES)
         p2 = s3x.deterministic_bytes("mpu-p2", 4096)
         up1 = self.client.upload_part(bucket, key, uid, 1, p1, session=sess)
         up2 = self.client.upload_part(bucket, key, uid, 2, p2, session=sess)
@@ -1147,13 +1398,13 @@ class TestE2E09MultipartUploadAndBidirectionalCopy(ExpressTestCase):
 
         # Non-contiguous part list rejected
         gap = self.client.complete_multipart_upload(bucket, key, uid, [(1, e1), (3, e2)], session=sess)
-        self.assertGreaterEqual(gap.status, 400, "Non-contiguous MPU part numbers must fail")
+        self.assert_rejected(gap, allowed_statuses=(400,), msg="Non-contiguous MPU part numbers")
 
         # Wrong x-amz-mp-object-size rejected
         bad_sz = self.client.complete_multipart_upload(
             bucket, key, uid, [(1, e1), (2, e2)], mp_object_size=len(p1) + len(p2) + 1, session=sess
         )
-        self.assertGreaterEqual(bad_sz.status, 400, "Mismatched x-amz-mp-object-size must fail")
+        self.assert_rejected(bad_sz, allowed_statuses=(400,), msg="Mismatched x-amz-mp-object-size")
 
         # Exact contiguous complete succeeds
         comp = self.client.complete_multipart_upload(
@@ -1164,13 +1415,49 @@ class TestE2E09MultipartUploadAndBidirectionalCopy(ExpressTestCase):
         self.assertIsNone(parsed["error_code"], f"Embedded CompleteMPU error: {parsed}")
         self.assertEqual(self.client.get_object(bucket, key, session=sess).body, p1 + p2)
 
+    def test_e2e09_mpu_non_final_part_under_5mib_fails_entity_too_small(self) -> None:
+        """Completing a 2-part MPU where non-final part 1 < 5 MiB MUST fail with 400 EntityTooSmall."""
+        bucket = self.make_dir_bucket("e2e09-small")
+        sess = self.rw_session(bucket)
+        key = "mpu/too-small.bin"
+        init = self.client.create_multipart_upload(bucket, key, session=sess)
+        self.assertEqual(init.status, 200, init.text())
+        uid = xml_find_text(init.xml(), "UploadId") or ""
+
+        up1 = self.client.upload_part(bucket, key, uid, 1, s3x.deterministic_bytes("tiny-p1", 8192), session=sess)
+        up2 = self.client.upload_part(bucket, key, uid, 2, s3x.deterministic_bytes("tiny-p2", 4096), session=sess)
+        self.assertEqual(up1.status, 200)
+        self.assertEqual(up2.status, 200)
+        comp = self.client.complete_multipart_upload(
+            bucket, key, uid, [(1, up1.header("etag") or ""), (2, up2.header("etag") or "")], session=sess
+        )
+        self.assert_rejected(
+            comp,
+            allowed_statuses=(400,),
+            expected_code="EntityTooSmall",
+            msg="Non-final MPU part < 5 MiB must fail with EntityTooSmall",
+        )
+        self.assertEqual(self.client.abort_multipart_upload(bucket, key, uid, session=sess).status, 204)
+
     def test_e2e09_bidirectional_copy_and_upload_part_copy(self) -> None:
         dir_b = self.make_dir_bucket("e2e09-dir")
         gen_b = self.make_gen_bucket("e2e09-gen")
         sess = self.rw_session(dir_b)
 
-        gen_data = s3x.deterministic_bytes("gen-to-dir", 6144)
+        part1_len = s3x.MIN_MPU_NON_FINAL_PART_BYTES
+        part2_len = 4096
+        gen_data = s3x.deterministic_bytes("gen-to-dir", part1_len + part2_len)
         self.assertEqual(self.client.put_general_object(gen_b, "src/gen.bin", gen_data).status, 200)
+
+        # Cross-bucket CopyObject carrying a single-bucket S3 Express session token MUST be rejected!
+        bad_copy = self.client.copy_object_to_directory(
+            dir_b, "from-gen-sess.bin", f"/{gen_b}/src/gen.bin", session=sess
+        )
+        self.assert_rejected(
+            bad_copy,
+            allowed_statuses=(400, 403),
+            msg="Cross-bucket CopyObject with single-bucket x-amz-s3session-token",
+        )
 
         # General -> Directory CopyObject (IAM auth)
         cp1 = self.client.copy_object_to_directory(dir_b, "from-gen.bin", f"/{gen_b}/src/gen.bin")
@@ -1182,15 +1469,20 @@ class TestE2E09MultipartUploadAndBidirectionalCopy(ExpressTestCase):
         self.assertEqual(cp2.status, 200, cp2.text())
         self.assertEqual(self.client.get_general_object(gen_b, "from-dir.bin").body, gen_data)
 
-        # UploadPartCopy from general bucket into directory bucket MPU
+        # UploadPartCopy from general bucket into directory bucket MPU (5 MiB part 1 + 4 KiB part 2)
         init = self.client.create_multipart_upload(dir_b, "upc-out.bin", session=sess)
         self.assertEqual(init.status, 200)
         uid = xml_find_text(init.xml(), "UploadId") or ""
         upc1 = self.client.upload_part_copy(
-            dir_b, "upc-out.bin", uid, 1, f"/{gen_b}/src/gen.bin", copy_source_range="bytes=0-2047"
+            dir_b, "upc-out.bin", uid, 1, f"/{gen_b}/src/gen.bin", copy_source_range=f"bytes=0-{part1_len - 1}"
         )
         upc2 = self.client.upload_part_copy(
-            dir_b, "upc-out.bin", uid, 2, f"/{gen_b}/src/gen.bin", copy_source_range="bytes=2048-6143"
+            dir_b,
+            "upc-out.bin",
+            uid,
+            2,
+            f"/{gen_b}/src/gen.bin",
+            copy_source_range=f"bytes={part1_len}-{part1_len + part2_len - 1}",
         )
         self.assertEqual(upc1.status, 200, upc1.text())
         self.assertEqual(upc2.status, 200, upc2.text())
@@ -1214,24 +1506,44 @@ class TestE2E09MultipartUploadAndBidirectionalCopy(ExpressTestCase):
 
 class TestE2E10LegacyCompatAndUnsupportedMatrix(ExpressTestCase):
     def test_e2e10_legacy_dash_x_s3_general_bucket_preserved(self) -> None:
-        legacy_name = f"legacy-{secrets.token_hex(4)}--{self.cfg.az_id}--x-s3"
-        cr = self.client.create_general_bucket(legacy_name)
-        self.assertIn(cr.status, (200, 204), cr.text())
-        self._gen_buckets_to_clean.append(legacy_name)
+        # New general-purpose CreateBucket with reserved --x-s3 or --xa-s3 suffix MUST be rejected (400 InvalidBucketName)
+        for reserved_name in (
+            f"new-gp-{secrets.token_hex(4)}--{self.cfg.az_id}--x-s3",
+            f"new-gp-{secrets.token_hex(4)}--{self.cfg.az_id}--xa-s3",
+        ):
+            cr = self.client.create_general_bucket(reserved_name)
+            self.assert_rejected(
+                cr,
+                allowed_statuses=(400,),
+                expected_code="InvalidBucketName",
+                msg=f"New general-purpose CreateBucket with reserved suffix {reserved_name}",
+            )
 
-        self.assertEqual(self.client.put_general_object(legacy_name, "k.txt", b"legacy-ok").status, 200)
-        self.assertEqual(self.client.get_general_object(legacy_name, "k.txt").body, b"legacy-ok")
+        # If a pre-upgrade legacy --x-s3 general-purpose bucket is provided (or pre-seeded in selftest),
+        # verify it stays readable/writable via general S3, isolated from ListDirectoryBuckets, and cannot issue sessions.
+        legacy_name = os.environ.get("RUSTFS_LEGACY_X_S3_BUCKET", "").strip()
+        if not legacy_name and _SELFTEST_SERVER is not None:
+            legacy_name = f"legacy-preupgrade-{secrets.token_hex(4)}--{self.cfg.az_id}--x-s3"
+            _SELFTEST_SERVER.seed_legacy_general_bucket(legacy_name)
+            self._gen_buckets_to_clean.append(legacy_name)
 
-        # Present in general ListBuckets, absent from ListDirectoryBuckets
-        gen_names = [xml_find_text(e, "Name") for e in xml_find_all(self.client.list_general_buckets().xml(), "Bucket")]
-        self.assertIn(legacy_name, gen_names)
-        dir_names = [b["Name"] for b in s3x.parse_list_directory_buckets_xml(self.client.list_directory_buckets().body)[0]]
-        self.assertNotIn(legacy_name, dir_names)
+        if legacy_name:
+            probe_key = f"legacy-check-{secrets.token_hex(4)}.txt"
+            self.assertEqual(self.client.put_general_object(legacy_name, probe_key, b"legacy-ok").status, 200)
+            self.assertEqual(self.client.get_general_object(legacy_name, probe_key).body, b"legacy-ok")
 
-        # Cannot create an Express session against a legacy general-purpose bucket
-        sess_attempt = self.client.create_session(legacy_name)
-        self.assertGreaterEqual(sess_attempt.status, 400, "Legacy general bucket must not issue Express sessions")
-        self.client.delete_general_object(legacy_name, "k.txt")
+            gen_names = [xml_find_text(e, "Name") for e in xml_find_all(self.client.list_general_buckets().xml(), "Bucket")]
+            self.assertIn(legacy_name, gen_names)
+            dir_names = [b["Name"] for b in s3x.parse_list_directory_buckets_xml(self.client.list_directory_buckets().body)[0]]
+            self.assertNotIn(legacy_name, dir_names)
+
+            sess_attempt = self.client.create_session(legacy_name)
+            self.assert_rejected(
+                sess_attempt,
+                allowed_statuses=(400, 403, 404),
+                msg="Legacy general bucket must not issue Express sessions",
+            )
+            self.client.delete_general_object(legacy_name, probe_key)
 
     def test_e2e10_all_66_unsupported_and_11_unclassified_ops_rejected_with_zero_side_effects(self) -> None:
         bucket = self.make_dir_bucket("e2e10-unsup")
@@ -1251,8 +1563,16 @@ class TestE2E10LegacyCompatAndUnsupportedMatrix(ExpressTestCase):
                     failures.append(f"ListBuckets leaked directory bucket or failed: {r.status}")
                 continue
             resp = self.client.probe_operation_on_directory(spec, bucket, "sentinel.txt", session=sess)
-            if resp.status < 400:
-                failures.append(f"{spec.operation} ({spec.classification}) unexpectedly returned HTTP {resp.status}")
+            code = resp.error_code()
+            if resp.status not in s3x.UNSUPPORTED_REJECTION_STATUSES:
+                failures.append(
+                    f"{spec.operation} ({spec.classification}) returned HTTP {resp.status} "
+                    f"(code={code!r}); expected one of {sorted(s3x.UNSUPPORTED_REJECTION_STATUSES)}"
+                )
+            elif code in s3x.FORBIDDEN_REJECTION_ERROR_CODES:
+                failures.append(
+                    f"{spec.operation} ({spec.classification}) failed with forbidden signing error {code!r}"
+                )
 
         self.assertEqual(failures, [], f"Unsupported/unclassified rejections failed: {failures[:10]}")
 
@@ -1304,4 +1624,8 @@ class TestE2E11ObjectReadsAndConsistency(ExpressTestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    argv = list(sys.argv)
+    if "--selftest" in argv:
+        os.environ["RUSTFS_EXPRESS_SELFTEST"] = "1"
+        argv.remove("--selftest")
+    unittest.main(argv=argv)

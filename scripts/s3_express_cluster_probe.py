@@ -5,10 +5,12 @@ Designed for single-node (1x1, 1x4), multi-node (3x2, 4x4, 8x8), and hot/cold
 expanded topologies (1x1+1x1, 1x4+1x4, 3x2+3x2, 4x4+4x4+4x4, 8x8+8x8).
 
 Phases:
-  - ``seed``:    Creates directory buckets, general & legacy ``--x-s3`` buckets,
-                 multi-segment Append chains, Rename chains with ClientToken,
-                 active incomplete MPUs, Access Points + Policy + Scope + Tags,
-                 and Bucket Policy/Encryption/Lifecycle/Inventory/Metrics configs.
+  - ``seed``:    Creates directory buckets and ordinary general buckets, verifies
+                 that new general-purpose ``--x-s3`` / ``--xa-s3`` names are
+                 rejected with ``400 InvalidBucketName``, and seeds multi-segment
+                 Append chains, Rename chains with ClientToken, active incomplete
+                 MPUs, Access Points + Policy + Scope + Tags, and Bucket
+                 Policy/Encryption/Lifecycle/Inventory/Metrics configs.
   - ``verify``:  Re-verifies every seeded artifact (SHA-256 + CRC64NVME + ETag +
                  cross-segment Range + metadata + IAM/session cross-node usage +
                  active MPU durability + Access Points + configs) across ALL old
@@ -137,7 +139,7 @@ def run_seed_phase(
 
     dir_bucket = s3x.unique_directory_bucket(f"probe-{run_id}", cfg.az_id)
     gen_bucket = f"probe-gen-{run_id}"
-    legacy_gen_bucket = f"probe-legacy-{run_id}--{cfg.az_id}--x-s3"
+    legacy_gen_bucket = os.environ.get("RUSTFS_LEGACY_X_S3_BUCKET", "").strip()
     ap_name = s3x.format_access_point_name(f"probeap-{run_id}", cfg.az_id)
     bkt_arn = s3x.directory_bucket_arn(dir_bucket, cfg.region, cfg.account_id)
 
@@ -151,6 +153,7 @@ def run_seed_phase(
         "directory_bucket": dir_bucket,
         "general_bucket": gen_bucket,
         "legacy_general_bucket": legacy_gen_bucket,
+        "reserved_suffix_guard_verified": False,
         "access_point_name": ap_name,
         "access_point_alias": ap_name,
         "append_objects": [],
@@ -160,16 +163,27 @@ def run_seed_phase(
         "tags": {"suite": "s3-express", "probe_run": run_id},
     }
 
-    # 1. Create directory bucket with tags + general & legacy --x-s3 general buckets
+    # 1. Create directory bucket with tags + ordinary general bucket; assert new GP --x-s3 / --xa-s3 rejected
     def _create_buckets() -> str:
         r = client.create_directory_bucket(dir_bucket, tags=[("suite", "s3-express"), ("probe_run", run_id)])
         if r.status != 200:
-            raise RuntimeError(f"CreateBucket({dir_bucket}) -> {r.status}: {r.text()[:160]}")
-        for gb in (gen_bucket, legacy_gen_bucket):
-            gr = client.create_general_bucket(gb)
-            if gr.status not in (200, 204):
-                raise RuntimeError(f"CreateGeneralBucket({gb}) -> {gr.status}: {gr.text()[:160]}")
-        return f"created {dir_bucket}, {gen_bucket}, {legacy_gen_bucket}"
+            raise RuntimeError(f"CreateBucket({dir_bucket}) -> {r.status}: {s3x.redact_express_secrets(r.text()[:160])}")
+        gr = client.create_general_bucket(gen_bucket)
+        if gr.status not in (200, 204):
+            raise RuntimeError(f"CreateGeneralBucket({gen_bucket}) -> {gr.status}: {s3x.redact_express_secrets(gr.text()[:160])}")
+        for reserved_name in (
+            f"probe-res-{run_id}--{cfg.az_id}--x-s3",
+            f"probe-res-{run_id}--{cfg.az_id}--xa-s3",
+        ):
+            rr = client.create_general_bucket(reserved_name)
+            code = rr.error_code()
+            if rr.status != 400 or code != "InvalidBucketName":
+                raise RuntimeError(
+                    f"Reserved GP CreateBucket({reserved_name}) expected 400 InvalidBucketName, "
+                    f"got status={rr.status} code={code!r}"
+                )
+        state["reserved_suffix_guard_verified"] = True
+        return f"created {dir_bucket}, {gen_bucket}; verified 400 InvalidBucketName on reserved GP --x-s3/--xa-s3"
 
     ok, ms, detail = _timed(_create_buckets)
     report.add("seed.buckets", ok, primary_ep, ms, str(detail))
@@ -177,7 +191,18 @@ def run_seed_phase(
         state_file.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
         return state
 
-    sess = s3x.parse_create_session_xml(client.create_session(dir_bucket, session_mode="ReadWrite").body)
+    sess_resp = client.create_session(dir_bucket, session_mode="ReadWrite")
+    if sess_resp.status != 200:
+        report.add(
+            "seed.create_session",
+            False,
+            primary_ep,
+            sess_resp.elapsed_ms,
+            s3x.redact_express_secrets(f"CreateSession failed: {sess_resp.status} {sess_resp.text()[:160]}"),
+        )
+        state_file.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+        return state
+    sess = s3x.parse_create_session_xml(sess_resp.body, sess_resp.headers)
 
     # 2. Seed multi-segment Append chain (inline -> segmented promotion)
     def _seed_append_chain() -> str:
@@ -257,17 +282,16 @@ def run_seed_phase(
     ok, ms, detail = _timed(_seed_rename_chain)
     report.add("seed.rename_chain", ok, primary_ep, ms, str(detail))
 
-    # 4. Seed general & legacy --x-s3 general bucket objects
+    # 4. Seed ordinary general bucket object
     def _seed_general_objects() -> str:
-        for gb in (gen_bucket, legacy_gen_bucket):
-            data = s3x.deterministic_bytes(f"{run_id}:gen:{gb}", 4096)
-            r = client.put_general_object(gb, "historical.bin", data)
-            if r.status != 200:
-                raise RuntimeError(f"PutGeneral({gb}) failed: {r.status}")
-            state["general_objects"].append(
-                {"bucket": gb, "key": "historical.bin", "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
-            )
-        return "seeded general + legacy --x-s3 objects"
+        data = s3x.deterministic_bytes(f"{run_id}:gen:{gen_bucket}", 4096)
+        r = client.put_general_object(gen_bucket, "historical.bin", data)
+        if r.status != 200:
+            raise RuntimeError(f"PutGeneral({gen_bucket}) failed: {r.status}")
+        state["general_objects"].append(
+            {"bucket": gen_bucket, "key": "historical.bin", "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        )
+        return f"seeded general object in {gen_bucket}"
 
     ok, ms, detail = _timed(_seed_general_objects)
     report.add("seed.general_objects", ok, primary_ep, ms, str(detail))
@@ -350,7 +374,10 @@ def run_verify_phase(
             False,
             endpoints[0],
             rw_resp.elapsed_ms,
-            f"CreateSession failed rw={rw_resp.status} ro={ro_resp.status}",
+            s3x.redact_express_secrets(
+                f"CreateSession failed rw={rw_resp.status} ({rw_resp.error_code()}) "
+                f"ro={ro_resp.status} ({ro_resp.error_code()})"
+            ),
         )
         return
     rw_sess = s3x.parse_create_session_xml(rw_resp.body, rw_resp.headers)
@@ -371,9 +398,21 @@ def run_verify_phase(
             gen_names = {xml_find_text(e, "Name") for e in xml_find_all(c.list_general_buckets().xml(), "Bucket")}
             if dir_bucket in gen_names:
                 raise RuntimeError("directory bucket leaked into ListBuckets")
-            if state["legacy_general_bucket"] not in gen_names or state["legacy_general_bucket"] in dir_names:
+            gen_bkt = state.get("general_bucket")
+            if gen_bkt and (gen_bkt not in gen_names or gen_bkt in dir_names):
+                raise RuntimeError(f"general bucket {gen_bkt} isolation broken")
+            legacy_bkt = state.get("legacy_general_bucket")
+            if legacy_bkt and (legacy_bkt not in gen_names or legacy_bkt in dir_names):
                 raise RuntimeError("legacy --x-s3 general bucket isolation broken")
-            return "discovery & isolation intact"
+            # Confirm reserved --x-s3 / --xa-s3 suffixes remain rejected for new GP CreateBucket
+            for suf in ("--x-s3", "--xa-s3"):
+                chk = c.create_general_bucket(f"verify-res-{secrets.token_hex(3)}--{cfg.az_id}{suf}")
+                if chk.status != 400 or chk.error_code() != "InvalidBucketName":
+                    raise RuntimeError(
+                        f"Reserved GP CreateBucket({suf}) expected 400 InvalidBucketName, "
+                        f"got status={chk.status} code={chk.error_code()!r}"
+                    )
+            return "discovery, isolation & reserved suffix guard intact"
 
         ok, ms, detail = _timed(_chk_discovery)
         report.add("verify.discovery_and_isolation", ok, ep, ms, str(detail))
@@ -456,11 +495,27 @@ def run_verify_phase(
             if c.get_access_point(ap_name).status != 200:
                 raise RuntimeError("AccessPoint missing")
             ap_host = cfg.access_point_host(ap_alias)
-            ap_s = s3x.parse_create_session_xml(c.create_session(dir_bucket, session_mode="ReadWrite", host_override=ap_host).body)
+            ap_s_resp = c.create_session(dir_bucket, session_mode="ReadWrite", host_override=ap_host)
+            if ap_s_resp.status != 200:
+                raise RuntimeError(
+                    s3x.redact_express_secrets(
+                        f"AP CreateSession failed: {ap_s_resp.status} ({ap_s_resp.error_code()})"
+                    )
+                )
+            ap_s = s3x.parse_create_session_xml(ap_s_resp.body, ap_s_resp.headers)
             if c.get_object(dir_bucket, "scoped/append-chain.bin", session=ap_s, host_override=ap_host).status != 200:
                 raise RuntimeError("In-scope AP GetObject failed")
-            if c.rename_object(dir_bucket, "scoped/ap-ren.bin", "scoped/append-chain.bin", session=ap_s, host_override=ap_host).status < 400:
-                raise RuntimeError("RenameObject via Access Point was not blocked")
+            ap_ren = c.rename_object(
+                dir_bucket, "scoped/ap-ren.bin", "scoped/append-chain.bin", session=ap_s, host_override=ap_host
+            )
+            if (
+                ap_ren.status not in s3x.VALID_REJECTION_STATUSES
+                or ap_ren.error_code() in s3x.FORBIDDEN_REJECTION_ERROR_CODES
+            ):
+                raise RuntimeError(
+                    f"RenameObject via Access Point expected clean 4xx/501 rejection, "
+                    f"got status={ap_ren.status} code={ap_ren.error_code()!r}"
+                )
             return "MPU + AP + Tags + Policy/Lifecycle/Inventory/Metrics verified"
 
         ok, ms, detail = _timed(_chk_mpu_and_configs)
@@ -483,7 +538,19 @@ def run_stress_phase(
 ) -> None:
     dir_bucket = state["directory_bucket"]
     c0 = s3x.ExpressClient(cfg, endpoint_override=endpoints[0])
-    sess = s3x.parse_create_session_xml(c0.create_session(dir_bucket, session_mode="ReadWrite").body)
+    sess_resp = c0.create_session(dir_bucket, session_mode="ReadWrite")
+    if sess_resp.status != 200:
+        report.add(
+            "stress.create_session",
+            False,
+            endpoints[0],
+            sess_resp.elapsed_ms,
+            s3x.redact_express_secrets(
+                f"CreateSession failed: {sess_resp.status} ({sess_resp.error_code()})"
+            ),
+        )
+        return
+    sess = s3x.parse_create_session_xml(sess_resp.body, sess_resp.headers)
 
     # 1. Parallel Append same-offset race across nodes
     race_key = f"stress/race-{secrets.token_hex(4)}.bin"
@@ -541,28 +608,30 @@ def run_stress_phase(
         f"ops={iterations}, failures={len(crud_fails)}" + (f" sample={crud_fails[0]}" if crud_fails else ""),
     )
 
-    # 3. Malformed-input / API fuzz batch (must never crash with 500 or corrupt state)
+    # 3. Malformed-input / API fuzz batch (must return clean 4xx, never 2xx, 5xx, or SignatureDoesNotMatch)
     t0 = time.monotonic()
-    fuzz_5xx = 0
+    fuzz_bad: list[str] = []
     fuzz_probes = [
-        lambda: c0.put_object(dir_bucket, "stress/fuzz.bin", b"x", session=sess, headers={"x-amz-write-offset-bytes": "not-a-number"}),
-        lambda: c0.put_object(dir_bucket, "stress/fuzz.bin", b"x", session=sess, write_offset_bytes=999999),
-        lambda: c0.rename_object(dir_bucket, "stress/trailing/", "scoped/append-chain.bin", session=sess),
-        lambda: c0.rename_object(dir_bucket, "stress/badtok.bin", "scoped/append-chain.bin", session=sess, client_token="invalid space"),
-        lambda: c0.list_objects_v2(dir_bucket, delimiter=":", session=sess),
-        lambda: c0.list_objects_v2(dir_bucket, start_after="a", session=sess),
-        lambda: c0.delete_objects(dir_bucket, [], raw_body=b"<Delete><Truncated", session=sess),
+        ("bad_offset_nan", lambda: c0.put_object(dir_bucket, "stress/fuzz.bin", b"x", session=sess, headers={"x-amz-write-offset-bytes": "not-a-number"})),
+        ("bad_offset_oob", lambda: c0.put_object(dir_bucket, "stress/fuzz.bin", b"x", session=sess, write_offset_bytes=999999)),
+        ("rename_trailing_slash", lambda: c0.rename_object(dir_bucket, "stress/trailing/", "scoped/append-chain.bin", session=sess)),
+        ("rename_bad_token", lambda: c0.rename_object(dir_bucket, "stress/badtok.bin", "scoped/append-chain.bin", session=sess, client_token="invalid space")),
+        ("list_bad_delimiter", lambda: c0.list_objects_v2(dir_bucket, delimiter=":", session=sess)),
+        ("list_start_after", lambda: c0.list_objects_v2(dir_bucket, start_after="a", session=sess)),
+        ("delete_malformed_xml", lambda: c0.delete_objects(dir_bucket, [], raw_body=b"<Delete><Truncated", session=sess)),
     ]
-    for probe_fn in fuzz_probes:
+    for label, probe_fn in fuzz_probes:
         r = probe_fn()
-        if r.status == 500 or r.status < 400:
-            fuzz_5xx += 1
+        code = r.error_code()
+        if r.status < 400 or r.status >= 500 or code in s3x.FORBIDDEN_REJECTION_ERROR_CODES:
+            fuzz_bad.append(f"{label}:status={r.status}:code={code}")
     report.add(
         "stress.protocol_fuzz_guard",
-        fuzz_5xx == 0,
+        len(fuzz_bad) == 0,
         endpoints[0],
         (time.monotonic() - t0) * 1000.0,
-        f"probes={len(fuzz_probes)}, unexpected_500_or_2xx={fuzz_5xx}",
+        f"probes={len(fuzz_probes)}, unexpected={len(fuzz_bad)}"
+        + (f" sample={fuzz_bad[0]}" if fuzz_bad else ""),
     )
 
     c0.delete_object(dir_bucket, race_key, session=sess)
@@ -571,7 +640,7 @@ def run_stress_phase(
         "iterations": iterations,
         "append_race_winners": winners,
         "crud_failures": len(crud_fails),
-        "fuzz_unexpected": fuzz_5xx,
+        "fuzz_unexpected": len(fuzz_bad),
     }
 
 
@@ -595,9 +664,9 @@ def run_cleanup_phase(
             c.force_cleanup_directory_bucket(state["directory_bucket"])
         for obj in state.get("general_objects", []):
             c.delete_general_object(obj["bucket"], obj["key"])
-        for gb in (state.get("general_bucket"), state.get("legacy_general_bucket")):
-            if gb:
-                c.delete_general_bucket(gb)
+        gen_bkt = state.get("general_bucket")
+        if gen_bkt:
+            c.delete_general_bucket(gen_bkt)
         return "cleaned all seeded Express and general resources"
 
     ok, ms, detail = _timed(_clean)
@@ -666,7 +735,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             owned_tmp = tempfile.TemporaryDirectory(prefix="rustfs-express-probe.")
             state_file = Path(owned_tmp.name) / "express-probe-state.json"
 
-        report = ProbeReport(topology=args.topology, phase=args.phase, nodes_checked=list(endpoints))
+        effective_topology = "selftest-loopback" if args.selftest else args.topology
+        report = ProbeReport(topology=effective_topology, phase=args.phase, nodes_checked=list(endpoints))
 
         if args.phase == "seed":
             run_seed_phase(cfg, endpoints, state_file, report)

@@ -3380,6 +3380,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Fail-closed release gate: missing toolchains or skipped required SDKs fail the gate.",
     )
     parser.add_argument(
+        "--allow-skip-missing-toolchains",
+        action="store_true",
+        help="Explicitly allow skipping missing toolchains under --suite s3-express (defaults to fail-closed).",
+    )
+    parser.add_argument(
         "--missing-toolchain",
         choices=("fail", "skip"),
         default=None,
@@ -3419,6 +3424,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 forwarded.extend(["--tls-ca-bundle", str(args.tls_ca_bundle)])
             if args.release_gate:
                 forwarded.append("--release-gate")
+            if args.allow_skip_missing_toolchains:
+                forwarded.append("--allow-skip-missing-toolchains")
             if args.missing_toolchain is not None:
                 forwarded.extend(["--missing-toolchain", args.missing_toolchain])
             if args.generate_only is not None:

@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { ConsoleMessage, Page, Request, Route } from "@playwright/test";
 import { expect, test } from "../fixtures";
 import { consolePath } from "../console-path";
@@ -9,9 +12,25 @@ const AZ_ID = process.env.RUSTFS_AZ_ID || "use1-az1";
 const REGION = process.env.RUSTFS_REGION || "us-east-1";
 const ACCOUNT_ID = process.env.RUSTFS_ACCOUNT_ID || "123456789012";
 
+/**
+ * Live RustFS + Console mode is activated whenever RUSTFS_CONSOLE_URL, CONSOLE_URL,
+ * or CONSOLE_EXPRESS_LIVE=1 is configured (unless CONSOLE_EXPRESS_MOCK=1 explicitly
+ * requests offline mock fallback mode). In live mode, no global page.route mocks
+ * are installed.
+ */
+const LIVE_MODE =
+  process.env.CONSOLE_EXPRESS_MOCK !== "1" &&
+  (process.env.CONSOLE_EXPRESS_LIVE === "1" ||
+    Boolean(process.env.RUSTFS_CONSOLE_URL) ||
+    Boolean(process.env.CONSOLE_URL));
+
 const SENSITIVE_PATTERNS: readonly RegExp[] = [
   /x-amz-s3session-token\s*[:=]\s*(?!<REDACTED>)[^\s&;,"']+/i,
   /X-Amz-Signature=(?!<REDACTED>)[0-9a-f]{16,}/i,
+  /X-Amz-Credential=(?!<REDACTED>)[^\s&;,"']+/i,
+  /Authorization\s*:\s*AWS4-HMAC-SHA256\b[^\n\r]*/i,
+  /\bASIAX[0-9A-Fa-f]{16,}\b/,
+  /\bv1\.[A-Za-z0-9_-]{16,}\b/,
   /EXPTOK-[A-Za-z0-9_-]{8,}/,
   /EXPSK-[A-Za-z0-9_-]{8,}/,
   /<SecretAccessKey>(?!<REDACTED>)[^<]+<\/SecretAccessKey>/i,
@@ -30,17 +49,17 @@ interface ExpressMockOptions {
   tags?: Record<string, Array<{ key: string; value: string }>>;
 }
 
-interface ExpressMockState {
+interface ExpressAuditState {
   createBucketCalls: number;
   renameCalls: number;
   appendCalls: number;
   accessPointCreateCalls: number;
   tagCalls: number;
-  capturedSensitiveLeaks: string[];
   consoleMessages: string[];
   pageErrors: string[];
   sessionTokenFixture: string;
   secretKeyFixture: string;
+  accessKeyFixture: string;
 }
 
 function escapeXml(value: string): string {
@@ -68,10 +87,36 @@ function listObjectsV2Xml(bucket: string, objects: Record<string, { size: number
   const contents = Object.entries(objects)
     .map(
       ([key, meta]) =>
-        `<Contents><Key>${escapeXml(key)}</Key><Size>${meta.size}</Size><ETag>${escapeXml(meta.etag)}</ETag><StorageClass>EXPRESS_ONEZONE</StorageClass></Contents>`,
+        `<Contents><Key>${escapeXml(key)}</Key><LastModified>2026-12-13T00:00:00Z</LastModified><Size>${meta.size}</Size><ETag>${escapeXml(meta.etag)}</ETag><StorageClass>EXPRESS_ONEZONE</StorageClass></Contents>`,
     )
     .join("");
-  return `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>${escapeXml(bucket)}</Name><KeyCount>${Object.keys(objects).length}</KeyCount><IsTruncated>false</IsTruncated>${contents}</ListBucketResult>`;
+  return `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>${escapeXml(bucket)}</Name><KeyCount>${Object.keys(objects).length}</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>${contents}</ListBucketResult>`;
+}
+
+function buildRuntimeCapabilitiesPayload(expressEnabled: boolean) {
+  return {
+    s3_express: {
+      contract_version: 1,
+      status: {
+        state: expressEnabled ? "supported" : "unsupported",
+        reason: expressEnabled
+          ? "S3 Express One Zone directory buckets enabled"
+          : "S3 Express One Zone disabled in runtime capabilities",
+      },
+      directory_read_v1: expressEnabled,
+      directory_write_v1: expressEnabled,
+      available_zones: expressEnabled ? [AZ_ID] : [],
+      zones: expressEnabled
+        ? [
+            {
+              zone_id: AZ_ID,
+              pool_indices: [0],
+              pool_uuids: ["00000000-0000-0000-0000-000000000001"],
+            },
+          ]
+        : [],
+    },
+  };
 }
 
 function assertNoSensitiveLeaks(chunks: readonly string[], extraSecrets: readonly string[]): string[] {
@@ -91,7 +136,39 @@ function assertNoSensitiveLeaks(chunks: readonly string[], extraSecrets: readonl
   return leaks;
 }
 
-async function installExpressConsoleMocks(page: Page, options: ExpressMockOptions = {}): Promise<ExpressMockState> {
+function attachExpressAuditListeners(page: Page): ExpressAuditState {
+  const state: ExpressAuditState = {
+    createBucketCalls: 0,
+    renameCalls: 0,
+    appendCalls: 0,
+    accessPointCreateCalls: 0,
+    tagCalls: 0,
+    consoleMessages: [],
+    pageErrors: [],
+    accessKeyFixture: "ASIAX0123456789ABCDEF0123",
+    sessionTokenFixture: "v1.e2eSecretSessionTokenPayloadValue9999ABCDEF",
+    secretKeyFixture: "EXPSK-e2eSecretAccessKeyValue9999",
+  };
+
+  page.on("console", (msg: ConsoleMessage) => {
+    state.consoleMessages.push(msg.text());
+  });
+  page.on("pageerror", (err: Error) => {
+    state.pageErrors.push(err.message);
+  });
+  return state;
+}
+
+async function setupExpressTestHarness(
+  page: Page,
+  options: ExpressMockOptions = {},
+): Promise<ExpressAuditState> {
+  const state = attachExpressAuditListeners(page);
+  if (LIVE_MODE) {
+    // Live RustFS + Console mode: do NOT install global page.route mocks.
+    return state;
+  }
+
   const expressEnabled = options.expressEnabled ?? true;
   const dirBuckets = [...(options.directoryBuckets ?? [])];
   const genBuckets = [...(options.generalBuckets ?? [])];
@@ -102,24 +179,13 @@ async function installExpressConsoleMocks(page: Page, options: ExpressMockOption
   const accessPoints = [...(options.accessPoints ?? [])];
   const tags: Record<string, Array<{ key: string; value: string }>> = { ...(options.tags ?? {}) };
 
-  const state: ExpressMockState = {
-    createBucketCalls: 0,
-    renameCalls: 0,
-    appendCalls: 0,
-    accessPointCreateCalls: 0,
-    tagCalls: 0,
-    capturedSensitiveLeaks: [],
-    consoleMessages: [],
-    pageErrors: [],
-    sessionTokenFixture: "EXPTOK-e2eSecretSessionTokenValue9999",
-    secretKeyFixture: "EXPSK-e2eSecretAccessKeyValue9999",
-  };
-
-  page.on("console", (msg: ConsoleMessage) => {
-    state.consoleMessages.push(msg.text());
-  });
-  page.on("pageerror", (err: Error) => {
-    state.pageErrors.push(err.message);
+  // Mock the REAL RustFS runtime capabilities endpoint (no non-existent /v3/s3express/**)
+  await page.route("**/rustfs/admin/v4/runtime/capabilities**", async (route: Route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(buildRuntimeCapabilitiesPayload(expressEnabled)),
+    });
   });
 
   await page.route("**/rustfs/admin/v3/info**", async (route: Route) => {
@@ -127,34 +193,9 @@ async function installExpressConsoleMocks(page: Page, options: ExpressMockOption
       status: 200,
       contentType: "application/json",
       body: JSON.stringify({
-        info: {
-          mode: "distributed",
-          region: REGION,
-          capabilities: { s3ExpressOneZone: expressEnabled },
-          availabilityZones: [{ id: AZ_ID, pools: 2, status: "online" }],
-        },
-      }),
-    });
-  });
-
-  await page.route("**/rustfs/admin/v3/s3express/**", async (route: Route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
-        enabled: expressEnabled,
+        mode: "distributed",
         region: REGION,
-        availabilityZones: [{ id: AZ_ID, availablePools: 2, status: "healthy" }],
-        iamTemplate: {
-          Version: "2012-10-17",
-          Statement: [
-            {
-              Effect: "Allow",
-              Action: ["s3express:CreateSession", "s3express:ListAllMyDirectoryBuckets"],
-              Resource: [`arn:aws:s3express:${REGION}:${ACCOUNT_ID}:bucket/*`],
-            },
-          ],
-        },
+        servers: [{ state: "online", endpoint: "127.0.0.1:9000", drives: [{ state: "ok" }] }],
       }),
     });
   });
@@ -164,6 +205,7 @@ async function installExpressConsoleMocks(page: Page, options: ExpressMockOption
     const url = new URL(req.url());
     const method = req.method();
     const headers = req.headers();
+    const pathParts = url.pathname.split("/").filter(Boolean).map((p) => decodeURIComponent(p));
 
     if (url.searchParams.get("x-id") === "ListDirectoryBuckets" || headers["host"]?.startsWith("s3express-control.")) {
       if (method === "GET" && url.pathname === "/") {
@@ -172,7 +214,7 @@ async function installExpressConsoleMocks(page: Page, options: ExpressMockOption
       }
       if (method === "PUT" && !url.search) {
         state.createBucketCalls += 1;
-        const name = decodeURIComponent(url.pathname.replace(/^\/+/, ""));
+        const name = pathParts[0] ?? "";
         if (name && !dirBuckets.includes(name)) dirBuckets.push(name);
         await route.fulfill({
           status: 200,
@@ -195,9 +237,41 @@ async function installExpressConsoleMocks(page: Page, options: ExpressMockOption
       await route.fulfill({
         status: 200,
         contentType: "application/xml",
-        body: `<?xml version="1.0" encoding="UTF-8"?><CreateSessionResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Credentials><AccessKeyId>ASIAEXPRESS00001</AccessKeyId><SecretAccessKey>${state.secretKeyFixture}</SecretAccessKey><SessionToken>${state.sessionTokenFixture}</SessionToken><Expiration>2099-01-01T00:05:00Z</Expiration></Credentials></CreateSessionResult>`,
+        body: `<?xml version="1.0" encoding="UTF-8"?><CreateSessionResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Credentials><AccessKeyId>${state.accessKeyFixture}</AccessKeyId><SecretAccessKey>${state.secretKeyFixture}</SecretAccessKey><SessionToken>${state.sessionTokenFixture}</SessionToken><Expiration>2099-01-01T00:05:00Z</Expiration></Credentials></CreateSessionResult>`,
       });
       return;
+    }
+
+    if (method === "HEAD" && pathParts.length === 1 && dirBuckets.includes(pathParts[0])) {
+      const bkt = pathParts[0];
+      await route.fulfill({
+        status: 200,
+        headers: {
+          "x-amz-bucket-region": REGION,
+          "x-amz-bucket-location-name": AZ_ID,
+          "x-amz-bucket-location-type": "AvailabilityZone",
+          "x-amz-bucket-arn": `arn:aws:s3express:${REGION}:${ACCOUNT_ID}:bucket/${bkt}`,
+        },
+        body: "",
+      });
+      return;
+    }
+
+    if (method === "HEAD" && pathParts.length >= 2 && dirBuckets.includes(pathParts[0])) {
+      const key = pathParts.slice(1).join("/");
+      const meta = objects[key];
+      if (meta) {
+        await route.fulfill({
+          status: 200,
+          headers: {
+            "content-length": String(meta.size),
+            etag: meta.etag,
+            "x-amz-storage-class": "EXPRESS_ONEZONE",
+          },
+          body: "",
+        });
+        return;
+      }
     }
 
     if (url.searchParams.has("renameObject") && method === "PUT") {
@@ -244,7 +318,10 @@ async function installExpressConsoleMocks(page: Page, options: ExpressMockOption
       }
       if (method === "GET") {
         const items = accessPoints
-          .map((ap) => `<AccessPoint><Name>${escapeXml(ap.name)}</Name><Bucket>${escapeXml(ap.bucket)}</Bucket><Alias>${escapeXml(ap.name)}</Alias></AccessPoint>`)
+          .map(
+            (ap) =>
+              `<AccessPoint><Name>${escapeXml(ap.name)}</Name><Bucket>${escapeXml(ap.bucket)}</Bucket><Alias>${escapeXml(ap.name)}</Alias></AccessPoint>`,
+          )
           .join("");
         await route.fulfill({
           status: 200,
@@ -274,7 +351,7 @@ async function installExpressConsoleMocks(page: Page, options: ExpressMockOption
     }
 
     if (url.searchParams.get("list-type") === "2") {
-      const bucket = decodeURIComponent(url.pathname.split("/").filter(Boolean)[0] ?? "");
+      const bucket = pathParts[0] ?? "";
       if (dirBuckets.includes(bucket)) {
         await route.fulfill({ status: 200, contentType: "application/xml", body: listObjectsV2Xml(bucket, objects) });
         return;
@@ -287,11 +364,55 @@ async function installExpressConsoleMocks(page: Page, options: ExpressMockOption
   return state;
 }
 
+async function createDirectoryBucketViaUi(
+  page: Page,
+  bucketsPage: BucketsPage,
+  baseName: string,
+): Promise<string> {
+  const fullName = `${baseName}--${AZ_ID}--x-s3`;
+  const dialog = await bucketsPage.openCreateDialog();
+  const dirRadio = dialog.locator("#bucket-type-directory");
+  await expect(dirRadio).toBeVisible();
+  await expect(dirRadio).toBeEnabled();
+  await dirRadio.click();
+
+  const nameInput = dialog.locator("#bucket-name");
+  await expect(nameInput).toBeVisible();
+  await nameInput.fill(baseName);
+  await expect(dialog.getByText(fullName, { exact: false })).toBeVisible();
+
+  const submitBtn = dialog.getByRole("button", { name: /create|confirm|submit|save/i }).last();
+  await expect(submitBtn).toBeEnabled();
+  await submitBtn.click();
+  await expect(dialog).toBeHidden({ timeout: 20_000 });
+  await expect(page.getByText(fullName, { exact: false }).first()).toBeVisible({ timeout: 20_000 });
+  return fullName;
+}
+
+async function uploadFixtureFile(page: Page, fileName: string, content: string): Promise<void> {
+  const tmpFile = path.join(os.tmpdir(), fileName);
+  fs.writeFileSync(tmpFile, content, "utf8");
+  try {
+    const uploadButton = page.getByRole("button", { name: /upload/i }).first();
+    await expect(uploadButton).toBeVisible();
+    await uploadButton.click();
+    await page.locator('input[type="file"]').first().setInputFiles(tmpFile);
+    const uploadDialog = page.getByRole("dialog");
+    await expect(uploadDialog).toBeVisible();
+    const startButton = uploadDialog.getByRole("button", { name: /upload|start|confirm|submit/i }).last();
+    await expect(startButton).toBeVisible();
+    await startButton.click();
+    await expect(page.getByText(fileName, { exact: false }).first()).toBeVisible({ timeout: 30_000 });
+  } finally {
+    fs.rmSync(tmpFile, { force: true });
+  }
+}
+
 test.describe("S3 Express One Zone console flows (UI-01..UI-04)", { tag: ["@console", "@s3-express", "@environment:local"] }, () => {
-  test("UI-01 loads console bundle cleanly, checks Express capability gating, and survives reload", async ({
+  test("UI-01 loads console bundle cleanly, checks runtime capability gating, and survives reload", async ({
     consolePage,
   }) => {
-    const state = await installExpressConsoleMocks(consolePage, { expressEnabled: false });
+    const state = await setupExpressTestHarness(consolePage, { expressEnabled: false });
     const bucketsPage = new BucketsPage(consolePage);
     await bucketsPage.open();
 
@@ -299,24 +420,28 @@ test.describe("S3 Express One Zone console flows (UI-01..UI-04)", { tag: ["@cons
     await consolePage.reload({ waitUntil: "domcontentloaded" });
     await expect(consolePage.getByRole("button", { name: /create bucket|new bucket/i }).first()).toBeVisible();
 
-    // When Express capability is disabled, directory bucket creation option must not be enabled
     const dialog = await bucketsPage.openCreateDialog();
-    const dirOption = dialog.getByRole("radio", { name: /directory|express/i }).first();
-    if (await dirOption.count()) {
-      await expect(dirOption).toBeDisabled();
+    const dirRadio = dialog.locator("#bucket-type-directory");
+    await expect(dirRadio).toBeVisible();
+    if (!LIVE_MODE || process.env.CONSOLE_EXPRESS_EXPECT_DISABLED === "1") {
+      await expect(dirRadio).toBeDisabled();
+      await expect(dialog.getByText(/S3 Express One Zone is disabled or unavailable/i)).toBeVisible();
+    } else {
+      await expect(dirRadio).toBeEnabled();
     }
     expect(state.pageErrors).toEqual([]);
   });
 
-  test("UI-02 validates directory bucket wizard, merged bucket badges, and legacy --x-s3 general bucket preservation", async ({
+  test("UI-02 validates directory bucket base-name wizard, merged list, and general bucket settings", async ({
     consolePage,
   }) => {
     const { suffix } = createTestData();
-    const dirBucket = `e2e-dir-${suffix}--${AZ_ID}--x-s3`;
+    const dirBase = `e2e-dir-${suffix}`;
+    const dirBucket = `${dirBase}--${AZ_ID}--x-s3`;
     const genBucket = `e2e-gen-${suffix}`;
     const legacyGeneralBucket = `legacy-gen-${suffix}--${AZ_ID}--x-s3`;
 
-    const state = await installExpressConsoleMocks(consolePage, {
+    const state = await setupExpressTestHarness(consolePage, {
       expressEnabled: true,
       directoryBuckets: [dirBucket],
       generalBuckets: [genBucket],
@@ -326,128 +451,190 @@ test.describe("S3 Express One Zone console flows (UI-01..UI-04)", { tag: ["@cons
     const bucketsPage = new BucketsPage(consolePage);
     await bucketsPage.open();
 
-    // General purpose and legacy --x-s3 general bucket remain visible in bucket browser
-    await expect(consolePage.getByText(genBucket, { exact: false }).first()).toBeVisible({ timeout: 20_000 });
-    await expect(consolePage.getByText(legacyGeneralBucket, { exact: false }).first()).toBeVisible({ timeout: 20_000 });
-
-    // Directory bucket wizard rejects invalid short name (<3 chars) and accepts valid --<az>--x-s3 naming
+    // Directory bucket wizard fills BASE NAME ONLY (not full --<az>--x-s3 suffix)
     const dialog = await bucketsPage.openCreateDialog();
-    const dirRadio = dialog.getByRole("radio", { name: /directory|express/i }).first();
-    if (await dirRadio.count()) {
-      await dirRadio.click();
-    }
+    const dirRadio = dialog.locator("#bucket-type-directory");
+    await expect(dirRadio).toBeVisible();
+    await expect(dirRadio).toBeEnabled();
+    await dirRadio.click();
+
+    // Directory mode hides general-purpose Versioning toggle
+    await expect(dialog.locator("#bucket-new-version")).toHaveCount(0);
+
     const nameInput = dialog.locator("#bucket-name");
-    await nameInput.fill("ab");
+    await expect(nameInput).toBeVisible();
     const submitBtn = dialog.getByRole("button", { name: /create|confirm|submit|save/i }).last();
+
+    // Rejects invalid short base name (< 3 chars)
+    await nameInput.fill("ab");
     await expect(submitBtn).toBeDisabled();
 
-    // Valid length & suffix formatting
-    await nameInput.fill(`valid-${suffix}--${AZ_ID}--x-s3`);
+    // Accepts valid base name and renders full --<az>--x-s3 preview
+    const validBase = `valid-${suffix}`;
+    await nameInput.fill(validBase);
+    await expect(dialog.getByText(`${validBase}--${AZ_ID}--x-s3`, { exact: false })).toBeVisible();
     await expect(submitBtn).toBeEnabled();
 
-    // Verify legacy general bucket retains general bucket settings (e.g. versioning switch)
-    await consolePage.keyboard.press("Escape");
-    const settingsPage = new BucketSettingsPage(consolePage);
-    await settingsPage.open(legacyGeneralBucket);
-    await expect(settingsPage.versioningSwitch).toBeVisible();
+    if (LIVE_MODE) {
+      await submitBtn.click();
+      await expect(dialog).toBeHidden({ timeout: 20_000 });
+      await expect(consolePage.getByText(`${validBase}--${AZ_ID}--x-s3`, { exact: false }).first()).toBeVisible({
+        timeout: 20_000,
+      });
+      await bucketsPage.createBucket(genBucket);
+      const settingsPage = new BucketSettingsPage(consolePage);
+      await settingsPage.open(genBucket);
+      await expect(settingsPage.versioningSwitch).toBeVisible();
+    } else {
+      await consolePage.keyboard.press("Escape");
+      await expect(consolePage.getByText(dirBucket, { exact: false }).first()).toBeVisible({ timeout: 20_000 });
+      await expect(consolePage.getByText(genBucket, { exact: false }).first()).toBeVisible({ timeout: 20_000 });
+      await expect(consolePage.getByText(legacyGeneralBucket, { exact: false }).first()).toBeVisible({ timeout: 20_000 });
+
+      // Pre-existing legacy --x-s3 general bucket retains general bucket settings (versioning switch)
+      const settingsPage = new BucketSettingsPage(consolePage);
+      await settingsPage.open(legacyGeneralBucket);
+      await expect(settingsPage.versioningSwitch).toBeVisible();
+    }
     expect(state.pageErrors).toEqual([]);
   });
 
-  test("UI-03 verifies RenameObject and Append Data dialogs, failure input preservation, and unsupported tabs hidden", async ({
+  test("UI-03 verifies RenameObject and Append Data dialogs, failure input preservation, and unsupported settings hidden", async ({
     consolePage,
   }) => {
     const { suffix } = createTestData();
-    const dirBucket = `e2e-ops-${suffix}--${AZ_ID}--x-s3`;
-    const state = await installExpressConsoleMocks(consolePage, {
+    const dirBase = `e2e-ops-${suffix}`;
+    let dirBucket = `${dirBase}--${AZ_ID}--x-s3`;
+    const primaryObject = `stream-${suffix}.bin`;
+    const conflictObject = `conflict-${suffix}.bin`;
+
+    const state = await setupExpressTestHarness(consolePage, {
       expressEnabled: true,
       directoryBuckets: [dirBucket],
-      objects: { "logs/stream.bin": { size: 1024, etag: '"etag-stream-1"' } },
+      objects: { [primaryObject]: { size: 1024, etag: '"etag-stream-1"' } },
       failRenameStatus: 412,
       failAppendStatus: 400,
     });
 
     const bucketsPage = new BucketsPage(consolePage);
-    await bucketsPage.openBucket(dirBucket);
+    if (LIVE_MODE) {
+      await bucketsPage.open();
+      dirBucket = await createDirectoryBucketViaUi(consolePage, bucketsPage, dirBase);
+      await bucketsPage.openBucket(dirBucket);
+      await uploadFixtureFile(consolePage, primaryObject, "initial-stream-bytes\n");
+      await uploadFixtureFile(consolePage, conflictObject, "existing-target-bytes\n");
+    }
 
-    // Unsupported general-bucket settings (Versioning / Object Lock / Website / Replication) must be hidden on directory buckets
+    // Unsupported general-bucket settings must be strictly hidden on directory buckets
     await consolePage.goto(consolePath(`buckets/?bucket=${encodeURIComponent(dirBucket)}`), {
       waitUntil: "domcontentloaded",
     });
     const nav = consolePage.getByRole("navigation", { name: "Bucket navigation" });
-    if (await nav.count()) {
-      await expect(nav.getByRole("link", { name: /replication/i })).toHaveCount(0);
-    }
+    await expect(nav).toBeVisible();
+    await expect(nav.getByRole("link", { name: /replication/i })).toHaveCount(0);
+    await expect(consolePage.getByText("Bucket CORS", { exact: true })).toHaveCount(0);
+    await expect(consolePage.getByRole("switch", { name: /versioning/i })).toHaveCount(0);
+    await expect(consolePage.getByText(/Unsupported Directory Bucket Features/i)).toBeVisible();
 
-    // Exercise Rename dialog if rendered in current console build; assert failure preserves input & no duplicate submit
+    // Open directory bucket object browser and exercise native Rename dialog (strict assertions)
     await bucketsPage.openBucket(dirBucket);
-    const renameTrigger = consolePage.getByRole("button", { name: /rename/i }).first();
-    if (await renameTrigger.isVisible().catch(() => false)) {
-      await renameTrigger.click();
-      const renameDialog = consolePage.getByRole("dialog").last();
-      const targetInput = renameDialog.locator("input[type='text']").first();
-      await targetInput.fill("logs/renamed.bin");
-      await renameDialog.getByRole("button", { name: /rename|confirm|save/i }).last().click();
+    const rowActionBtn = consolePage.getByRole("button", { name: new RegExp(`^Actions:\\s*${primaryObject}`, "i") });
+    await expect(rowActionBtn).toBeVisible({ timeout: 20_000 });
+    await rowActionBtn.click();
+
+    const renameItem = consolePage.getByRole("menuitem", { name: /^Rename$/i });
+    await expect(renameItem).toBeVisible();
+    await renameItem.click();
+
+    const renameDialog = consolePage.getByRole("dialog").last();
+    await expect(renameDialog).toBeVisible();
+    const targetInput = renameDialog.locator("input[name='object-rename-name']");
+    await expect(targetInput).toBeVisible();
+    const renameTarget = LIVE_MODE ? conflictObject : "renamed.bin";
+    await targetInput.fill(renameTarget);
+    await renameDialog.getByRole("button", { name: /^Rename$/i }).click();
+
+    if (!LIVE_MODE) {
       await expect.poll(() => state.renameCalls).toBe(1);
-      await expect(renameDialog).toBeVisible();
-      await expect(targetInput).toHaveValue("logs/renamed.bin");
-      await consolePage.keyboard.press("Escape");
     }
+    await expect(renameDialog).toBeVisible();
+    await expect(renameDialog.getByRole("alert")).toBeVisible();
+    await expect(targetInput).toHaveValue(renameTarget);
+    await renameDialog.getByRole("button", { name: /^Cancel$/i }).click();
+    await expect(renameDialog).toBeHidden();
 
-    // Exercise Append Data dialog if rendered; assert InvalidWriteOffset preserves input without duplicate submit
-    const appendTrigger = consolePage.getByRole("button", { name: /append/i }).first();
-    if (await appendTrigger.isVisible().catch(() => false)) {
-      await appendTrigger.click();
-      const appendDialog = consolePage.getByRole("dialog").last();
-      const offsetInput = appendDialog.locator("input[name*='offset' i], input[type='number']").first();
-      if (await offsetInput.count()) {
-        await offsetInput.fill("1024");
-      }
-      await appendDialog.getByRole("button", { name: /append|confirm|submit/i }).last().click();
+    // Open Append Data dialog and verify InvalidWriteOffset preserves input without duplicate submit
+    await rowActionBtn.click();
+    const appendItem = consolePage.getByRole("menuitem", { name: /^Append Data$/i });
+    await expect(appendItem).toBeVisible();
+    await appendItem.click();
+
+    const appendDialog = consolePage.getByRole("dialog").last();
+    await expect(appendDialog).toBeVisible();
+    const offsetInput = appendDialog.locator("#append-write-offset");
+    const payloadInput = appendDialog.locator("#append-text-payload");
+    await expect(offsetInput).toBeVisible();
+    await expect(payloadInput).toBeVisible();
+    await offsetInput.fill(LIVE_MODE ? "999999" : "1024");
+    await payloadInput.fill("append-line-1\n");
+    await appendDialog.getByRole("button", { name: /^Append Data$/i }).click();
+
+    if (!LIVE_MODE) {
       await expect.poll(() => state.appendCalls).toBe(1);
-      await expect(appendDialog).toBeVisible();
     }
-
+    await expect(appendDialog).toBeVisible();
+    await expect(appendDialog.getByRole("alert")).toBeVisible();
+    await expect(payloadInput).toHaveValue("append-line-1\n");
     expect(state.pageErrors).toEqual([]);
   });
 
-  test("UI-04 verifies Access Points, Tags, IAM Express template, and strict token redaction across logs and DOM", async ({
+  test("UI-04 verifies Access Points, Resource Tags, Inventory & Metrics, and strict token redaction across logs and DOM", async ({
     consolePage,
   }) => {
     const { suffix } = createTestData();
-    const dirBucket = `e2e-ctrl-${suffix}--${AZ_ID}--x-s3`;
+    const dirBase = `e2e-ctrl-${suffix}`;
+    let dirBucket = `${dirBase}--${AZ_ID}--x-s3`;
     const apName = `e2eap-${suffix}--${AZ_ID}--xa-s3`;
     const bktArn = `arn:aws:s3express:${REGION}:${ACCOUNT_ID}:bucket/${dirBucket}`;
 
-    const state = await installExpressConsoleMocks(consolePage, {
+    const state = await setupExpressTestHarness(consolePage, {
       expressEnabled: true,
       directoryBuckets: [dirBucket],
       accessPoints: [{ name: apName, bucket: dirBucket, prefixes: ["scoped/"], permissions: ["GetObject", "PutObject"] }],
       tags: { [bktArn]: [{ key: "suite", value: "s3-express" }] },
     });
 
+    if (LIVE_MODE) {
+      const bucketsPage = new BucketsPage(consolePage);
+      await bucketsPage.open();
+      dirBucket = await createDirectoryBucketViaUi(consolePage, bucketsPage, dirBase);
+    }
+
     await consolePage.goto(consolePath(`buckets/?bucket=${encodeURIComponent(dirBucket)}`), {
       waitUntil: "domcontentloaded",
     });
 
-    // Check Access Points & Tags sections if exposed by this console build
-    const apTab = consolePage.getByRole("link", { name: /access points/i }).first();
-    if (await apTab.isVisible().catch(() => false)) {
-      await apTab.click();
-      await expect(consolePage.getByText(apName, { exact: false }).first()).toBeVisible();
-    }
+    // Strictly assert real directory bucket settings sections are visible
+    const apSection = consolePage.locator("#access-points");
+    await expect(apSection).toBeVisible({ timeout: 20_000 });
+    const tagsSection = consolePage.locator("#express-tags");
+    await expect(tagsSection).toBeVisible({ timeout: 20_000 });
+    const invSection = consolePage.locator("#inventory-metrics");
+    await expect(invSection).toBeVisible({ timeout: 20_000 });
+    await expect(consolePage.locator("#data-protection")).toContainText(/SSE-S3|AES256|SSE-KMS/i);
 
-    const tagsTab = consolePage.getByRole("link", { name: /tags/i }).first();
-    if (await tagsTab.isVisible().catch(() => false)) {
-      await tagsTab.click();
-      await expect(consolePage.getByText("s3-express", { exact: false }).first()).toBeVisible();
+    if (!LIVE_MODE) {
+      await expect(apSection.getByText(apName, { exact: false }).first()).toBeVisible();
+      await expect(tagsSection.getByText("s3-express", { exact: false }).first()).toBeVisible();
     }
 
     // Strict token & credential redaction audit across browser console, page errors, and visible DOM
     const domText = await consolePage.locator("body").innerText();
     const leaks = assertNoSensitiveLeaks(
       [...state.consoleMessages, ...state.pageErrors, domText],
-      [state.sessionTokenFixture, state.secretKeyFixture],
+      [state.sessionTokenFixture, state.secretKeyFixture, state.accessKeyFixture],
     );
     expect(leaks, `Sensitive Express credentials leaked in console/DOM: ${leaks.join("; ")}`).toEqual([]);
+    expect(state.pageErrors).toEqual([]);
   });
 });

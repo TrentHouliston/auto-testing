@@ -96,11 +96,23 @@ class TestSigV4AndAddressing(unittest.TestCase):
         self.assertFalse(s3x.validate_directory_bucket_name("a" * 55 + "--use1-az1--x-s3")[0])
         self.assertFalse(s3x.validate_directory_bucket_name("MyApp--use1-az1--x-s3")[0])
         self.assertFalse(s3x.validate_directory_bucket_name("xn--foo--use1-az1--x-s3")[0])
+        self.assertFalse(s3x.validate_directory_bucket_name("sthree-foo--use1-az1--x-s3")[0])
+        self.assertFalse(s3x.validate_directory_bucket_name("amzn-s3-demo-foo--use1-az1--x-s3")[0])
         self.assertFalse(s3x.validate_directory_bucket_name("bad--double--use1-az1--x-s3")[0])
+        self.assertFalse(s3x.validate_directory_bucket_name("trailing---use1-az1--x-s3")[0])
+        self.assertFalse(s3x.validate_directory_bucket_name("trailing.--use1-az1--x-s3")[0])
+        self.assertFalse(s3x.validate_directory_bucket_name("-leading--use1-az1--x-s3")[0])
         self.assertFalse(s3x.validate_directory_bucket_name("general-bucket")[0])
 
         self.assertTrue(s3x.validate_access_point_alias("my-ap-1--use1-az1--xa-s3")[0])
         self.assertFalse(s3x.validate_access_point_alias("my-ap-1--use1-az1--x-s3")[0])
+        self.assertFalse(s3x.validate_access_point_alias("xn--ap--use1-az1--xa-s3")[0])
+        self.assertFalse(s3x.validate_access_point_alias("sthree-ap--use1-az1--xa-s3")[0])
+        self.assertFalse(s3x.validate_access_point_alias("amzn-s3-demo-ap--use1-az1--xa-s3")[0])
+        self.assertFalse(s3x.validate_access_point_alias("bad--ap--use1-az1--xa-s3")[0])
+        self.assertFalse(s3x.validate_access_point_alias("ap---use1-az1--xa-s3")[0])
+        self.assertFalse(s3x.validate_access_point_alias("ap.--use1-az1--xa-s3")[0])
+        self.assertFalse(s3x.validate_access_point_alias("ap--a--xa-s3")[0])
 
     def test_host_builders_match_express_spec(self) -> None:
         cfg = s3x.ExpressConfig(
@@ -232,13 +244,27 @@ class TestXmlCodecsChecksumsAndRedaction(unittest.TestCase):
     def test_strict_token_and_presigned_url_redaction(self) -> None:
         raw = (
             "x-amz-s3session-token: EXPTOK-SUPER-SECRET-TOKEN "
-            "https://b.s3express-use1-az1.us-east-1.amazonaws.com/k?X-Amz-S3session-Token=TOK999&X-Amz-Signature=deadbeef0123456789 "
+            "AccessKeyId=ASIAX0123456789ABCDEF0123 "
+            "Token=v1.Base64UrlSessionTokenPayload_0123456789abcdef "
+            "https://b.s3express-use1-az1.us-east-1.amazonaws.com/k?"
+            "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=ASIAX0123456789ABCDEF0123%2F20261213%2Fus-east-1%2Fs3express%2Faws4_request&"
+            "X-Amz-S3session-Token=TOK999&X-Amz-Signature=deadbeef0123456789abcdef01234567 "
             "<SecretAccessKey>MY_SECRET_ACCESS_KEY</SecretAccessKey>"
             "<SessionToken>MY_XML_SESSION_TOKEN</SessionToken>"
         )
+        self.assertTrue(s3x.find_sensitive_leaks(raw), "Unredacted input must trigger leak detector")
         scrubbed = s3x.redact_express_secrets(raw, extra_secrets=["CUSTOM_SECRET_XYZ"])
-        for forbidden in ("EXPTOK-SUPER-SECRET-TOKEN", "TOK999", "deadbeef0123456789", "MY_SECRET_ACCESS_KEY", "MY_XML_SESSION_TOKEN"):
+        for forbidden in (
+            "EXPTOK-SUPER-SECRET-TOKEN",
+            "ASIAX0123456789ABCDEF0123",
+            "v1.Base64UrlSessionTokenPayload_0123456789abcdef",
+            "TOK999",
+            "deadbeef0123456789abcdef01234567",
+            "MY_SECRET_ACCESS_KEY",
+            "MY_XML_SESSION_TOKEN",
+        ):
             self.assertNotIn(forbidden, scrubbed)
+        self.assertEqual(s3x.find_sensitive_leaks(scrubbed), [])
 
         nested = {
             "session_token": "raw-tok",
@@ -251,6 +277,59 @@ class TestXmlCodecsChecksumsAndRedaction(unittest.TestCase):
         self.assertEqual(redacted["SecretAccessKey"], "<REDACTED>")
         self.assertEqual(redacted["presigned_url"], "<REDACTED>")
         self.assertNotIn("1234567890abcdef", redacted["detail"])
+        self.assertEqual(s3x.find_sensitive_leaks(json.dumps(redacted)), [])
+
+    def test_selftest_server_verifies_real_sigv4_hmac_signatures(self) -> None:
+        from scripts.lib.s3_express_selftest_server import ExpressLoopbackServer
+
+        srv = ExpressLoopbackServer().start()
+        try:
+            good_cfg = s3x.ExpressConfig(
+                endpoint=srv.endpoint,
+                access_key="rustfsadmin",
+                secret_key="rustfsadmin",
+            )
+            good_client = s3x.ExpressClient(good_cfg)
+            self.assertEqual(good_client.list_directory_buckets().status, 200)
+
+            bad_cfg = s3x.ExpressConfig(
+                endpoint=srv.endpoint,
+                access_key="rustfsadmin",
+                secret_key="wrong-secret-key",
+            )
+            bad_client = s3x.ExpressClient(bad_cfg)
+            bad_resp = bad_client.list_directory_buckets()
+            self.assertEqual(bad_resp.status, 403)
+            self.assertEqual(bad_resp.error_code(), "SignatureDoesNotMatch")
+
+            # Also verify tampered presigned URL signature is rejected with 403 SignatureDoesNotMatch
+            bkt = s3x.unique_directory_bucket("hmacchk", "use1-az1")
+            self.assertEqual(good_client.create_directory_bucket(bkt).status, 200)
+            sess = s3x.parse_create_session_xml(good_client.create_session(bkt).body)
+            self.assertEqual(good_client.put_object(bkt, "k.txt", b"ok", session=sess).status, 200)
+            zonal_host = good_cfg.zonal_bucket_host(bkt)
+            signed = s3x.presign_express_url(
+                "http",
+                zonal_host,
+                "GET",
+                "/k.txt",
+                sess.access_key_id,
+                sess.secret_access_key,
+                s3_session_token=sess.session_token,
+            )
+            tampered = signed[:-4] + ("0000" if not signed.endswith("0000") else "ffff")
+            parsed = urllib.parse.urlsplit(tampered)
+            tampered_resp = good_client.raw_request(
+                "GET",
+                parsed.path,
+                query=parsed.query,
+                host=zonal_host,
+                sign=False,
+            )
+            self.assertEqual(tampered_resp.status, 403)
+            self.assertEqual(tampered_resp.error_code(), "SignatureDoesNotMatch")
+        finally:
+            srv.close()
 
 
 class TestSdkRunnerAndClusterProbeOffline(unittest.TestCase):
@@ -271,27 +350,75 @@ class TestSdkRunnerAndClusterProbeOffline(unittest.TestCase):
             for eco in sdk_runner.OFFICIAL_EXPRESS_ECOSYSTEMS:
                 self.assertTrue((root / eco).is_dir(), f"Missing generated project dir for {eco}")
             # Parse generated Python probes with AST to guarantee valid syntax
-            ast.parse((root / "python-boto3" / "boto3_express_probe.py").read_text(encoding="utf-8"))
-            ast.parse((root / "aws-cli-v2" / "aws_cli_v2_express_probe.py").read_text(encoding="utf-8"))
+            py_src = (root / "python-boto3" / "boto3_express_probe.py").read_text(encoding="utf-8")
+            cli_src = (root / "aws-cli-v2" / "aws_cli_v2_express_probe.py").read_text(encoding="utf-8")
+            go_src = (root / "go-aws-sdk-v2" / "main.go").read_text(encoding="utf-8")
+            js_src = (root / "js-aws-sdk-v3" / "index.mjs").read_text(encoding="utf-8")
+            rs_src = (root / "rust-aws-sdk" / "src" / "main.rs").read_text(encoding="utf-8")
+            java_src = (root / "java-aws-sdk-v2" / "src" / "main" / "java" / "io" / "rustfs" / "S3ExpressProbe.java").read_text(encoding="utf-8")
+            ast.parse(py_src)
+            ast.parse(cli_src)
 
-            # Verify release-gate fails closed when a required toolchain is absent
+            # Verify key-only RenameSource (never /{bucket}/{key}) across ALL 6 SDK/CLI templates
+            self.assertIn('RenameSource="/append/src.bin"', py_src)
+            self.assertNotIn('RenameSource=f"/{b1}/', py_src)
+            self.assertIn('RenameSource: aws.String("/app/src.bin")', go_src)
+            self.assertNotIn('bkt + "/app/src.bin"', go_src)
+            self.assertIn('RenameSource: "/app/a.bin"', js_src)
+            self.assertNotIn('/${bucket}/app/', js_src)
+            self.assertIn('.rename_source("/app/src.bin")', rs_src)
+            self.assertNotIn('format!("/{}/app/src.bin"', rs_src)
+            self.assertIn('.renameSource("/java/app.bin")', java_src)
+            self.assertNotIn('"/" + bucket + "/java/', java_src)
+            self.assertIn('"--rename-source", "/cli/app.bin"', cli_src)
+            self.assertNotIn('f"/{bkt}/cli/', cli_src)
+
+            # Verify real request counting, live presign HTTP GET, and no hardcoded Java PASS string
+            self.assertNotIn("RequestCount: len(ops)", go_src)
+            self.assertIn("httpClient.Get(req.URL)", go_src)
+            self.assertNotIn("request_count: ops.length", js_src)
+            self.assertIn("await fetch(url)", js_src)
+            self.assertIn("reqwest::get(presigned.uri())", rs_src)
+            self.assertIn("httpClient.send(httpReq", java_src)
+            self.assertNotIn('\"case_id\":\"SDK-02\",\"title\":\"Core ops\",\"status\":\"PASS\"', java_src)
+            self.assertIn("http_get_bytes(url", py_src)
+            self.assertIn("http_get_bytes(url", cli_src)
+
+            # Verify FAIL-CLOSED DEFAULT even WITHOUT --release-gate when a toolchain is absent
             out_dir = root / "out"
-            summary = sdk_runner.run_express_sdk_matrix(
+            default_summary = sdk_runner.run_express_sdk_matrix(
                 ecosystems=["aws-cli-v2"],
                 endpoint="http://127.0.0.1:9000",
                 access_key="ak-secret-1",
                 secret_key="sk-secret-2",
-                release_gate=True,
-                work_dir=root / "work",
+                work_dir=root / "work-default",
                 output_dir=out_dir,
                 which_fn=lambda _name: None,
             )
-            self.assertEqual(summary["suite"], "s3-express")
-            self.assertTrue(summary["raw_http_substitution_forbidden"])
-            self.assertEqual(summary["verdict"], "FAIL")
-            self.assertEqual(summary["ecosystems"][0]["status"], "BLOCKED_TOOLCHAIN")
+            self.assertEqual(default_summary["suite"], "s3-express")
+            self.assertTrue(default_summary["raw_http_substitution_forbidden"])
+            self.assertEqual(default_summary["missing_toolchain_policy"], "fail")
+            self.assertEqual(default_summary["verdict"], "FAIL")
+            self.assertEqual(default_summary["exit_code"], 1)
+            self.assertEqual(default_summary["ecosystems"][0]["status"], "BLOCKED_TOOLCHAIN")
             report_text = (out_dir / "s3-express-sdk-verdict.json").read_text(encoding="utf-8")
             self.assertNotIn("sk-secret-2", report_text)
+            self.assertEqual(s3x.find_sensitive_leaks(report_text), [])
+
+            # Even with explicit allow_skip_missing_toolchains=True, 100%-skipped must NOT pass
+            skip_summary = sdk_runner.run_express_sdk_matrix(
+                ecosystems=["aws-cli-v2"],
+                endpoint="http://127.0.0.1:9000",
+                access_key="ak-secret-1",
+                secret_key="sk-secret-2",
+                allow_skip_missing_toolchains=True,
+                work_dir=root / "work-skip",
+                output_dir=root / "out-skip",
+                which_fn=lambda _name: None,
+            )
+            self.assertEqual(skip_summary["missing_toolchain_policy"], "skip")
+            self.assertEqual(skip_summary["ecosystems"][0]["status"], "SKIPPED_TOOLCHAIN")
+            self.assertEqual(skip_summary["verdict"], "FAIL")
 
     def test_cluster_probe_full_selftest_and_redacted_report(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -317,13 +444,23 @@ class TestSdkRunnerAndClusterProbeOffline(unittest.TestCase):
             self.assertEqual(rc, 0)
             rep = json.loads(report_path.read_text(encoding="utf-8"))
             self.assertEqual(rep["suite"], "s3-express")
-            self.assertEqual(rep["topology"], "4x4+4x4+4x4")
+            # --selftest MUST strictly tag topology as selftest-loopback (never spoof 4x4+4x4+4x4)
+            self.assertEqual(rep["topology"], "selftest-loopback")
             self.assertTrue(rep["ok"])
             self.assertEqual(rep["failed"], 0)
             self.assertGreater(rep["passed"], 10)
             raw_json = report_path.read_text(encoding="utf-8")
-            self.assertNotIn("EXPTOK-", raw_json)
-            self.assertNotIn("EXPSK-", raw_json)
+            self.assertEqual(s3x.find_sensitive_leaks(raw_json), [])
+
+    def test_console_e2e_spec_uses_real_capabilities_endpoint_and_strict_assertions(self) -> None:
+        spec_path = REPO_ROOT / "console-e2e" / "tests" / "specs" / "s3-express.spec.ts"
+        spec_text = spec_path.read_text(encoding="utf-8")
+        self.assertIn("/rustfs/admin/v4/runtime/capabilities", spec_text)
+        self.assertNotIn("/rustfs/admin/v3/s3express", spec_text)
+        self.assertIn("RUSTFS_CONSOLE_URL", spec_text)
+        self.assertNotIn("isVisible().catch(() => false)", spec_text)
+        self.assertIn("directory_read_v1", spec_text)
+        self.assertIn("directory_write_v1", spec_text)
 
 
 if __name__ == "__main__":
