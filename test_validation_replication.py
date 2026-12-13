@@ -179,8 +179,8 @@ class ReplicationContractTest(unittest.TestCase):
     def test_delete_cancel_retry_convergence_verifies_unwedged_in_flight(self) -> None:
         import io
         with replication_behavior() as rb:
-            for wedge_v3 in (False, True):
-                with self.subTest(wedge_v3=wedge_v3):
+            for stuck in (None, "version", "marker"):
+                with self.subTest(stuck=stuck):
                     src_store: dict[str, list[tuple[str, bytes, bool]]] = {}
                     dst_store: dict[str, list[tuple[str, bytes, bool]]] = {}
                     counter = {"n": 0}
@@ -221,7 +221,8 @@ class ReplicationContractTest(unittest.TestCase):
                                     self.mirror.setdefault(Key, []).append((mid, b"", True))
                                 return {"DeleteMarker": True, "VersionId": mid}
                             self.store[Key] = [r for r in self.store.get(Key, []) if r[0] != VersionId]
-                            if self.mirror is not None and not wedge_v3:
+                            kind = "marker" if VersionId.startswith("m") else "version"
+                            if self.mirror is not None and stuck != kind:
                                 self.mirror[Key] = [r for r in self.mirror.get(Key, []) if r[0] != VersionId]
                             return {"VersionId": VersionId}
 
@@ -249,8 +250,9 @@ class ReplicationContractTest(unittest.TestCase):
 
                     harness.wait_until = wait_once
                     self.assertIn("bucket-replication.delete-cancel-retry-convergence", harness.case_functions())
-                    if wedge_v3:
-                        with self.assertRaisesRegex(AssertionError, "not wedged in_flight"):
+                    if stuck:
+                        expected = "not wedged in_flight" if stuck == "version" else "delete cancel-retry convergence"
+                        with self.assertRaisesRegex(AssertionError, expected):
                             harness.case_bucket_delete_cancel_retry_convergence(
                                 "bucket-replication.delete-cancel-retry-convergence"
                             )

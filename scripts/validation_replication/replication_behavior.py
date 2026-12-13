@@ -1598,9 +1598,14 @@ class ReplicationHarness:
             )
             if bulk.get("Errors"):
                 raise AssertionError(f"source bulk explicit delete returned errors: {bulk['Errors']!r}")
+            # Replaying the first marker after its purge must not resurrect it.
+            cleared = self.client_a.delete_object(Bucket=source, Key=keys[0])["VersionId"]
+            self.client_a.delete_object(Bucket=source, Key=keys[0], VersionId=cleared)
             for key in keys:
                 marker_resp = self.client_a.delete_object(Bucket=source, Key=key)
                 marker_ids[key] = marker_resp["VersionId"]
+            if marker_ids[keys[0]] == cleared:
+                raise AssertionError("a new marker reused the purged version ID")
         finally:
             if use_outage_hooks:
                 evidence.append(self.hook(case_id, "site-b-start", self.args.site_b_start_hook))
@@ -1659,6 +1664,7 @@ class ReplicationHarness:
             "converged": converged,
             "unwedgedTarget": unwedged,
             "v3DeletedVersionId": v3_id,
+            "clearedMarkerVersionId": cleared,
             "outageHooksUsed": use_outage_hooks,
         }))
         return evidence
