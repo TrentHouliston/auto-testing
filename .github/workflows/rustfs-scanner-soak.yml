@@ -222,7 +222,7 @@ jobs:
           GH_TOKEN: ${{ env.PF_TESTING_GH_TOKEN }}
           REPORT_FILE: ${{ runner.temp }}/rustfs-scanner-soak-${{ github.run_id }}-${{ github.run_attempt }}/report.md
           SUITE_OUTCOME: ${{ steps.test.outcome == 'failure' && 'failure' || job.status }}
-          SUITE: ${{ steps.mode.outputs.suite_id }}
+          SUITE: ${{ steps.mode.outputs.suite_id || 'scanner-soak' }}
         run: python3 scripts/publish_daily_report.py --category ft --suite "$SUITE" --report-file "${REPORT_FILE:-}"
 
       - name: Upload soak artifacts

@@ -29,7 +29,7 @@ SUMMARY_COUNT_RE = re.compile(
 PRODUCT_COUNT_RE = re.compile(r"(?i)\b(\d+)\s+(passed|pass|failed|failures|skipped|not run|unsupported)\b")
 ASSIGNMENT_RE = re.compile(
     r"(?i)\b(password|passwd|secret(?:[_ -]?key)?|access[_ -]?key|token|api[_ -]?key)"
-    r"(\s*[:=]\s*|\s+)(\"[^\r\n\"]*\"|'[^\r\n']*'|[^\s,;]+)"
+    r"(\s*[:=]\s*)(\"[^\r\n\"]*\"|'[^\r\n']*'|[^\s,;]+)"
 )
 AUTHORIZATION_RE = re.compile(r"(?i)\b(authorization\s*[:=]\s*)(?:bearer\s+)?[^\s,;]+")
 TOKEN_RE = re.compile(r"(?i)\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\b")
@@ -79,7 +79,7 @@ def _validate_identity(suite: str, run_id: str, attempt: str) -> None:
 
 def redact_report(content: str, secrets: list[str] | tuple[str, ...] = ()) -> str:
     """Redact credentials and neutralize raw HTML or active Markdown links."""
-    for secret in sorted({value for value in secrets if value}, key=len, reverse=True):
+    for secret in sorted({value for value in secrets if len(value) >= 8}, key=len, reverse=True):
         content = content.replace(secret, "[REDACTED]")
     content = AUTHORIZATION_RE.sub(r"\1[REDACTED]", content)
     content = ASSIGNMENT_RE.sub(r"\1\2[REDACTED]", content)
@@ -87,7 +87,7 @@ def redact_report(content: str, secrets: list[str] | tuple[str, ...] = ()) -> st
     content = URL_SECRET_RE.sub(r"\1[REDACTED]", content)
     content = URL_CREDENTIAL_RE.sub(r"\1[REDACTED]@", content)
     content = UNSAFE_LINK_RE.sub(r"\1#blocked-link\2", content)
-    return html.escape(content, quote=False)
+    return html.escape(content, quote=False).replace("&amp;#124;", "&#124;")
 
 
 def _markdown_cells(line: str) -> list[str] | None:

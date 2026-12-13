@@ -124,8 +124,11 @@ class DailyReportTest(unittest.TestCase):
             "[entity unsafe](javascript&#58;alert(1))\n"
             "[named unsafe](javascript&colon;alert(1))\n"
             "database=postgres://user:password@db.example.internal/name\n"
+            "password mismatch during verification\n"
+            "status=short\n"
+            "| case | detail |\n| --- | --- |\n| pipes | literal &#124; separator |\n"
         )
-        sanitized = report.redact_report(text, ["provided-secret"])
+        sanitized = report.redact_report(text, ["x", "short", "provided-secret"])
         self.assertNotIn("provided-secret", sanitized)
         self.assertNotIn(token, sanitized)
         self.assertNotIn("abc123", sanitized)
@@ -133,6 +136,10 @@ class DailyReportTest(unittest.TestCase):
         self.assertNotIn("javascript:", sanitized)
         self.assertIn("#blocked-link", sanitized)
         self.assertNotIn("user:password@", sanitized)
+        self.assertIn("password mismatch", sanitized)
+        self.assertIn("status=short", sanitized)
+        self.assertIn("literal &#124; separator", sanitized)
+        self.assertNotIn("&amp;#124;", sanitized)
 
     def test_payload_targets_category_and_base64_encodes_content(self):
         payload = report.build_upload_payload(
@@ -156,7 +163,13 @@ class DailyReportTest(unittest.TestCase):
         performance = (workflows / "rustfs-performance-test.yml").read_text(encoding="utf-8")
         self.assertIn("name: Publish daily performance report", performance)
         self.assertIn("publish_daily_report.py --category pf", performance)
+        self.assertIn("name: Upload benchmark report (reports/YYYY-MM-DD.md)", performance)
+        self.assertIn("reports/${REPORT_DATE}.md", performance)
+        self.assertIn("continue-on-error: true", performance)
+        self.assertIn('if [ -z "${GH_TOKEN:-}" ]; then', performance)
         self.assertNotIn("repos/rustfs/dashboard/contents", performance)
+        scanner_soak = (workflows / "rustfs-scanner-soak.yml").read_text(encoding="utf-8")
+        self.assertIn("SUITE: ${{ steps.mode.outputs.suite_id || 'scanner-soak' }}", scanner_soak)
 
     def test_publish_retries_conflict_and_reconciles_concurrent_section(self):
         competitor = (
