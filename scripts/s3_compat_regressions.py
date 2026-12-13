@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone S3 compatibility and wire-protocol regression suite (S3C-1408..S3C-1424).
+"""Standalone S3 compatibility and wire-protocol regression suite (S3C-1408..S3C-1426).
 
 Covers public rustfs/rustfs compatibility regressions using stdlib-only AWS SigV4
 requests so each case can run either standalone against any S3 endpoint or through
@@ -157,7 +157,7 @@ def _complete_mpu_xml(
 
 
 # ---------------------------------------------------------------------------
-# S3C-1408..S3C-1425
+# S3C-1408..S3C-1426
 # ---------------------------------------------------------------------------
 
 
@@ -1176,10 +1176,10 @@ def case_s3c_1425(ctx: S3CompatContext) -> dict[str, Any]:
         _cleanup_bucket(client, bucket)
 
 
-def case_s3c_1420(ctx: S3CompatContext) -> dict[str, Any]:
+def case_s3c_1426(ctx: S3CompatContext) -> dict[str, Any]:
     """ListObjects V1 with delimiter advances past thousands of delete markers without re-wrapping NextMarker (rustfs/rustfs#10053)."""
     client = ctx.client
-    bucket = unique_bucket("s3c1420")
+    bucket = unique_bucket("s3c1426")
     _create_bucket(client, bucket)
     try:
         _enable_versioning(client, bucket)
@@ -1571,8 +1571,8 @@ CASES = {
     "S3C-1417": ("ConditionalMpuCopyAndHeaders", case_s3c_1417),
     "S3C-1418": ("LargeXlMetaOver16MiBListing", case_s3c_1418),
     "S3C-1419": ("KilledMultipartAbortable", case_s3c_1419),
-    "S3C-1420": ("ListObjectsV1DelimiterDeleteMarkers", case_s3c_1420),
     "S3C-1425": ("EmptyAndInvalidRangeReturns416", case_s3c_1425),
+    "S3C-1426": ("ListObjectsV1DelimiterDeleteMarkers", case_s3c_1426),
     "S3C-1421": ("ZeroByteSuffixRange416", case_s3c_1421),
     "S3C-1422": ("SseCChecksumMpuAndCrossPartRange", case_s3c_1422),
     "S3C-1423": ("BatchDeleteUnorderedDuplicateIdempotent", case_s3c_1423),

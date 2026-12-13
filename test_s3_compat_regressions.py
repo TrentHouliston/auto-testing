@@ -774,23 +774,23 @@ class S3CompatRegressionsTest(unittest.TestCase):
                 detail = self._run_with_stub(cid)
                 self.assertIsInstance(detail, dict)
 
-    def test_s3c_1420_passes_single_page_plain_listing(self):
-        detail = self._run_with_stub("S3C-1420", defect="v1_plain_single_page")
+    def test_s3c_1426_passes_single_page_plain_listing(self):
+        detail = self._run_with_stub("S3C-1426", defect="v1_plain_single_page")
         self.assertEqual(detail["common_prefixes"], ["p/A/", "p/C/", "p/G/"])
         self.assertEqual(detail["delete_markers"], 2000)
         self.assertEqual(detail["pages"], 1)
 
-    def test_s3c_1420_fails_on_rewrapped_cache_marker_and_loop(self):
+    def test_s3c_1426_fails_on_rewrapped_cache_marker_and_loop(self):
         with self.assertRaises(CaseFailed) as rewrap_ctx:
-            self._run_with_stub("S3C-1420", defect="v1_rewrap_cache_marker")
+            self._run_with_stub("S3C-1426", defect="v1_rewrap_cache_marker")
         self.assertIn("rustfs_cache", str(rewrap_ctx.exception))
 
         with self.assertRaises(CaseFailed) as nested_ctx:
-            self._run_with_stub("S3C-1420", defect="v1_nested_fallback_cache_marker")
+            self._run_with_stub("S3C-1426", defect="v1_nested_fallback_cache_marker")
         self.assertIn("rustfs_cache", str(nested_ctx.exception))
 
         with self.assertRaises(CaseFailed) as loop_ctx:
-            self._run_with_stub("S3C-1420", defect="v1_loop_without_reaching_pg")
+            self._run_with_stub("S3C-1426", defect="v1_loop_without_reaching_pg")
         self.assertIn("exceeded", str(loop_ctx.exception))
 
     def test_cli_list_and_json_report(self):
@@ -854,12 +854,12 @@ class S3CompatRegressionsTest(unittest.TestCase):
             ("S3C-1417", "cond_mpu_200"),
             ("S3C-1418", "large_meta_503"),
             ("S3C-1419", "killed_mpu_503"),
-            ("S3C-1420", "v1_rewrap_cache_marker"),
-            ("S3C-1420", "v1_nested_fallback_cache_marker"),
-            ("S3C-1420", "v1_loop_without_reaching_pg"),
             ("S3C-1425", "empty_suffix_range_206"),
             ("S3C-1425", "zero_suffix_range_206"),
             ("S3C-1425", "inverted_range_206"),
+            ("S3C-1426", "v1_rewrap_cache_marker"),
+            ("S3C-1426", "v1_nested_fallback_cache_marker"),
+            ("S3C-1426", "v1_loop_without_reaching_pg"),
             ("S3C-1421", "zero_byte_suffix_range_200"),
             ("S3C-1422", "ssec_mpu_keyless_complete_200"),
             ("S3C-1422", "wrong_part_checksum"),
