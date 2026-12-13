@@ -7,6 +7,10 @@ Use [the operations reference](validation-heal-operations.md) before injecting a
 
 Run `scripts/validation_heal/protected_overwrite_backup_docker.sh <local-rustfs-image>` with Docker, curl with SigV4 support, jq, and OpenSSL. The case uses three disposable peers with three drives each and EC:3. It records a durable partial-write responsibility for each degraded unversioned overwrite and seeds previous-generation `xl.meta.bkp` and shard files. For the ordinary successor it stops and restarts one peer. For the protected successor it blocks only that peer's object paths, keeping the peer reachable for the S3 legal hold and its bucket metadata refresh. After restoring the peer or paths, MRF must reclaim the ordinary backups and report legacy ambiguity for the protected successor while retaining every backup byte. Check both successor and child payloads through all three S3 endpoints and confirm the legal hold remains enabled. See rustfs/rustfs#8608.
 
+## HEAL-9669: Finished delete with legacy backup residue
+
+Run `scripts/validation_heal/delete_legacy_ambiguous_docker.sh <local-rustfs-image>` with Docker, curl with SigV4 support, jq, OpenSSL, and Python 3 (or `scripts/run-heal-legacy-ambiguous-9669.sh <rustfs-checkout>` for native RustFS crate tests, or `RUSTFS_BIN=<path> pytest test_heal_delete_legacy_ambiguous_9669.py` against a local binary). The Docker case uses three disposable peers with three drives each (`EC:3`). It records a durable partial-write MRF responsibility, deletes the object (`0/N` live `xl.meta`, S3 `HEAD` 404), and seeds a separate unjournaled `TxB` `xl.meta.bkp` on one drive. MRF must park the responsibility as `blocked_delete_legacy_ambiguous` with `heldCount >= 1` and stop re-dispatching, reject `acceptUnverifiedRisk` (HTTP 400), preserve `xl.meta.bkp` byte-for-byte, emit keyed `heal_storage_repair_op` (`result="failed"`) and `heal_scheduler_state` (`state="blocked_delete_legacy_ambiguous"`) logs once within the 15-minute suppression window, and converge cleanly after the operator removes `TxB` residue and calls `recheck`. See rustfs/rustfs#9669.
+
 <a id="A01"></a>
 
 ## A01: heal.admin-healthy-noop
@@ -637,6 +641,8 @@ First save the failure scene and the physical and state evidence, stop this case
 
 Manually review after each item satisfies the design's common contract, that branch's steps, and the additional assertions. Missing resources are BLOCKED, a window miss is NOT_OBSERVED, a product error is FAIL, and a tool or recovery error is INFRA_ERROR; a case that did not run is not recorded as PASS.
 
+For rustfs/rustfs#10308, run `scripts/run-historical-delete-metadata-10308.sh <rustfs-checkout>` on a candidate that contains the two native cases. The EC 12+4 fixture checks the distinct diagnostic for the live/marker split and verifies that HEAD absence cannot authorize deletion of an inline object with legacy backups. The tests compare on-disk evidence before and after DELETE and locked heal. Record this run as native coverage.
+
 <a id="C08"></a>
 
 ## C08: heal.metadata-payload-mismatch
@@ -1083,9 +1089,24 @@ Manually review after each item satisfies the design's common contract, that bra
 
 ### Docker regression for a held responsibility after object deletion
 
-Run `scripts/validation_heal/mrf_held_deleted_docker.sh <local-rustfs-image>` on a host with Docker, curl with SigV4 support, jq, and OpenSSL. The case uses three disposable nodes with three data directories per node and EC:3. It commits a degraded unversioned PUT and observes the matching responsibility enter `held_unverified_legacy`. It deletes the object through a different peer and checks HEAD and all nine storage directories. The owner must automatically discharge the exact responsibility, with no operator action, and keep it discharged across coordinator restart. See rustfs/rustfs#9825 and rustfs/backlog#3397.
+Run `scripts/validation_heal/mrf_held_deleted_docker.sh <local-rustfs-image> [3|4]` on a host with Docker, curl with SigV4 support, jq, and OpenSSL. The default uses three nodes with three drives each and EC:3. Pass `4` for the three-node, twelve-drive EC:4 topology from rustfs/rustfs#9810. Two degraded unversioned PUTs become held responsibilities. DELETE through another peer must remove the selected object from every drive and retire its original responsibility. After restarting the original coordinator, all peers must still return HEAD 404 for that key and return the original bytes of the live control. The live control must retain its original owner, ID, and bucket incarnation. See rustfs/rustfs#9825 and rustfs/backlog#3397.
+
+<a id="E05-offline-put-admission"></a>
+
+### Docker regression for offline PUT repair admission
+
+Run `scripts/validation_heal/mrf_offline_put_admission_docker.sh <clean-rustfs-checkout> <local-rust-builder-image>` with a candidate containing the repair-admission regression from rustfs/rustfs#9933. The runner records the checkout revision, builder image identity, Rust version, and the output of each exact test. Set `VALIDATION_HEAL_CARGO_CACHE` and `VALIDATION_HEAL_TARGET_CACHE` to Docker volume names to reuse downloads and compiled artifacts.
+
+1. In a 16-member set with four unavailable members, withhold the durable receipt for a PUT that reached write quorum. The next PUT to the same unversioned key must finish while the first receipt is outstanding. The intents must have distinct leases and share the expected bucket incarnation.
+2. Keep the first durable receipt open until its deadline, then withhold the fallback reply. The first PUT must complete within the fallback test budget, and GET must return the second payload.
+3. Run the real EC12+4 durable ACK and rejoin test to verify exact versions, delete-marker handling, and physical repair. Run the coordinator SIGKILL test after a verified durable ACK to prove restart replay and payload recovery.
+
+4. Run the bounded queue test to verify saturation and cancellation leave accepted work in the queue. The production processor test verifies a receiptless cleanup is admitted and a duplicate repair merges.
+
+Run `scripts/validation_heal/mrf_same_key_rejoin_docker.sh <local-rustfs-image>` for the wire-level companion. It stops one member of a four-node EC12+4 fixture, sends two acknowledged writes to one key through distinct surviving coordinators, and checks the newer payload before rejoin. It waits for the exact committed data directory to contain a shard on each returning drive, then stops an original survivor and verifies the payload byte-for-byte through every remaining coordinator. The native admission test holds both receipts within one in-process coordinator. The wire case establishes cross-coordinator visibility and restart without injecting either admission stall.
 
 <a id="E06"></a>
+
 
 ## E06: heal.replacement-auto-rebuild
 
@@ -1783,6 +1804,8 @@ Source assertions:
 
 - Requests from multiple sources stress the bounded queue, mixing duplicate tasks, different priorities, and multiple buckets
 - Full/Dropped/Merged semantics match the actual tasks; a drop must not drop durable responsibility; within the predeclared load window there is no unbounded buildup and no false health report.
+
+Native branch `quorum-cooldown` (rustfs/rustfs#10164): Run `scripts/run-heal-pressure-regressions.sh RUSTFS_CHECKOUT CANDIDATE_SHA quorum-cooldown`. Two distinct errors from one erasure set open a finite cooldown. Repeated failures of one object cannot cool the set, an in-flight failure cannot extend a cooldown, and rotation must reach work behind the failing prefix. A queued repair in that set stays pending while a healthy set dispatches, becomes eligible again after expiry, and keeps its durable MRF responsibility. This branch records native scheduler and replay evidence. The H1/H2 fleet procedure above is a separate acceptance result.
 
 First save the failure scene and the physical and state evidence, stop this case's writes and in-flight tasks, then undo this case's fault per RECOVER. When a concurrent version has already changed, do not blindly restore the old xl.meta; recovery must not serve as a product fix. Mark an unrestored environment DIRTY, and keep this case's backup and the original failure result.
 

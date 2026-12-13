@@ -99,6 +99,8 @@ S3_BULK_RESULTS_DIR="${RUSTFS_S3_BULK_RESULTS_DIR:-}"
 S3_BULK_PROFILE="compatibility"
 S3_BULK_KEY_SHAPE="short"
 S3_BULK_KEY_BYTES=""
+S3_BULK_PUT_TARGETS=""
+S3_BULK_RESTART_HOOK="${RUSTFS_S3_BULK_RESTART_HOOK:-}"
 S3_BULK_PYTHON="${RUSTFS_S3_BULK_PYTHON:-python3}"
 
 # ==================== Helpers ====================
@@ -330,6 +332,27 @@ topology_nodes() {
   esac
 }
 
+# The node probe waits for object admission; liveness only checks the listener.
+# Native restarts also require systemd to report every test node active.
+wait_for_s3_readiness() {
+  local deadline=$((SECONDS + SERVICE_TIMEOUT)) active node code
+  while (( SECONDS < deadline )); do
+    active=1
+    for node in "$@"; do
+      ssh "${SSH_OPTS[@]}" "${SSH_USER}@${node}" "systemctl is-active --quiet ${RUSTFS_SERVICE}" 2>/dev/null || active=0
+    done
+    if [ "${active}" -eq 1 ] &&
+      code="$(curl --noproxy '*' -s --max-time 5 -o /dev/null -w '%{http_code}' "${ENDPOINT}/minio/health/ready")" &&
+      [ "${code}" = "200" ]; then
+      log "S3 endpoint ready: ${ENDPOINT}"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "S3 endpoint ${ENDPOINT} was not ready within ${SERVICE_TIMEOUT}s" >&2
+  return 1
+}
+
 env_setup() {
   local topo="$1" nodes_str nodes=() url script
   resolve_topology "${topo}"
@@ -376,19 +399,22 @@ EOF
   start_and_wait_nodes "${nodes[@]}"
 
   if [ "${DRY_RUN}" -eq 0 ]; then
-    # Wait for the S3 endpoint to answer.
-    local waited=0
-    while [ "${waited}" -lt "${SERVICE_TIMEOUT}" ]; do
-      if curl -fsS --max-time 5 "${ENDPOINT}/minio/health/live" >/dev/null 2>&1; then
-        log "S3 endpoint ready: ${ENDPOINT}"; break
-      fi
-      sleep 5; waited=$((waited+5))
-    done
-    [ "${waited}" -lt "${SERVICE_TIMEOUT}" ] || die "S3 endpoint ${ENDPOINT} not ready"
+    wait_for_s3_readiness || die "S3 endpoint ${ENDPOINT} not ready"
 
     # rc alias (named "local" to match the backlog #2024 table) and AWS env.
-    rc alias set local "${ENDPOINT}" "${ACCESS_KEY}" "${SECRET_KEY}" >/dev/null 2>&1 \
-      || die "rc alias set failed for ${ENDPOINT}"
+    # Retry credential initialization after the node readiness probe succeeds.
+    local rc_attempts="${RC_ALIAS_RETRIES:-24}" rc_delay="${RC_ALIAS_RETRY_DELAY:-5}" rc_try=1
+    while :; do
+      if rc alias set local "${ENDPOINT}" "${ACCESS_KEY}" "${SECRET_KEY}" >/dev/null 2>&1; then
+        break
+      fi
+      if [ "${rc_try}" -ge "${rc_attempts}" ]; then
+        die "rc alias set failed for ${ENDPOINT} after ${rc_attempts} attempts"
+      fi
+      warn "rc alias set failed for ${ENDPOINT} (attempt ${rc_try}/${rc_attempts}); retrying in ${rc_delay}s"
+      rc_try=$((rc_try + 1))
+      sleep "${rc_delay}"
+    done
     export AWS_ACCESS_KEY_ID="${ACCESS_KEY}"
     export AWS_SECRET_ACCESS_KEY="${SECRET_KEY}"
     export AWS_DEFAULT_REGION="${REGION}"
@@ -431,23 +457,27 @@ set_server_domains() {
     fi
     printf '${SUDO} systemctl restart %s\n' "${RUSTFS_SERVICE}"
   } | run_remote_all_of "${nodes[@]}" || { echo "failed to set RUSTFS_SERVER_DOMAINS"; return 1; }
-  # The overlap crash (#7042) kills the process within ~1s of start, long
-  # before systemd gives up, so poll for real readiness, not just "active".
-  local waited=0 node
-  sleep 3
-  while [ "${waited}" -lt "${SERVICE_TIMEOUT}" ]; do
-    local ready=1
-    for node in "${nodes[@]}"; do
-      ssh "${SSH_OPTS[@]}" "${SSH_USER}@${node}" "systemctl is-active --quiet ${RUSTFS_SERVICE}" 2>/dev/null || ready=0
-    done
-    if [ "${ready}" -eq 1 ] && curl -fsS --max-time 5 "${ENDPOINT}/minio/health/live" >/dev/null 2>&1; then
-      log "endpoint ready with RUSTFS_SERVER_DOMAINS='${domains}'"
-      return 0
-    fi
-    sleep 5; waited=$((waited+5))
-  done
-  echo "endpoint not ready after RUSTFS_SERVER_DOMAINS='${domains}' restart (waited ${waited}s)"
-  return 1
+  wait_for_s3_readiness "${nodes[@]}"
+}
+
+# Restart all nodes in the active topology and wait for S3 readiness without
+# mutating on-disk bucket data. Operators running outside systemd/SSH can supply
+# S3C_RESTART_HOOK to override the restart mechanism.
+restart_topology_nodes() {
+  if [ -n "${S3C_RESTART_HOOK:-}" ]; then
+    sh -c "${S3C_RESTART_HOOK}" || { echo "S3C_RESTART_HOOK failed"; return 1; }
+    wait_for_s3_readiness
+    return $?
+  fi
+  local nodes=()
+  read -r -a nodes <<<"$(topology_nodes "${CURRENT_TOPOLOGY}")"
+  log "restarting ${RUSTFS_SERVICE} on ${nodes[*]}"
+  {
+    printf 'set -euo pipefail\n'
+    printf 'SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo -n"\n'
+    printf '${SUDO} systemctl restart %s\n' "${RUSTFS_SERVICE}"
+  } | run_remote_all_of "${nodes[@]}" || { echo "failed to restart ${RUSTFS_SERVICE}"; return 1; }
+  wait_for_s3_readiness "${nodes[@]}"
 }
 
 # Like s3_signed_curl but sends a virtual-hosted-style Host header (<bucket>
@@ -982,7 +1012,24 @@ bulk_delete_regression() {
       args+=(--profile "${S3_BULK_PROFILE}" --key-shape "${S3_BULK_KEY_SHAPE}")
       if [ -n "${S3_BULK_KEY_BYTES}" ]; then args+=(--key-bytes "${S3_BULK_KEY_BYTES}"); fi
       ;;
+    S3C-1307|S3C-1308|S3C-1309)
+      if [ "${S3_BULK_PROFILE}" != "compatibility" ]; then
+        args+=(--profile "${S3_BULK_PROFILE}")
+      fi
+      case "${S3_BULK_KEY_SHAPE}" in
+        mixed-case|with-dir) args+=(--key-shape "${S3_BULK_KEY_SHAPE}") ;;
+      esac
+      if [ -n "${S3_BULK_PUT_TARGETS}" ]; then args+=(--put-targets "${S3_BULK_PUT_TARGETS}"); fi
+      ;;
+    S3C-1310)
+      if [ "${S3_BULK_PROFILE}" != "compatibility" ]; then
+        args+=(--profile "${S3_BULK_PROFILE}")
+      fi
+      ;;
   esac
+  if [ -n "${S3_BULK_RESTART_HOOK}" ]; then
+    args+=(--restart-hook "${S3_BULK_RESTART_HOOK}")
+  fi
   if [ -z "${S3_BULK_RESULTS_DIR}" ]; then
     S3_BULK_RESULTS_DIR="$(mktemp -d "${LOG_FILE:+$(dirname "${LOG_FILE}")/}rustfs-s3-bulk.XXXXXX")"
   fi
@@ -1018,8 +1065,66 @@ test_enc210() { sse_contract_case ENC-210; }
 
 test_s3c213()  { bulk_delete_regression S3C-213; }
 test_s3c214()  { bulk_delete_regression S3C-214; }
+test_s3c215()  { bulk_delete_regression S3C-215; }
+test_s3c216()  { bulk_delete_regression S3C-216; }
 test_s3c1306() { bulk_delete_regression S3C-1306; }
 test_s3c1307() { bulk_delete_regression S3C-1307; }
+test_s3c1308() { bulk_delete_regression S3C-1308; }
+test_s3c1309() { bulk_delete_regression S3C-1309; }
+test_s3c1310() { bulk_delete_regression S3C-1310; }
+test_s3c1311() { bulk_delete_regression S3C-1311; }
+
+# Standalone wire-level S3 compatibility regressions (S3C-1408..S3C-1419, S3C-1421..S3C-1424).
+# Invoked via --suite regressions or --cases S3C-1408,... without altering the
+# default catalogued case list checked by test_validation_s3_compatibility.py.
+S3_COMPAT_REGRESSION_ENTRIES=(
+  "S3C-1408:ConditionalIfMatchOnDeleteMarker:test_s3c1408"
+  "S3C-1409:PresignedPutHoistedMetaQuery:test_s3c1409"
+  "S3C-1410:ListObjectVersionsMultipartEtag:test_s3c1410"
+  "S3C-1411:DeleteObjectsLeadingSlashParity:test_s3c1411"
+  "S3C-1412:MultipartBadSha256Returns400:test_s3c1412"
+  "S3C-1413:ObjectLockQueryErrorParity:test_s3c1413"
+  "S3C-1414:DeleteUnsupportedQueryAndHealthBucket:test_s3c1414"
+  "S3C-1415:ListingPaginationEdgeCases:test_s3c1415"
+  "S3C-1416:CorsVaryOriginAndDateCompat:test_s3c1416"
+  "S3C-1417:ConditionalMpuCopyAndHeaders:test_s3c1417"
+  "S3C-1418:LargeXlMetaOver16MiBListing:test_s3c1418"
+  "S3C-1419:KilledMultipartAbortable:test_s3c1419"
+  "S3C-1421:ZeroByteSuffixRange416:test_s3c1421"
+  "S3C-1422:SseCChecksumMpuAndCrossPartRange:test_s3c1422"
+  "S3C-1423:BatchDeleteUnorderedDuplicateIdempotent:test_s3c1423"
+  "S3C-1424:ListObjectsV2FoldedPrefixStartAfter:test_s3c1424"
+)
+
+s3_compat_regression_case() {
+  RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" AWS_DEFAULT_REGION="${REGION}" \
+    python3 "${SCRIPT_DIR}/scripts/s3_compat_regressions.py" --endpoint "${ENDPOINT}" --case "$1"
+}
+
+test_s3c1408() { s3_compat_regression_case S3C-1408; }
+test_s3c1409() { s3_compat_regression_case S3C-1409; }
+test_s3c1410() { s3_compat_regression_case S3C-1410; }
+test_s3c1411() { s3_compat_regression_case S3C-1411; }
+test_s3c1412() { s3_compat_regression_case S3C-1412; }
+test_s3c1413() { s3_compat_regression_case S3C-1413; }
+test_s3c1414() { s3_compat_regression_case S3C-1414; }
+test_s3c1415() { s3_compat_regression_case S3C-1415; }
+test_s3c1416() { s3_compat_regression_case S3C-1416; }
+test_s3c1417() { s3_compat_regression_case S3C-1417; }
+test_s3c1418() { s3_compat_regression_case S3C-1418; }
+test_s3c1419() { s3_compat_regression_case S3C-1419; }
+test_s3c1421() { s3_compat_regression_case S3C-1421; }
+test_s3c1422() { s3_compat_regression_case S3C-1422; }
+test_s3c1423() { s3_compat_regression_case S3C-1423; }
+test_s3c1424() { s3_compat_regression_case S3C-1424; }
+
+run_s3_regression_cases() {
+  local entry cid cname fn
+  for entry in "${S3_COMPAT_REGRESSION_ENTRIES[@]}"; do
+    IFS=':' read -r cid cname fn <<<"${entry}"
+    run_test "${cid}" "${cname}" "${fn}"
+  done
+}
 
 run_all_tests() {
   run_test S3C-101 "CreateBucket"            test_s3c101
@@ -1042,11 +1147,14 @@ run_all_tests() {
   run_test S3C-212 "ReservedStorageNames"    test_s3c212
   run_test S3C-213 "BulkDeleteBatchMatrix"   test_s3c213
   run_test S3C-214 "BulkDeleteDuplicateKeys" test_s3c214
+  run_test S3C-215 "BulkDeleteMixedDuplicateAndExplicitVersion" test_s3c215
+  run_test S3C-216 "BulkDeleteDirAndNullVersionBothOrders" test_s3c216
   run_test S3C-301 "MultipartFullFlow"       test_s3c301
   run_test S3C-302 "UploadPartCopy"          test_s3c302
   run_test S3C-303 "ListPartsAndUploads"     test_s3c303
   run_test S3C-304 "AbortMultipartUpload"    test_s3c304
   run_test S3C-305 "MultipartBadComplete"    test_s3c305
+  run_test S3C-306 "UploadPartChecksum"      test_s3c306
   run_test S3C-401 "ListObjectsV2"           test_s3c401
   run_test S3C-402 "PrefixDelimiter"         test_s3c402
   run_test S3C-403 "Pagination"              test_s3c403
@@ -1066,6 +1174,7 @@ run_all_tests() {
   run_test S3C-702 "BucketTagCrud"           test_s3c702
   run_test S3C-703 "UploadWithTags"          test_s3c703
   run_test S3C-704 "LifecycleCrud"           test_s3c704
+  run_test S3C-705 "VersionedTagCountAfterRestart" test_s3c705
   run_test S3C-801 "BucketPolicyCrud"        test_s3c801
   run_test S3C-802 "AnonymousAccess"         test_s3c802
   run_test S3C-803 "PolicyStatus"            test_s3c803
@@ -1116,6 +1225,10 @@ run_all_tests() {
   run_test S3C-1305 "ConcurrentOverwrite"    test_s3c1305
   run_test S3C-1306 "BulkDeleteUnderGetLoad" test_s3c1306
   run_test S3C-1307 "BulkDeleteWriteRecovery" test_s3c1307
+  run_test S3C-1308 "BulkDeleteCharsetAndDirFallback" test_s3c1308
+  run_test S3C-1309 "BulkDeleteTailWindowContention" test_s3c1309
+  run_test S3C-1310 "BulkDeleteSuspendedNullMarkerUnderV2" test_s3c1310
+  run_test S3C-1311 "BulkDeleteExplicitVersionGetP99Isolation" test_s3c1311
   run_test S3C-1401 "CopyMetadataOnCopy"     test_s3c1401
   run_test S3C-1402 "AwsChunkedNoDecodedLen" test_s3c1402
   run_test S3C-1403 "ConcurrentUploadPart"   test_s3c1403
@@ -1123,6 +1236,7 @@ run_all_tests() {
   run_test S3C-1405 "CreateBucketUnderLoad"  test_s3c1405
   run_test S3C-1406 "BucketDeletableAfterEmpty" test_s3c1406
   run_test S3C-1407 "VersionOnlyBucketNotEmpty" test_s3c1407
+  run_test S3C-1420 "BucketConfigurationDelete" test_s3c1420
   run_test SNW-101 "BasicTarExtract"         test_snw101
   run_test SNW-102 "PrefixNormalization"     test_snw102
   run_test SNW-103 "IgnoreDirs"              test_snw103
@@ -1135,6 +1249,19 @@ run_all_tests() {
   run_test SNW-112 "ExtractVersioning"       test_snw112
   run_test SNW-114 "ResponseAndChecksum"     test_snw114
 }
+
+# Check both case lists before selecting tests or setting up a topology.
+validate_case_registry() (
+  local ids=" " handlers=" "
+  run_test() {
+    [[ "${ids}" != *" $1 "* ]] || die "duplicate S3 case ID: $1"
+    [[ "${handlers}" != *" $3 "* ]] || die "duplicate S3 case handler: $3 ($1)"
+    ids+="$1 "
+    handlers+="$3 "
+  }
+  run_all_tests
+  run_s3_regression_cases
+)
 
 # Keep the validation fixture together so CRUD, ETag, metadata, and errors
 # describe the same object rather than separate S3C-* fixtures.
@@ -1312,6 +1439,133 @@ test_s3c1407() {
   [ "${cleanup_rc}" -eq 0 ] || echo "version-only bucket cleanup failed"
   [ "${case_rc}" -eq 0 ] && [ "${cleanup_rc}" -eq 0 ]
 }
+
+test_s3c1420() (
+  local bucket status subresource root marker configuration replacement delete_status attempt attempts
+  local response="${TEST_TMP}/curl.out"
+  local xml="${TEST_TMP}/s3c1420-config.xml" payload="${TEST_TMP}/s3c1420-object"
+  bucket="s3c1420-$(openssl rand -hex 8)" || exit 1
+  status="$(s3_signed_curl PUT "/${bucket}")" || exit 1
+  [ "${status}" = 200 ] || { echo "fixture bucket creation returned HTTP ${status}"; exit 1; }
+  trap 's3_signed_curl DELETE "/${bucket}/fixture" >/dev/null; s3_signed_curl DELETE "/${bucket}" >/dev/null' EXIT
+
+  printf 'objects must survive bucket configuration operations\n' > "${payload}" || exit 1
+  status="$(s3_signed_curl PUT "/${bucket}/fixture" --data "${payload}")" || exit 1
+  [ "${status}" = 200 ] || { echo "fixture object upload returned HTTP ${status}"; exit 1; }
+
+  for subresource in notification logging requestPayment accelerate; do
+    replacement=''
+    delete_status=501
+    case "${subresource}" in
+      notification)
+        delete_status=204
+        root=NotificationConfiguration
+        marker='<EventBridgeConfiguration'
+        configuration='<EventBridgeConfiguration/>'
+        ;;
+      logging)
+        delete_status=204
+        root=BucketLoggingStatus
+        marker='<LoggingEnabled'
+        configuration="<LoggingEnabled><TargetBucket>${bucket}</TargetBucket><TargetPrefix>access/</TargetPrefix></LoggingEnabled>"
+        ;;
+      requestPayment)
+        root=RequestPaymentConfiguration
+        configuration='<Payer>Requester</Payer>'
+        marker="${configuration}"
+        replacement='<Payer>BucketOwner</Payer>'
+        ;;
+      accelerate)
+        root=AccelerateConfiguration
+        configuration='<Status>Enabled</Status>'
+        marker="${configuration}"
+        replacement='<Status>Suspended</Status>'
+        ;;
+    esac
+    printf '<%s>%s</%s>' "${root}" "${configuration}" "${root}" > "${xml}" || exit 1
+    status="$(s3_signed_curl PUT "/${bucket}?${subresource}" -H 'Content-Type: application/xml' --data "${xml}")" || exit 1
+    [ "${status}" = 200 ] || { echo "configure ${subresource} returned HTTP ${status}"; exit 1; }
+
+    status="$(s3_signed_curl GET "/${bucket}?${subresource}")" || exit 1
+    if [ "${status}" != 200 ] || ! grep -Eq "<${root}([[:space:]/>])" "${response}" \
+      || ! grep -Fq "${marker}" "${response}"; then
+      echo "expected configured ${root} before DELETE ${subresource}, got HTTP ${status}"
+      exit 1
+    fi
+
+    attempts=1
+    if [ "${delete_status}" = 204 ]; then
+      attempts=2
+    fi
+    for ((attempt=1; attempt<=attempts; attempt++)); do
+      status="$(s3_signed_curl DELETE "/${bucket}?${subresource}")" || exit 1
+      if [ "${status}" != "${delete_status}" ]; then
+        echo "DELETE ${subresource} attempt ${attempt} returned HTTP ${status}, expected ${delete_status}"
+        exit 1
+      fi
+      if [ "${delete_status}" = 204 ]; then
+        [ ! -s "${response}" ] || { echo "DELETE ${subresource} attempt ${attempt} returned a body"; exit 1; }
+      elif ! grep -Fq '<Code>NotImplemented</Code>' "${response}"; then
+        echo "incorrect refusal for ${subresource}"
+        exit 1
+      fi
+
+      status="$(s3_signed_curl GET "/${bucket}?${subresource}")" || exit 1
+      if [ "${status}" != 200 ] || ! grep -Eq "<${root}([[:space:]/>])" "${response}"; then
+        echo "expected a ${root} response after DELETE ${subresource} attempt ${attempt}, got HTTP ${status}"
+        exit 1
+      fi
+      if [ "${delete_status}" = 204 ]; then
+        if grep -Fq "${marker}" "${response}"; then
+          echo "${subresource} configuration remained after DELETE attempt ${attempt}"
+          exit 1
+        fi
+      elif ! grep -Fq "${marker}" "${response}"; then
+        echo "${subresource} configuration did not survive the refusal"
+        exit 1
+      fi
+    done
+    if [ "${delete_status}" = 204 ]; then
+      status="$(s3_signed_curl PUT "/${bucket}?${subresource}" -H 'Content-Type: application/xml' --data "${xml}")" || exit 1
+      [ "${status}" = 200 ] || { echo "restore ${subresource} for PUT reset returned HTTP ${status}"; exit 1; }
+      status="$(s3_signed_curl GET "/${bucket}?${subresource}")" || exit 1
+      if [ "${status}" != 200 ] || ! grep -Eq "<${root}([[:space:]/>])" "${response}" \
+        || ! grep -Fq "${marker}" "${response}"; then
+        echo "expected restored ${root} before PUT reset ${subresource}, got HTTP ${status}"
+        exit 1
+      fi
+    fi
+
+    printf '<%s>%s</%s>' "${root}" "${replacement}" "${root}" > "${xml}" || exit 1
+    status="$(s3_signed_curl PUT "/${bucket}?${subresource}" -H 'Content-Type: application/xml' --data "${xml}")" || exit 1
+    [ "${status}" = 200 ] || { echo "reset ${subresource} returned HTTP ${status}"; exit 1; }
+    status="$(s3_signed_curl GET "/${bucket}?${subresource}")" || exit 1
+    if [ "${status}" != 200 ] || ! grep -Eq "<${root}([[:space:]/>])" "${response}" \
+      || grep -Fq "${marker}" "${response}" \
+      || { [ -n "${replacement}" ] && ! grep -Fq "${replacement}" "${response}"; }; then
+      echo "${subresource} configuration was not reset by PUT"
+      exit 1
+    fi
+  done
+
+  status="$(s3_signed_curl GET "/${bucket}/fixture")" || exit 1
+  if [ "${status}" != 200 ] || ! cmp -s "${payload}" "${response}"; then
+    echo "configuration operations changed object bytes"
+    exit 1
+  fi
+  status="$(s3_signed_curl DELETE "/${bucket}/fixture")" || exit 1
+  [ "${status}" = 204 ] || { echo "fixture object cleanup returned HTTP ${status}"; exit 1; }
+  status="$(s3_signed_curl DELETE "/${bucket}")" || exit 1
+  [ "${status}" = 204 ] || { echo "ordinary bucket deletion returned HTTP ${status}"; exit 1; }
+  trap - EXIT
+  for subresource in notification logging; do
+    status="$(s3_signed_curl DELETE "/${bucket}?${subresource}")" || exit 1
+    if [ "${status}" != 404 ] || ! grep -Fq '<Code>NoSuchBucket</Code>' "${response}"; then
+      echo "delete ${subresource} on the removed fixture bucket did not return 404 NoSuchBucket"
+      exit 1
+    fi
+  done
+)
 
 test_s3c104() {
   new_bucket "s3c104-b1" || return 1
@@ -1876,6 +2130,68 @@ PY_RESULT
   return "${rc}"
 }
 
+# UploadPart with a checksum algorithm declared at initiation (backlog #3434).
+test_s3c306() (
+  local bucket="s3c306-b1" key="checksum" part_file="${TEST_TMP}/s3c306-part"
+  local upload_path="" part_path response="${TEST_TMP}/s3c306.xml" headers="${TEST_TMP}/s3c306.headers"
+  local sha256 status scenario header code message upload_id
+  local -a request=(curl --silent --show-error --max-time 30
+    --aws-sigv4 "aws:amz:${REGION}:s3" --user "${ACCESS_KEY}:${SECRET_KEY}"
+    --output "${response}" --dump-header "${headers}" --write-out '%{http_code}')
+
+  # CRC32 of 5 MiB of zeros is yTuzdQ==.
+  dd if=/dev/zero of="${part_file}" bs=1048576 count=5 2>/dev/null || return 1
+  sha256="$(openssl dgst -sha256 -binary "${part_file}" | openssl base64 -A)" || return 1
+  status="$("${request[@]}" -X PUT "${ENDPOINT}/${bucket}")" || return 1
+  [ "${status}" = 200 ] || { echo "CreateBucket: HTTP ${status}"; return 1; }
+  trap '
+    if [ -n "${upload_path}" ]; then
+      "${request[@]}" -X DELETE "${ENDPOINT}${upload_path}" >/dev/null || true
+    fi
+    "${request[@]}" -X DELETE "${ENDPOINT}/${bucket}" >/dev/null || true
+  ' EXIT
+  status="$("${request[@]}" -X POST -H 'x-amz-checksum-algorithm: SHA256' --data '' "${ENDPOINT}/${bucket}/${key}?uploads=")" || return 1
+  [ "${status}" = 200 ] || { echo "CreateMultipartUpload: HTTP ${status}"; return 1; }
+  upload_id="$(sed -n 's/.*<UploadId>\([^<]*\)<\/UploadId>.*/\1/p' "${response}")"
+  [ -n "${upload_id}" ] || { echo "CreateMultipartUpload: missing UploadId"; return 1; }
+  upload_path="/${bucket}/${key}?uploadId=$(jq -rn --arg id "${upload_id}" '$id | @uri')"
+  part_path="${upload_path}&partNumber=1"
+
+  for scenario in missing other wrong; do
+    local -a checksum=()
+    code=InvalidRequest
+    message=x-amz-checksum-sha256
+    case "${scenario}" in
+      other) checksum=(-H 'x-amz-checksum-crc32: yTuzdQ==') ;;
+      wrong)
+        checksum=(-H 'x-amz-checksum-sha256: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=')
+        code=BadDigest
+        message='The SHA256 you specified did not match the calculated checksum.'
+        ;;
+    esac
+    status="$("${request[@]}" "${checksum[@]+"${checksum[@]}"}" --upload-file "${part_file}" "${ENDPOINT}${part_path}")" || return 1
+    if [ "${status}" != 400 ] || ! grep -Fq "<Code>${code}</Code>" "${response}" || ! grep -Fq "${message}" "${response}"; then
+      echo "UploadPart ${scenario}: expected HTTP 400 ${code} and ${message}, got HTTP ${status}"
+      cat "${response}"
+      return 1
+    fi
+  done
+
+  status="$("${request[@]}" "${ENDPOINT}${upload_path}")" || return 1
+  if [ "${status}" != 200 ] || ! grep -Fq '<ListPartsResult' "${response}" || grep -Fq '<Part>' "${response}"; then
+    echo "Expected an empty ListParts after rejected requests, got HTTP ${status}"
+    cat "${response}"
+    return 1
+  fi
+
+  status="$("${request[@]}" -H "x-amz-checksum-sha256: ${sha256}" --upload-file "${part_file}" "${ENDPOINT}${part_path}")" || return 1
+  header="$(awk 'tolower($1) == "x-amz-checksum-sha256:" { sub(/\r$/, "", $2); print $2 }' "${headers}")"
+  if [ "${status}" != 200 ] || [ "${header}" != "${sha256}" ]; then
+    echo "UploadPart correct SHA256: expected HTTP 200 and matching checksum header, got HTTP ${status}"
+    return 1
+  fi
+)
+
 # ---------- 4. Listing ----------
 
 test_s3c401() {
@@ -2391,6 +2707,90 @@ test_s3c704() {
   aws_run s3api get-bucket-lifecycle-configuration --bucket "s3c704-b1"
   assert_aws_fails_with "NoSuchLifecycleConfiguration" || return 1
   rm_bucket "s3c704-b1"
+}
+
+# Verify versioned GetObject/HeadObject TagCount parity across cluster restart
+# and ensure x-amz-tagging-count is gated on s3:GetObjectVersionTagging rather
+# than s3:GetObjectVersion alone (rustfs#9892).
+test_s3c705() {
+  local bucket="s3c705-b1" v1="" v2="" code=""
+  local hdr_no_tag="${TEST_TMP}/s3c705-no-tag.hdr" hdr_with_tag="${TEST_TMP}/s3c705-with-tag.hdr"
+  new_bucket "${bucket}" || return 1
+  aws_run s3api put-bucket-versioning --bucket "${bucket}" --versioning-configuration Status=Enabled
+  assert_aws_ok || { rm_bucket "${bucket}"; return 1; }
+  printf 'version-one-tagged-payload\n' > "${TEST_TMP}/s3c705-v1"
+  printf 'version-two-tagged-payload\n' > "${TEST_TMP}/s3c705-v2"
+  aws_run s3api put-object --bucket "${bucket}" --key f --body "${TEST_TMP}/s3c705-v1" --tagging "k1=v1&k2=v2"
+  assert_aws_ok || { rm_bucket "${bucket}"; return 1; }
+  v1="$(printf '%s' "${AWS_OUT}" | jq -er '.VersionId // empty')" \
+    || { echo "v1 missing VersionId: ${AWS_OUT}"; rm_bucket "${bucket}"; return 1; }
+  aws_run s3api put-object --bucket "${bucket}" --key f --body "${TEST_TMP}/s3c705-v2" --tagging "k1=v2"
+  assert_aws_ok || { rm_bucket "${bucket}"; return 1; }
+  v2="$(printf '%s' "${AWS_OUT}" | jq -er '.VersionId // empty')" \
+    || { echo "v2 missing VersionId: ${AWS_OUT}"; rm_bucket "${bucket}"; return 1; }
+
+  _s3c705_verify_phase() {
+    local phase="$1"
+    aws_run s3api get-object --bucket "${bucket}" --key f --version-id "${v1}" "${TEST_TMP}/s3c705-got-v1"
+    assert_aws_ok || return 1
+    printf '%s' "${AWS_OUT}" | jq -e '.TagCount == 2' >/dev/null \
+      || { echo "${phase}: GetObject v1 TagCount != 2: ${AWS_OUT}"; return 1; }
+    cmp -s "${TEST_TMP}/s3c705-v1" "${TEST_TMP}/s3c705-got-v1" \
+      || { echo "${phase}: GetObject v1 payload mismatch"; return 1; }
+
+    aws_run s3api head-object --bucket "${bucket}" --key f --version-id "${v1}"
+    assert_aws_ok || return 1
+    printf '%s' "${AWS_OUT}" | jq -e '.TagCount == 2' >/dev/null \
+      || { echo "${phase}: HeadObject v1 TagCount != 2: ${AWS_OUT}"; return 1; }
+
+    aws_run s3api get-object --bucket "${bucket}" --key f --version-id "${v2}" "${TEST_TMP}/s3c705-got-v2"
+    assert_aws_ok || return 1
+    printf '%s' "${AWS_OUT}" | jq -e '.TagCount == 1' >/dev/null \
+      || { echo "${phase}: GetObject v2 TagCount != 1: ${AWS_OUT}"; return 1; }
+    cmp -s "${TEST_TMP}/s3c705-v2" "${TEST_TMP}/s3c705-got-v2" \
+      || { echo "${phase}: GetObject v2 payload mismatch"; return 1; }
+
+    aws_run s3api head-object --bucket "${bucket}" --key f --version-id "${v2}"
+    assert_aws_ok || return 1
+    printf '%s' "${AWS_OUT}" | jq -e '.TagCount == 1' >/dev/null \
+      || { echo "${phase}: HeadObject v2 TagCount != 1: ${AWS_OUT}"; return 1; }
+
+    aws_run s3api get-object-tagging --bucket "${bucket}" --key f --version-id "${v1}"
+    assert_aws_ok || return 1
+    printf '%s' "${AWS_OUT}" | jq -e '(.TagSet | sort_by(.Key)) == [{"Key":"k1","Value":"v1"},{"Key":"k2","Value":"v2"}]' >/dev/null \
+      || { echo "${phase}: GetObjectTagging v1 mismatch: ${AWS_OUT}"; return 1; }
+
+    # Grant only s3:GetObjectVersion (no s3:GetObjectVersionTagging): GET must
+    # succeed and MUST omit x-amz-tagging-count.
+    aws_run s3api put-bucket-policy --bucket "${bucket}" \
+      --policy "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":\"s3:GetObjectVersion\",\"Resource\":\"arn:aws:s3:::${bucket}/*\"}]}"
+    assert_aws_ok || return 1
+    : > "${hdr_no_tag}"
+    code="$(curl -sS --noproxy '*' -D "${hdr_no_tag}" -o "${TEST_TMP}/s3c705-anon-v1" -w '%{http_code}' \
+      "${ENDPOINT}/${bucket}/f?versionId=${v1}")"
+    [ "${code}" = "200" ] || { echo "${phase}: GetObjectVersion-only GET returned ${code}"; return 1; }
+    if grep -qiE '^x-amz-tagging-count:' "${hdr_no_tag}"; then
+      echo "${phase}: x-amz-tagging-count leaked without s3:GetObjectVersionTagging: $(cat "${hdr_no_tag}")"
+      return 1
+    fi
+
+    # Grant both s3:GetObjectVersion and s3:GetObjectVersionTagging: GET must
+    # include x-amz-tagging-count: 2.
+    aws_run s3api put-bucket-policy --bucket "${bucket}" \
+      --policy "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":[\"s3:GetObjectVersion\",\"s3:GetObjectVersionTagging\"],\"Resource\":\"arn:aws:s3:::${bucket}/*\"}]}"
+    assert_aws_ok || return 1
+    : > "${hdr_with_tag}"
+    code="$(curl -sS --noproxy '*' -D "${hdr_with_tag}" -o "${TEST_TMP}/s3c705-anon-v1-tagged" -w '%{http_code}' \
+      "${ENDPOINT}/${bucket}/f?versionId=${v1}")"
+    [ "${code}" = "200" ] || { echo "${phase}: GetObjectVersion+Tagging GET returned ${code}"; return 1; }
+    grep -qiE '^x-amz-tagging-count:[[:space:]]*2[[:space:]]*$' "${hdr_with_tag}" \
+      || { echo "${phase}: missing x-amz-tagging-count: 2 with GetObjectVersionTagging: $(cat "${hdr_with_tag}")"; return 1; }
+  }
+
+  _s3c705_verify_phase "pre-restart" || { rm_bucket "${bucket}"; return 1; }
+  restart_topology_nodes || { rm_bucket "${bucket}"; return 1; }
+  _s3c705_verify_phase "post-restart" || { rm_bucket "${bucket}"; return 1; }
+  rm_bucket "${bucket}"
 }
 
 # ---------- 8. Access control ----------
@@ -3607,9 +4007,23 @@ tf.close()
 PY
   aws_run s3api put-object --bucket "snw110-b1" --key "b.tar" --body "${TEST_TMP}/snw110-big.tar" \
     --metadata '{"snowball-auto-extract":"true"}'
-  assert_aws_fails_with "InvalidRequest|QuotaExceeded|quota|InvalidArgument" || { echo "over-quota extract accepted"; return 1; }
+  if printf '%s' "${AWS_OUT}" | grep -qi 'IncompleteBody'; then
+    echo "over-quota extract misclassified as IncompleteBody: ${AWS_OUT}"
+    return 1
+  fi
+  assert_aws_fails_with "InvalidRequest|QuotaExceeded|quota|InvalidArgument" || { echo "over-quota extract accepted or wrong error: ${AWS_OUT}"; return 1; }
   aws_run s3api head-object --bucket "snw110-b1" --key "big.txt"
   assert_aws_fails_with "404|NoSuchKey" || { echo "partial entries stored after quota rejection"; return 1; }
+  # quota violations must remain fatal even when snowball-ignore-errors is enabled
+  aws_run s3api put-object --bucket "snw110-b1" --key "c.tar" --body "${TEST_TMP}/snw110-big.tar" \
+    --metadata '{"snowball-auto-extract":"true","snowball-ignore-errors":"true"}'
+  if printf '%s' "${AWS_OUT}" | grep -qi 'IncompleteBody'; then
+    echo "over-quota ignore-errors extract misclassified as IncompleteBody: ${AWS_OUT}"
+    return 1
+  fi
+  assert_aws_fails_with "InvalidRequest|QuotaExceeded|quota|InvalidArgument" || { echo "over-quota extract bypassed with ignore-errors: ${AWS_OUT}"; return 1; }
+  aws_run s3api head-object --bucket "snw110-b1" --key "big.txt"
+  assert_aws_fails_with "404|NoSuchKey" || { echo "over-quota entry stored with ignore-errors"; return 1; }
   rc_run quota clear "local/snw110-b1"
   rm_bucket "snw110-b1"
 }
@@ -3676,7 +4090,7 @@ Usage: rustfs-s3-compat-test.sh [options]
 Options:
   --all-topologies           Run all three topologies in order
   --topology NAME            single-single | single-multi | multi-multi (repeatable)
-  --suite worm               Run only deep Object Lock cases S3C-602..605
+  --suite NAME               Run a focused subset: worm (S3C-602..605) or regressions (S3C-1408..1419,1421..1424)
   --cases ID[,ID...]         Run only these case ids (repeatable flag; commas or repeats)
   --version VER              RustFS release tag to test (default 1.0.0-rc.4-preview.1)
   --package-url URL          Direct .deb URL (overrides --version)
@@ -3686,9 +4100,11 @@ Options:
   --ssh-port PORT            SSH port for the nodes (default 22)
   --log-file FILE            Append all output to FILE
   --bulk-delete-results-dir DIR  Retain bulk-delete JSON, request traces and Markdown
-  --bulk-delete-profile NAME     S3C-213/1306: compatibility (default) or client-10s
-  --bulk-delete-key-shape NAME   S3C-213/1306: short (default), short-shallow, long-shallow or long-deep
+  --bulk-delete-profile NAME     S3C-213/1306/1307+: compatibility (default) or client-10s
+  --bulk-delete-key-shape NAME   short (default), short-shallow, long-shallow, long-deep, mixed-case or with-dir
   --bulk-delete-key-bytes N      Long shapes only: UTF-8 key length (128 to 1024)
+  --bulk-delete-put-targets MODE Write-load targets: hot (default), tail, or hot-and-tail
+  --bulk-delete-restart-hook CMD Optional shell command for post-restart cross-node inventory
   --validation-case ID       Run only s3.basic-object-round-trip (single-single)
   --validation-artifacts-dir DIR  Write canonical validation result and evidence
   --candidate-manifest FILE  Immutable candidate manifest for validation results
@@ -3724,7 +4140,8 @@ main() {
         suite_set=1
         case "$1" in
           worm|object-lock) append_selected_cases "S3C-602,S3C-603,S3C-604,S3C-605" ;;
-          *) die "unknown suite: $1 (supported: worm)" ;;
+          regressions) append_selected_cases "S3C-1408,S3C-1409,S3C-1410,S3C-1411,S3C-1412,S3C-1413,S3C-1414,S3C-1415,S3C-1416,S3C-1417,S3C-1418,S3C-1419,S3C-1421,S3C-1422,S3C-1423,S3C-1424" ;;
+          *) die "unknown suite: $1 (supported: worm, regressions)" ;;
         esac
         shift
         ;;
@@ -3749,10 +4166,17 @@ main() {
         ;;
       --bulk-delete-key-shape)
         case "${1:-}" in
-          short|short-shallow|long-shallow|long-deep) S3_BULK_KEY_SHAPE="$1"; shift ;;
+          short|short-shallow|long-shallow|long-deep|mixed-case|with-dir) S3_BULK_KEY_SHAPE="$1"; shift ;;
           *) die "invalid bulk delete key shape (see --help)" ;;
         esac
         ;;
+      --bulk-delete-put-targets)
+        case "${1:-}" in
+          hot|tail|hot-and-tail) S3_BULK_PUT_TARGETS="$1"; shift ;;
+          *) die "invalid bulk delete put targets (see --help)" ;;
+        esac
+        ;;
+      --bulk-delete-restart-hook) S3_BULK_RESTART_HOOK="$1"; shift ;;
       --validation-case) VALIDATION_CASE="$1"; shift ;;
       --validation-artifacts-dir) VALIDATION_ARTIFACTS_DIR="$1"; shift ;;
       --candidate-manifest) VALIDATION_CANDIDATE_MANIFEST="$1"; shift ;;
@@ -3808,6 +4232,7 @@ main() {
     fi
   fi
   [ "${#SELECTED_TOPOLOGIES[@]}" -gt 0 ] || die "no topology selected (--all-topologies / --topology)"
+  validate_case_registry || return 1
   # aws may be installed under a user-local bin not present in the default PATH.
   local _p
   for _p in /root/.local/bin /home/*/.local/bin /usr/local/bin; do
@@ -3826,7 +4251,7 @@ main() {
   need_cmd cmp "byte comparison tool"
   if [ "${DRY_RUN}" -eq 0 ] && [ -z "${VALIDATION_CASE}" ]; then
     case ",${SELECTED_CASES}," in
-      ,,|*,S3C-213,*|*,S3C-214,*|*,S3C-1306,*|*,S3C-1307,*)
+      ,,|*,S3C-213,*|*,S3C-214,*|*,S3C-215,*|*,S3C-216,*|*,S3C-1306,*|*,S3C-1307,*|*,S3C-1308,*|*,S3C-1309,*|*,S3C-1310,*|*,S3C-1311,*)
         "${S3_BULK_PYTHON}" -c 'import boto3' >/dev/null 2>&1 || die "bulk-delete regressions require Python boto3"
         ;;
     esac
@@ -3841,7 +4266,7 @@ main() {
     fi
     if [ "${DRY_RUN}" -eq 0 ] && [ -n "${VALIDATION_SELECTED_CASE}" ]; then
       case ",${VALIDATION_SELECTED_CASE}," in
-        *,S3C-213,*|*,S3C-214,*|*,S3C-1306,*|*,S3C-1307,*)
+        *,S3C-213,*|*,S3C-214,*|*,S3C-215,*|*,S3C-216,*|*,S3C-1306,*|*,S3C-1307,*|*,S3C-1308,*|*,S3C-1309,*|*,S3C-1310,*|*,S3C-1311,*)
           "${S3_BULK_PYTHON}" -c 'import boto3' >/dev/null 2>&1 || die "bulk-delete regressions require Python boto3"
           ;;
       esac
@@ -3866,6 +4291,9 @@ main() {
       run_test "${VALIDATION_CASE}" "BasicObjectRoundTrip" test_validation_s3_basic_object_round_trip
     else
       run_all_tests
+      if [ -n "${SELECTED_CASES}" ]; then
+        run_s3_regression_cases
+      fi
     fi
     if [ -n "${SELECTED_CASES}" ] && [ "${SCHEDULED}" -eq 0 ]; then
       FAIL=$((FAIL+1))

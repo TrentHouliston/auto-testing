@@ -213,8 +213,10 @@ RUSTFS_SECRET_KEY=${SECRET_KEY}
 RUSTFS_VOLUMES="${volumes}"
 RUSTFS_KMS_ENABLE=true
 RUSTFS_KMS_BACKEND=${KMS_BACKEND}
-RUSTFS_KMS_DEFAULT_KEY_ID=${KMS_DEFAULT_KEY_ID}
 EOF
+  if [ -n "${KMS_DEFAULT_KEY_ID}" ]; then
+    printf 'RUSTFS_KMS_DEFAULT_KEY_ID=%s\n' "${KMS_DEFAULT_KEY_ID}"
+  fi
   case "${KMS_BACKEND}" in
     local)
       cat <<EOF
@@ -681,15 +683,29 @@ EOF
     done
     [ "${waited}" -lt "${SERVICE_TIMEOUT}" ] || die "S3 endpoint ${ENDPOINT} not ready"
 
-    rc alias set local "${ENDPOINT}" "${ACCESS_KEY}" "${SECRET_KEY}" >/dev/null 2>&1 \
-      || die "rc alias set failed for ${ENDPOINT}"
+    # Retry briefly after /minio/health/live returns 200 to absorb the fresh-format
+    # credential initialization window (5xx Service error).
+    local rc_attempts="${RC_ALIAS_RETRIES:-24}" rc_delay="${RC_ALIAS_RETRY_DELAY:-5}" rc_try=1
+    while :; do
+      if rc alias set local "${ENDPOINT}" "${ACCESS_KEY}" "${SECRET_KEY}" >/dev/null 2>&1; then
+        break
+      fi
+      if [ "${rc_try}" -ge "${rc_attempts}" ]; then
+        die "rc alias set failed for ${ENDPOINT} after ${rc_attempts} attempts"
+      fi
+      warn "rc alias set failed for ${ENDPOINT} (attempt ${rc_try}/${rc_attempts}); retrying in ${rc_delay}s"
+      rc_try=$((rc_try + 1))
+      sleep "${rc_delay}"
+    done
     export AWS_ACCESS_KEY_ID="${ACCESS_KEY}"
     export AWS_SECRET_ACCESS_KEY="${SECRET_KEY}"
     export AWS_DEFAULT_REGION="${REGION}"
     export AWS_EC2_METADATA_DISABLED=true
     log "rc alias 'local' -> ${ENDPOINT}; aws env configured (region ${REGION})"
     # Create the configured default key so roundtrip / default-key flows work.
-    rc admin kms key create local --name "${KMS_DEFAULT_KEY_ID}" --json >/dev/null 2>&1 || true
+    if [ -n "${KMS_DEFAULT_KEY_ID}" ]; then
+      rc admin kms key create local --name "${KMS_DEFAULT_KEY_ID}" --json >/dev/null 2>&1 || true
+    fi
   fi
 }
 
@@ -872,6 +888,10 @@ KMS_KEY_NAME=""
 KMS_DEFAULT_KEY_ID_USED=""
 
 run_all_tests() {
+  if [ "${SELECTED_CASES}" = KMS-610 ]; then
+    run_test KMS-610 "SseS3WithoutKmsDefault" test_kms610
+    return
+  fi
   run_test KMS-101 "KmsStatus"              test_kms101
   run_test KMS-102 "DynamicConfigureStart"  test_kms102
   run_test KMS-103 "StopRestart"            test_kms103
@@ -957,6 +977,40 @@ test_kms607() { sse_contract_case KMS-607; }
 test_kms608() { sse_contract_case KMS-608; }
 test_kms609() { sse_contract_case KMS-609; }
 
+test_kms610_roundtrip() {
+  local bucket="$1" fixture="${TEST_TMP}/kms610-object"
+  make_test_file "${fixture}" 71680 || return 1
+  aws_run s3api put-object --bucket "${bucket}" --key no-default --body "${fixture}" \
+    --server-side-encryption aws:kms
+  assert_aws_fails || return 1
+  if [[ "${AWS_OUT}" != *'(InvalidRequest)'* || "${AWS_OUT}" != *'KMS service has no default key'* ]]; then
+    echo "SSE-KMS did not report that its service default is unset: ${AWS_OUT}"
+    return 1
+  fi
+
+  aws_run s3api put-object --bucket "${bucket}" --key managed --body "${fixture}" \
+    --server-side-encryption AES256 --output json
+  assert_aws_ok || return 1
+  jq -e '.ServerSideEncryption == "AES256" and (.SSEKMSKeyId == null)' <<<"${AWS_OUT}" >/dev/null || return 1
+  aws_run s3api get-object --bucket "${bucket}" --key managed --output json "${TEST_TMP}/kms610-readback"
+  assert_aws_ok || return 1
+  jq -e '.ServerSideEncryption == "AES256" and (.SSEKMSKeyId == null)' <<<"${AWS_OUT}" >/dev/null || return 1
+  cmp "${fixture}" "${TEST_TMP}/kms610-readback"
+}
+
+test_kms610() {
+  local bucket="kms610-${RANDOM}-$$" rc=0 key
+  new_bucket "${bucket}" || return 1
+  test_kms610_roundtrip "${bucket}" || rc=$?
+  for key in no-default managed; do
+    aws_run s3api delete-object --bucket "${bucket}" --key "${key}"
+    assert_aws_ok || VALIDATION_OBJECT_CLEANUP_STATUS=FAIL
+  done
+  aws_run s3api delete-bucket --bucket "${bucket}"
+  assert_aws_ok || VALIDATION_OBJECT_CLEANUP_STATUS=FAIL
+  [ "${rc}" -eq 0 ] && [ "${VALIDATION_OBJECT_CLEANUP_STATUS}" = PASS ]
+}
+
 test_kms101() {
   rc_run admin kms status local --json
   assert_rc_ok || return 1
@@ -978,20 +1032,43 @@ test_kms101() {
   printf '%s' "${body}" | grep -qiE 'running|healthy|ready|ok' || { echo "service-status unexpected: ${body}"; return 1; }
 }
 
-test_kms102() {
-  local cfg
+kms_backend_configure_body() {
+  # The configure request for the backend this run deployed, as the admin API
+  # expects it.
   if [ "${KMS_BACKEND}" = "local" ]; then
     # master_key must be omitted: the admin API refuses any non-empty value
     # (even an identical one) and carries the existing key over.
-    cfg="{\"backend_type\":\"Local\",\"key_dir\":\"/var/lib/rustfs/kms\",\"default_key_id\":\"${KMS_DEFAULT_KEY_ID}\"}"
-  else
-    cfg="{\"backend_type\":\"VaultKV2\",\"address\":\"${VAULT_ADDRESS}\",\"auth_method\":{\"Token\":{\"token\":\"${VAULT_TOKEN}\"}},\"kv_mount\":\"${VAULT_KV_MOUNT}\",\"key_path_prefix\":\"${VAULT_KEY_PATH_PREFIX}\",\"default_key_id\":\"${KMS_DEFAULT_KEY_ID}\"}"
+    jq -cn --arg key_id "${KMS_DEFAULT_KEY_ID}" \
+      '{backend_type: "Local", key_dir: "/var/lib/rustfs/kms", default_key_id: $key_id}'
+    return
   fi
+  # A plain-HTTP Vault is accepted only with the development flag in the
+  # request itself: configure does not read RUSTFS_KMS_ALLOW_INSECURE_DEV_DEFAULTS
+  # from the node environment for Vault backends, and rejects the request
+  # before persisting anything.
+  jq -cn --arg address "${VAULT_ADDRESS}" --arg token "${VAULT_TOKEN}" --arg kv_mount "${VAULT_KV_MOUNT}" \
+    --arg prefix "${VAULT_KEY_PATH_PREFIX}" --arg key_id "${KMS_DEFAULT_KEY_ID}" \
+    '{backend_type: "VaultKV2", address: $address, auth_method: {Token: {token: $token}}, kv_mount: $kv_mount,
+      key_path_prefix: $prefix, default_key_id: $key_id}
+     + (if ($address | startswith("http://")) then {allow_insecure_dev_defaults: true} else {} end)'
+}
+
+kms_configure_backend() {
+  # usage: kms_configure_backend LABEL
+  # A rejected configuration still answers HTTP 200, carrying success=false and
+  # the reason, and persists nothing. Only success=true means it was applied.
+  local label="$1" cfg body code
+  cfg="$(kms_backend_configure_body)" || { echo "${label}: could not build the request body"; return 1; }
+  body="$(admin_api POST /rustfs/admin/v3/kms/configure "" "${cfg}")"; code="$(admin_api_code)"
+  [ "${code}" = "200" ] || { echo "${label} -> HTTP ${code}: ${body}"; return 1; }
+  printf '%s' "${body}" | jq -e '.success == true' >/dev/null 2>&1 || { echo "${label} rejected: ${body}"; return 1; }
+}
+
+test_kms102() {
   # stop first (ignored if already stopped) so configure -> start is observable
   rc_run admin kms stop local --yes || true
   local body code
-  body="$(admin_api POST /rustfs/admin/v3/kms/configure "" "${cfg}")"; code="$(admin_api_code)"
-  [ "${code}" = "200" ] || { echo "configure -> HTTP ${code}: ${body}"; return 1; }
+  kms_configure_backend configure || return 1
   body="$(admin_api POST /rustfs/admin/v3/kms/start "")"; code="$(admin_api_code)"
   [ "${code}" = "200" ] || { echo "start -> HTTP ${code}: ${body}"; return 1; }
   body="$(admin_api GET /rustfs/admin/v3/kms/status "")"; code="$(admin_api_code)"
@@ -1108,30 +1185,77 @@ test_kms203() {
   rm_bucket kms203-b1
 }
 
-test_kms204() {
-  kms_create_key "k204" "env=ci" || return 1
-  local kid="${KMS_KEY_ID}" body code
-  new_bucket "kms204-b1" || return 1
-  make_test_file ${TEST_TMP}/kms-f1 65536
-  kms_sse_put kms204-b1 old ${TEST_TMP}/kms-f1 "${kid}"
-  assert_aws_ok || return 1
+kms204_key_generation() {
+  local kid="$1" body code query marker="" gen="" truncated="" next_marker=""
+  while :; do
+    query="limit=100"
+    [ -z "${marker}" ] || query="${query}&marker=$(jq -rn --arg m "${marker}" '$m | @uri')"
+    body="$(admin_api GET /rustfs/admin/v3/kms/keys "${query}")"; code="$(admin_api_code)"
+    [ "${code}" = 200 ] || { echo "could not list KMS keys: HTTP ${code}" >&2; return 1; }
+    gen="$(jq -er --arg kid "${kid}" '
+      [.keys[]? | select(.key_id == $kid) | .version] |
+      select(length == 1) | .[0] | select(type == "number" and . > 0)' <<< "${body}" 2>/dev/null || true)"
+    if [ -n "${gen}" ]; then
+      printf '%s\n' "${gen}"
+      return 0
+    fi
+    truncated="$(jq -r '.truncated // false' <<< "${body}")"
+    next_marker="$(jq -r '.next_marker // empty' <<< "${body}")"
+    if [ "${truncated}" != "true" ] || [ -z "${next_marker}" ] || [ "${next_marker}" = "${marker}" ]; then
+      echo "KMS key ${kid} not found in paginated key listing" >&2
+      return 1
+    fi
+    marker="${next_marker}"
+  done
+}
 
+kms204_version_roundtrip() {
+  local bucket="$1" kid="$2" old_version new_version before after body code
+  local -a probe=(python3 "${SCRIPT_DIR}/scripts/encrypted_version_reads.py")
+  aws_run s3api put-bucket-versioning --bucket "${bucket}" --versioning-configuration Status=Enabled
+  assert_aws_ok || return 1
+  old_version="$("${probe[@]}" put "${ENDPOINT}" "${bucket}" "${kid}" v1)" || return 1
+  before="$(kms204_key_generation "${kid}")" || return 1
   body="$(admin_api POST /rustfs/admin/v3/kms/keys/rotate "" "{\"key_id\":\"${kid}\"}")"; code="$(admin_api_code)"
   if [ "${code}" != "200" ]; then
-    if printf '%s' "${body}" | grep -qiE "UnsupportedCapability|not supported|unsupported"; then
-      echo "note: rotate unsupported on ${KMS_BACKEND} (expected for this backend)"
-      rm_bucket kms204-b1
+    if [ "${KMS_BACKEND}" = local ] && grep -qiE 'UnsupportedCapability|not supported|unsupported' <<< "${body}"; then
+      echo "key rotation unsupported on ${KMS_BACKEND}"
       return 2
     fi
     echo "rotate -> HTTP ${code}: ${body}"; return 1
   fi
-  # old object still decryptable, new object encryptable
-  kms_sse_get kms204-b1 old ${TEST_TMP}/kms-dl1 "${kid}"
-  assert_aws_ok || return 1
-  [ "$(md5_of_file ${TEST_TMP}/kms-dl1)" = "$(md5_of_file ${TEST_TMP}/kms-f1)" ] || { echo "old object MD5 mismatch after rotation"; return 1; }
-  kms_sse_put kms204-b1 new ${TEST_TMP}/kms-f1 "${kid}"
-  assert_aws_ok || return 1
-  rm_bucket kms204-b1
+  jq -e --arg kid "${kid}" '.success == true and .key_id == $kid' <<< "${body}" >/dev/null || return 1
+  after="$(kms204_key_generation "${kid}")" || return 1
+  [ "${after}" -gt "${before}" ] || { echo "rotate acknowledged but generation stayed at ${before}"; return 1; }
+  new_version="$("${probe[@]}" put "${ENDPOINT}" "${bucket}" "${kid}" v2)" || return 1
+  [ "${old_version}" != "${new_version}" ] || { echo "overwrite reused VersionId"; return 1; }
+  "${probe[@]}" verify "${ENDPOINT}" "${bucket}" "${kid}" v1 --version "${old_version}" || return 1
+  "${probe[@]}" verify "${ENDPOINT}" "${bucket}" "${kid}" v2 --version "${new_version}" || return 1
+  "${probe[@]}" verify "${ENDPOINT}" "${bucket}" "${kid}" v2 --version "${new_version}" --latest || return 1
+  echo "key ${kid} rotated from ${before} to ${after}"
+}
+
+test_kms204() {
+  local bucket="kms204-${RANDOM}-$$" objects result=0 cleanup_rc=0
+  kms_create_key "k204" "env=ci" || return 1
+  new_bucket "${bucket}" || return 1
+  kms204_version_roundtrip "${bucket}" "${KMS_KEY_ID}" || result=$?
+  # Include an acknowledged write whose response metadata failed its assertions.
+  aws_run s3api list-object-versions --bucket "${bucket}" --output json
+  if assert_aws_ok && objects="$(jq -ce '{Objects: [(.Versions[]?, .DeleteMarkers[]?) | {Key, VersionId}]}' <<< "${AWS_OUT}")"; then
+    if jq -e '.Objects | length > 0' <<< "${objects}" >/dev/null; then
+      aws_run s3api delete-objects --bucket "${bucket}" --delete "${objects}"
+      (assert_aws_ok && jq -e '(.Errors // []) | length == 0' <<< "${AWS_OUT}" >/dev/null) || cleanup_rc=1
+    fi
+    aws_run s3api delete-bucket --bucket "${bucket}"
+    assert_aws_ok || cleanup_rc=1
+  else
+    cleanup_rc=1
+  fi
+  if [ "${result}" -ne 0 ]; then
+    return "${result}"
+  fi
+  return "${cleanup_rc}"
 }
 
 test_kms205() {
@@ -1580,23 +1704,42 @@ test_kms106() {
 }
 
 test_kms107() {
-  local node="${NODES[0]}" host matched=0
+  local node="${NODES[0]}" host matched=0 persisted=0 probe
   local -a workers=()
   read -r -a workers <<<"$(topology_nodes "${CURRENT_TOPOLOGY}")"
   # Persist an explicit configuration even when KMS-107 runs by itself.
   test_kms102 || return 1
+  # Remote exit status: 0 sealed marker found, 1 configuration present without
+  # the marker, 3 no persisted configuration on this host.
   for host in "${workers[@]}"; do
-    if ssh "${SSH_OPTS[@]}" "${SSH_USER}@${host}" 'sudo -n bash -s' <<'CHECK_CONFIG'
+    probe=0
+    ssh "${SSH_OPTS[@]}" "${SSH_USER}@${host}" 'sudo -n bash -s' <<'CHECK_CONFIG' || probe=$?
+present=0
 for config in /data/rustfs{1..4}/mnmd/.rustfs.sys/config/kms_config.json; do
   for shard in "$config/xl.meta" "$config"/*/part.*; do
-    [ -f "$shard" ] && grep -aFq 'RUSTFS-KMS-ENC[v1]:' "$shard" && exit 0
+    [ -f "$shard" ] || continue
+    present=1
+    grep -aFq 'RUSTFS-KMS-ENC[v1]:' "$shard" && exit 0
   done
 done
-exit 1
+[ "$present" -eq 1 ] && exit 1
+exit 3
 CHECK_CONFIG
-    then matched=1; break; fi
+    case "${probe}" in
+      0) matched=1; break ;;
+      1) persisted=1 ;;
+      3) ;;
+      *) echo "could not inspect the persisted KMS configuration on ${host} (exit ${probe})"; return 1 ;;
+    esac
   done
-  [ "${matched}" -eq 1 ] || { echo "sealed field missing from the persisted KMS configuration"; return 1; }
+  if [ "${matched}" -ne 1 ]; then
+    if [ "${persisted}" -eq 1 ]; then
+      echo "sealed field missing from the persisted KMS configuration"
+    else
+      echo "no persisted KMS configuration found on any drive"
+    fi
+    return 1
+  fi
   new_bucket kms107-sealed || return 1
   make_test_file "${TEST_TMP}/kms107-original" 4096
   aws_run s3api put-object --bucket kms107-sealed --key probe --body "${TEST_TMP}/kms107-original" \
@@ -1620,15 +1763,9 @@ CHECK_CONFIG
 }
 
 test_kms108() {
-  local body code node="${NODES[0]}" cfg
+  local body code node="${NODES[0]}"
   rc_run admin kms stop local --yes || true
-  if [ "${KMS_BACKEND}" = "local" ]; then
-    cfg="{\"backend_type\":\"Local\",\"key_dir\":\"/var/lib/rustfs/kms\",\"default_key_id\":\"${KMS_DEFAULT_KEY_ID}\"}"
-  else
-    cfg="{\"backend_type\":\"VaultKV2\",\"address\":\"${VAULT_ADDRESS}\",\"auth_method\":{\"Token\":{\"token\":\"${VAULT_TOKEN}\"}},\"kv_mount\":\"${VAULT_KV_MOUNT}\",\"key_path_prefix\":\"${VAULT_KEY_PATH_PREFIX}\",\"default_key_id\":\"${KMS_DEFAULT_KEY_ID}\"}"
-  fi
-  body="$(admin_api POST /rustfs/admin/v3/kms/configure "" "${cfg}")"; code="$(admin_api_code)"
-  [ "${code}" = "200" ] || { echo "configure -> HTTP ${code}: ${body}"; return 1; }
+  kms_configure_backend configure || return 1
   body="$(admin_api POST /rustfs/admin/v3/kms/start "")"; code="$(admin_api_code)"
   [ "${code}" = "200" ] || { echo "start -> HTTP ${code}: ${body}"; return 1; }
   service_action restart "${node}" || return 1
@@ -1651,8 +1788,6 @@ test_kms109() {
     # configure only validates the schema and persists the config; Vault
     # connectivity is checked when the service (re)starts. An unreachable
     # address is therefore accepted here and must surface at restart.
-    local good_cfg
-    good_cfg="{\"backend_type\":\"VaultKV2\",\"address\":\"${VAULT_ADDRESS}\",\"auth_method\":{\"Token\":{\"token\":\"${VAULT_TOKEN}\"}},\"kv_mount\":\"${VAULT_KV_MOUNT}\",\"key_path_prefix\":\"${VAULT_KEY_PATH_PREFIX}\",\"default_key_id\":\"${KMS_DEFAULT_KEY_ID}\"}"
     body="$(admin_api POST /rustfs/admin/v3/kms/configure "" "{\"backend_type\":\"VaultKV2\",\"address\":\"http://127.0.0.1:1\",\"auth_method\":{\"Token\":{\"token\":\"x\"}},\"kv_mount\":\"k\",\"key_path_prefix\":\"p\"}")"; code="$(admin_api_code)"
     if [ "${code}" = "200" ] && printf '%s' "${body}" | jq -e '.success == true' >/dev/null; then
       echo "configure accepted unreachable vault address (HTTP 200); expecting restart to fail"
@@ -1664,7 +1799,7 @@ test_kms109() {
         if [ "${RC_CODE}" -eq 0 ] && [ "${code}" = "200" ] && printf '%s' "${body}" | grep -qiE 'running|ready|healthy'; then
           echo "KMS restarted as running with unreachable vault address: ${body}"
           rc_run admin kms stop local --yes || true
-          admin_api POST /rustfs/admin/v3/kms/configure "" "${good_cfg}" >/dev/null || true
+          kms_configure_backend "restore configure" >/dev/null || true
           admin_api POST /rustfs/admin/v3/kms/start "" >/dev/null || true
           return 1
         fi
@@ -1672,8 +1807,7 @@ test_kms109() {
       fi
       # restore the working Vault configuration before continuing
       rc_run admin kms stop local --yes || true
-      body="$(admin_api POST /rustfs/admin/v3/kms/configure "" "${good_cfg}")"; code="$(admin_api_code)"
-      [ "${code}" = "200" ] || { echo "restore configure -> HTTP ${code}: ${body}"; return 1; }
+      kms_configure_backend "restore configure" || return 1
       body="$(admin_api POST /rustfs/admin/v3/kms/start "")"; code="$(admin_api_code)"
       [ "${code}" = "200" ] || { echo "restore start -> HTTP ${code}: ${body}"; return 1; }
     else
@@ -2374,6 +2508,7 @@ Usage:
   --ssh-user <user>         SSH user for the test nodes (default: azureuser)
   --log-file <path>         Tee output to a log file
   --dry-run                 Preview commands without executing them
+  --cases KMS-610           Run the isolated SSE-S3 case with no KMS default key
   --validation-case ID      Run only kms.sse-kms-round-trip (local, single-single)
   --validation-artifacts-dir DIR  Write canonical result and evidence
   --candidate-manifest FILE  Immutable candidate manifest
@@ -2455,6 +2590,17 @@ main() {
   [ "${#SELECTED_TOPOLOGIES[@]}" -gt 0 ] || die "no topology selected (--all-topologies / --topology)"
   IFS=',' read -r -a BACKENDS <<<"${backends_arg}"
   [ "${#BACKENDS[@]}" -gt 0 ] || die "no backends selected (--backends local,vault-kv2)"
+
+  if [[ ",${SELECTED_CASES}," == *,KMS-610,* ]]; then
+    [ "${SELECTED_CASES}" = KMS-610 ] || die "KMS-610 needs its own environment without a KMS default key"
+    if grep -qE '^RUSTFS_KMS_DEFAULT_KEY_ID(_FILE)?=' <<<"${KMS_EXTRA_ENV}"; then
+      die "KMS-610 requires the KMS default key to be unset"
+    fi
+    KMS_DEFAULT_KEY_ID=""
+    if ! grep -q '^RUSTFS_SSE_S3_MASTER_KEY=' <<<"${KMS_EXTRA_ENV}"; then
+      KMS_EXTRA_ENV="${KMS_EXTRA_ENV:+${KMS_EXTRA_ENV}$'\n'}RUSTFS_SSE_S3_MASTER_KEY=YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXowMTIzNDU="
+    fi
+  fi
 
   local _p
   for _p in /root/.local/bin /home/*/.local/bin /usr/local/bin; do

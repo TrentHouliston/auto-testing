@@ -19,6 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from email.utils import format_datetime
@@ -38,6 +39,7 @@ from pool_status import (
     decommission_complete,
     decommission_entry,
     decommission_multipart_blocked,
+    gate_contention_journal_records,
     multipart_drain_failure_records,
     pool_entries,
     rc_failure_is_retryable,
@@ -71,6 +73,26 @@ except ImportError as exc:  # pragma: no cover - dependency guidance
 
 
 ADMIN_PREFIX = "/rustfs/admin/v3"
+EXTRA_POOL_CASE_IDS = ("pool.multi-pool-bulk-delete-contention",)
+ALL_POOL_CASE_IDS = CASE_IDS + EXTRA_POOL_CASE_IDS
+# pool.decommission must create enough concurrent bucket/set work that the
+# per-target capacity gate is actually contended. Eight buckets keep the
+# fixture small while exceeding the two-worker-per-set model in 1.0.7.
+DECOMMISSION_CONTENTION_BUCKETS = 8
+DECOMMISSION_CONTENTION_OBJECTS = 8
+DECOMMISSION_CONTENTION_OBJECT_BYTES = 2 * 1024 * 1024
+DECOMMISSION_CONTENTION_BUCKET_CONCURRENCY = "8"
+
+
+def select_pool_cases(requested_cases: list[str] | None) -> tuple[str, ...]:
+    if requested_cases is None:
+        return pool_harness_scored_cases(None)
+    if set(requested_cases) <= set(CASE_IDS):
+        return pool_harness_scored_cases(requested_cases)
+    selected = tuple(requested_cases)
+    if len(selected) != len(set(selected)) or set(selected) - set(ALL_POOL_CASE_IDS):
+        raise ValueError("duplicate or unknown pool case")
+    return tuple(case_id for case_id in ALL_POOL_CASE_IDS if case_id in selected)
 INFRA_EXCEPTIONS = (ConnectTimeoutError, EndpointConnectionError, ReadTimeoutError)
 INFRA_ERROR_CODES = {
     "AccessDenied",
@@ -534,6 +556,7 @@ class PoolHarness:
         extra: tuple[str, ...] = (),
         *,
         timeout: float | None = None,
+        separate_stderr: bool = False,
     ) -> str:
         if not raw:
             raise RuntimeError(f"{name} requires a driver hook")
@@ -548,12 +571,20 @@ class PoolHarness:
         result = subprocess.run(
             [*command, *extra],
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.PIPE if separate_stderr else subprocess.STDOUT,
             text=True,
             check=False,
             timeout=timeout,
         )
         reference = self.save_text(case_id, f"{name}.log", result.stdout)
+        if separate_stderr and result.stderr:
+            self.save_text(case_id, f"{name}.stderr.log", result.stderr)
+            self.events.record(
+                "driver.hook_stderr",
+                case=case_id,
+                hook=name,
+                bytes=len(result.stderr),
+            )
         self.events.record(
             "driver.hook",
             case=case_id,
@@ -747,8 +778,8 @@ class PoolHarness:
         digest = hashlib.sha256(f"{self.args.run_id}:{case_id}".encode()).hexdigest()[:14]
         return f"rv-pool-{digest}"
 
-    def create_bucket(self, case_id: str) -> str:
-        bucket = self.bucket_name(case_id)
+    def create_bucket(self, case_id: str, *, suffix: str | None = None) -> str:
+        bucket = self.bucket_name(case_id if suffix is None else f"{case_id}:{suffix}")
         self.client.create_bucket(Bucket=bucket)
         self.created_buckets.add(bucket)
         self.events.record("bucket.created", case=case_id, bucket=bucket)
@@ -1518,6 +1549,34 @@ class PoolHarness:
         )
         return bucket, inventory
 
+    def seed_decommission_contention_buckets(self, case_id: str) -> list[tuple[str, list[dict[str, Any]]]]:
+        """Seed several owned buckets before expansion so decommission runs
+        more entry work than the per-set worker floor, whatever candidate
+        version is under test."""
+        buckets = []
+        for index in range(DECOMMISSION_CONTENTION_BUCKETS):
+            bucket = self.create_bucket(case_id, suffix=f"decommission-{index}")
+            inventory = self.put_inventory(
+                case_id,
+                bucket,
+                count=DECOMMISSION_CONTENTION_OBJECTS,
+                size=DECOMMISSION_CONTENTION_OBJECT_BYTES,
+                prefix=f"decommission-{index}",
+            )
+            self.assert_inventory(
+                case_id, self.client, bucket, inventory, f"before-expansion-bucket-{index}"
+            )
+            buckets.append((bucket, inventory))
+        self.census(case_id, "before-decommission-expansion")
+        self.apply_topology(case_id, "expanded")
+        self.pool_snapshot(case_id, "decommission-after-expansion", 2)
+        retained = self.retained_pool_client()
+        for index, (bucket, inventory) in enumerate(buckets):
+            self.assert_inventory(
+                case_id, retained, bucket, inventory, f"after-expansion-bucket-{index}"
+            )
+        return buckets
+
     def case_status(self, case_id: str) -> None:
         bucket = self.create_bucket(case_id)
         body = deterministic_payload(case_id, 8193)
@@ -1791,20 +1850,62 @@ class PoolHarness:
         self.assert_inventory(case_id, self.client, bucket, inventory + live, "rebalance-live-final")
 
     def case_decommission(self, case_id: str) -> None:
-        bucket, inventory = self.seed_and_expand(case_id)
-        self.start_decommission(case_id)
-        self.wait_decommission(
-            case_id, 0, "active", allow_fast_completion=True
-        )
-        self.wait_decommission(case_id, 0, "complete")
+        if not self.args.diagnostic_hook:
+            raise RuntimeError("decommission gate-contention verification requires the read-only journal hook")
+        # Exercise contention on the per-target capacity gate so any deferral
+        # reason is checked. Multiple buckets matter: the 1.0.7 worker model
+        # caps entry workers per set, while current main uses the entry limit.
+        # Scope both overrides to this case so later cases build their server
+        # configuration from their own settings, and restore them before the
+        # retired topology is written.
+        prior_entry_concurrency = os.environ.get("RUSTFS_DECOMMISSION_ENTRY_CONCURRENCY")
+        prior_bucket_concurrency = os.environ.get("RUSTFS_DECOMMISSION_BUCKET_CONCURRENCY")
+        os.environ["RUSTFS_DECOMMISSION_ENTRY_CONCURRENCY"] = "64"
+        os.environ["RUSTFS_DECOMMISSION_BUCKET_CONCURRENCY"] = DECOMMISSION_CONTENTION_BUCKET_CONCURRENCY
+        try:
+            buckets = self.seed_decommission_contention_buckets(case_id)
+            since = utc_now()
+            self.start_decommission(case_id)
+            self.wait_decommission(
+                case_id, 0, "active", allow_fast_completion=True
+            )
+            self.wait_decommission(case_id, 0, "complete")
+            reference = self.hook(
+                case_id, "decommission-journal", self.args.diagnostic_hook,
+                ("--phase", "decommission-complete", "--since", since), timeout=60,
+                separate_stderr=True,
+            )
+            journal = json.loads((self.evidence_dir / reference).read_text(encoding="utf-8"))
+            records = gate_contention_journal_records(
+                journal, since=since, node_count=len(self.args.node_endpoint)
+            )
+            self.save_json(
+                case_id,
+                "decommission-gate-contention.json",
+                {"since": since, "buckets": len(buckets), "records": records},
+            )
+            self.events.record(
+                "decommission.gate-contention",
+                case=case_id,
+                since=since,
+                buckets=len(buckets),
+                records=len(records),
+            )
+        finally:
+            if prior_entry_concurrency is None:
+                os.environ.pop("RUSTFS_DECOMMISSION_ENTRY_CONCURRENCY", None)
+            else:
+                os.environ["RUSTFS_DECOMMISSION_ENTRY_CONCURRENCY"] = prior_entry_concurrency
+            if prior_bucket_concurrency is None:
+                os.environ.pop("RUSTFS_DECOMMISSION_BUCKET_CONCURRENCY", None)
+            else:
+                os.environ["RUSTFS_DECOMMISSION_BUCKET_CONCURRENCY"] = prior_bucket_concurrency
         self.census(case_id, "after-decommission")
-        self.assert_inventory(
-            case_id,
-            self.retire_decommissioned_pool(case_id),
-            bucket,
-            inventory,
-            "decommission-survivor",
-        )
+        survivor = self.retire_decommissioned_pool(case_id)
+        for index, (bucket, inventory) in enumerate(buckets):
+            self.assert_inventory(
+                case_id, survivor, bucket, inventory, f"decommission-survivor-bucket-{index}"
+            )
 
     def case_decommission_cancel_clear_resume(self, case_id: str) -> None:
         bucket, inventory = self.seed_and_expand(
@@ -2165,6 +2266,7 @@ class PoolHarness:
         reference = self.hook(
             case_id, "mpu-drain-journal", self.args.diagnostic_hook,
             ("--phase", "mpu-drain-failure", "--since", since), timeout=60,
+            separate_stderr=True,
         )
         journal = json.loads((self.evidence_dir / reference).read_text(encoding="utf-8"))
         records = multipart_drain_failure_records(journal, bucket=bucket, since=since, node_count=len(self.args.node_endpoint))
@@ -2688,6 +2790,216 @@ class PoolHarness:
         check_status("after-maintenance-abort", False)
         self.assert_inventory(case_id, self.client, bucket, inventory, "after-negative-guards-abort")
 
+    def case_multi_pool_bulk_delete_contention(self, case_id: str) -> None:
+        """Exercise !single_pool() unversioned & explicit-version windowed bulk
+        deletes plus marker-creating multi-pool fallback across pools (#9707-B3).
+        """
+        bucket, _ = self.seed_and_expand(case_id)
+        self.pool_snapshot(case_id, "multi-pool-bulk-delete-ready", 2)
+        node_clients = list(self.node_clients.values()) if getattr(self, "node_clients", None) else [self.client]
+        batch_count = max(16, min(32, getattr(self.args, "fixture_objects", 32)))
+        repeated_slots = 16
+
+        def assert_delete_batch(client: Any, requested: list[dict[str, Any]], label: str) -> list[dict[str, Any]]:
+            response = client.delete_objects(Bucket=bucket, Delete={"Objects": requested, "Quiet": False})
+            deleted = response.get("Deleted", [])
+            errors = response.get("Errors", [])
+            if errors:
+                raise AssertionError(f"{label}: DeleteObjects returned errors: {errors!r}")
+            req_counter = Counter((row["Key"], row.get("VersionId")) for row in requested)
+            ack_counter = Counter((row["Key"], row.get("VersionId")) for row in deleted)
+            if ack_counter != req_counter:
+                raise AssertionError(f"{label}: DeleteObjects ack mismatch: {ack_counter!r} != {req_counter!r}")
+            return deleted
+
+        def list_prefix_keys(client: Any, prefix: str) -> set[str]:
+            found: set[str] = set()
+            token = None
+            while True:
+                kwargs: dict[str, Any] = {"Bucket": bucket, "Prefix": prefix}
+                if token:
+                    kwargs["ContinuationToken"] = token
+                page = client.list_objects_v2(**kwargs)
+                found.update(item["Key"] for item in page.get("Contents", []))
+                if not page.get("IsTruncated"):
+                    return found
+                token = page.get("NextContinuationToken")
+
+        def list_prefix_versions(client: Any, prefix: str) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
+            versions: set[tuple[str, str]] = set()
+            markers: set[tuple[str, str]] = set()
+            key_marker = None
+            ver_marker = None
+            while True:
+                kwargs: dict[str, Any] = {"Bucket": bucket, "Prefix": prefix}
+                if key_marker:
+                    kwargs["KeyMarker"] = key_marker
+                if ver_marker:
+                    kwargs["VersionIdMarker"] = ver_marker
+                page = client.list_object_versions(**kwargs)
+                versions.update((item["Key"], item["VersionId"]) for item in page.get("Versions", []))
+                markers.update((item["Key"], item["VersionId"]) for item in page.get("DeleteMarkers", []))
+                if not page.get("IsTruncated"):
+                    return versions, markers
+                key_marker = page.get("NextKeyMarker")
+                ver_marker = page.get("NextVersionIdMarker")
+
+        # Path 1: Unversioned multi-pool windowed bulk delete under contention.
+        unver_prefix = "multi-pool-unver/"
+        unver_keys = [f"{unver_prefix}obj-{index:04d}" for index in range(batch_count)]
+        unver_control = f"{unver_prefix}control"
+        unver_body = deterministic_payload(f"{case_id}:unver", 16 * 1024)
+        unver_control_body = deterministic_payload(f"{case_id}:unver-control", 16 * 1024)
+        for index, key in enumerate(unver_keys):
+            node_clients[index % len(node_clients)].put_object(Bucket=bucket, Key=key, Body=unver_body)
+        self.client.put_object(Bucket=bucket, Key=unver_control, Body=unver_control_body)
+
+        stop_unver = threading.Event()
+        unver_errors: list[str] = []
+        unver_ops = {"puts": 0, "gets": 0}
+
+        def unver_contender(worker_index: int) -> None:
+            client = node_clients[worker_index % len(node_clients)]
+            for _ in range(16):
+                if stop_unver.is_set():
+                    break
+                try:
+                    if worker_index % 2 == 0:
+                        client.put_object(Bucket=bucket, Key=unver_keys[0], Body=unver_body)
+                        unver_ops["puts"] += 1
+                    else:
+                        got = client.get_object(Bucket=bucket, Key=unver_control)["Body"].read()
+                        if got != unver_control_body:
+                            unver_errors.append("unversioned control payload mismatch during contention")
+                            break
+                        unver_ops["gets"] += 1
+                except Exception as exc:
+                    unver_errors.append(f"{type(exc).__name__}: {exc}")
+                    break
+
+        unver_request = (
+            [{"Key": unver_keys[0]}] * repeated_slots
+            + [{"Key": key} for key in unver_keys[1:]]
+        )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+            workers = [executor.submit(unver_contender, idx) for idx in range(4)]
+            try:
+                assert_delete_batch(self.client, unver_request, "multi-pool-unversioned-windowed")
+            finally:
+                stop_unver.set()
+                for future in workers:
+                    future.result()
+        if unver_errors:
+            raise AssertionError(f"multi-pool unversioned contention errors: {unver_errors!r}")
+        for client in node_clients:
+            visible = list_prefix_keys(client, unver_prefix)
+            unexpected = visible - {unver_keys[0], unver_control}
+            if unexpected:
+                raise AssertionError(f"multi-pool unversioned delete left residue: {sorted(unexpected)!r}")
+            if client.get_object(Bucket=bucket, Key=unver_control)["Body"].read() != unver_control_body:
+                raise AssertionError("multi-pool unversioned control corrupted")
+        sentinel = b"multi-pool-after-contention-sentinel"
+        self.client.put_object(Bucket=bucket, Key=unver_keys[0], Body=sentinel)
+        if self.client.get_object(Bucket=bucket, Key=unver_keys[0])["Body"].read() != sentinel:
+            raise AssertionError("multi-pool post-contention sentinel readback mismatch")
+        assert_delete_batch(self.client, [{"Key": unver_keys[0]}], "multi-pool-unversioned-recovery")
+
+        # Path 2: Explicit-version multi-pool windowed bulk delete (!single_pool(),
+        # explicit VersionId does not create latest delete markers).
+        self.client.put_bucket_versioning(Bucket=bucket, VersioningConfiguration={"Status": "Enabled"})
+        ver_prefix = "multi-pool-ver/"
+        ver_keys = [f"{ver_prefix}obj-{index:04d}" for index in range(batch_count)]
+        ver_control = f"{ver_prefix}control"
+        v1_body = deterministic_payload(f"{case_id}:ver-v1", 16 * 1024)
+        v2_body = deterministic_payload(f"{case_id}:ver-v2", 16 * 1024)
+        ver_control_body = deterministic_payload(f"{case_id}:ver-control", 16 * 1024)
+        v1_ids: dict[str, str] = {}
+        v2_ids: dict[str, str] = {}
+        for index, key in enumerate(ver_keys):
+            client = node_clients[index % len(node_clients)]
+            first = client.put_object(Bucket=bucket, Key=key, Body=v1_body)
+            second = client.put_object(Bucket=bucket, Key=key, Body=v2_body)
+            if not first.get("VersionId") or not second.get("VersionId") or first["VersionId"] == second["VersionId"]:
+                raise AssertionError(f"missing distinct version IDs for {key}")
+            v1_ids[key] = first["VersionId"]
+            v2_ids[key] = second["VersionId"]
+        ver_control_vid = self.client.put_object(Bucket=bucket, Key=ver_control, Body=ver_control_body)["VersionId"]
+
+        stop_ver = threading.Event()
+        ver_errors: list[str] = []
+
+        def ver_reader(worker_index: int) -> None:
+            client = node_clients[worker_index % len(node_clients)]
+            for _ in range(16):
+                if stop_ver.is_set():
+                    break
+                try:
+                    got = client.get_object(Bucket=bucket, Key=ver_keys[0], VersionId=v2_ids[ver_keys[0]])["Body"].read()
+                    if got != v2_body:
+                        ver_errors.append("v2 payload mismatch during explicit-version multi-pool delete")
+                        break
+                except Exception as exc:
+                    ver_errors.append(f"{type(exc).__name__}: {exc}")
+                    break
+
+        explicit_request = [{"Key": key, "VersionId": v1_ids[key]} for key in ver_keys]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+            workers = [executor.submit(ver_reader, idx) for idx in range(4)]
+            try:
+                assert_delete_batch(self.client, explicit_request, "multi-pool-explicit-version-windowed")
+            finally:
+                stop_ver.set()
+                for future in workers:
+                    future.result()
+        if ver_errors:
+            raise AssertionError(f"multi-pool explicit-version reader errors: {ver_errors!r}")
+        for client in node_clients:
+            versions, _ = list_prefix_versions(client, ver_prefix)
+            surviving_v1 = [key for key in ver_keys if (key, v1_ids[key]) in versions]
+            if surviving_v1:
+                raise AssertionError(f"multi-pool explicit-version delete left v1 entries: {surviving_v1!r}")
+            missing_v2 = [key for key in ver_keys if (key, v2_ids[key]) not in versions]
+            if missing_v2:
+                raise AssertionError(f"multi-pool explicit-version delete lost v2 entries: {missing_v2!r}")
+
+        # Path 3: Marker-creating multi-pool request-wide fallback
+        # (!single_pool() && batch_delete_creates_latest_marker).
+        marker_request = (
+            [{"Key": ver_keys[0]}] * repeated_slots
+            + [{"Key": key} for key in ver_keys[1:]]
+        )
+        marker_acks = assert_delete_batch(self.client, marker_request, "multi-pool-marker-fallback")
+        hot_acks = [row for row in marker_acks if row["Key"] == ver_keys[0] and row.get("VersionId") is None]
+        marker_ids = {row.get("DeleteMarkerVersionId") for row in hot_acks}
+        if (len(hot_acks) != repeated_slots
+                or not all(row.get("DeleteMarker") is True for row in hot_acks)
+                or len(marker_ids) != 1
+                or not next(iter(marker_ids))):
+            raise AssertionError(f"multi-pool marker fallback did not coalesce 16 slots to one marker: {hot_acks!r}")
+        committed_marker = next(iter(marker_ids))
+        for client in node_clients:
+            versions, markers = list_prefix_versions(client, ver_prefix)
+            if (ver_keys[0], committed_marker) not in markers:
+                raise AssertionError(
+                    f"multi-pool marker fallback marker {committed_marker!r} missing from listing"
+                )
+            if (ver_keys[0], v2_ids[ver_keys[0]]) not in versions:
+                raise AssertionError("multi-pool marker fallback lost historical v2")
+            if client.get_object(Bucket=bucket, Key=ver_keys[0], VersionId=v2_ids[ver_keys[0]])["Body"].read() != v2_body:
+                raise AssertionError("multi-pool marker fallback corrupted historical v2 payload")
+            if client.get_object(Bucket=bucket, Key=ver_control, VersionId=ver_control_vid)["Body"].read() != ver_control_body:
+                raise AssertionError("multi-pool marker fallback corrupted control payload")
+
+        self.save_json(case_id, "multi-pool-bulk-delete-contention.json", {
+            "bucket": bucket,
+            "batchCount": batch_count,
+            "nodeClients": len(node_clients),
+            "unversionedContention": unver_ops,
+            "explicitVersionsDeleted": len(explicit_request),
+            "coalescedMarkerVersionId": committed_marker,
+            "duplicateSlots": repeated_slots,
+        })
+
     def classify_exception(self, exc: BaseException, *, case_id: str | None = None) -> str:
         if isinstance(exc, (AssertionError, PoolStatusError)):
             return "fail"
@@ -2877,8 +3189,8 @@ class PoolHarness:
         self.events.record("run.complete", state=overall)
 
     def write_results(self, started_at: str, started: float) -> str:
-        selected_cases = pool_harness_scored_cases(self.args.case)
-        order = {case_id: index for index, case_id in enumerate(CASE_IDS)}
+        selected_cases = select_pool_cases(self.args.case)
+        order = {case_id: index for index, case_id in enumerate(ALL_POOL_CASE_IDS)}
         self.results.sort(key=lambda item: order[item.id])
         states = {item.state for item in self.results}
         overall = "fail" if "fail" in states else "infra_error" if "infra_error" in states else "pass"
@@ -2971,7 +3283,7 @@ class PoolHarness:
     def run(self) -> int:
         started_at = utc_now()
         started = time.monotonic()
-        selected_cases = pool_harness_scored_cases(self.args.case)
+        selected_cases = select_pool_cases(self.args.case)
         self.events.record(
             "run.start",
             runId=self.args.run_id,
@@ -3005,6 +3317,7 @@ class PoolHarness:
             "pool.hot-reload-expand": self.case_hot_reload_expand,
             "pool.hot-reload-decommission": self.case_hot_reload_decommission,
             "pool.hot-reload-negative-guards": self.case_hot_reload_negative_guards,
+            "pool.multi-pool-bulk-delete-contention": self.case_multi_pool_bulk_delete_contention,
         }
         for case_id in selected_cases:
             if self.isolation_failure is not None:
@@ -3046,7 +3359,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--census-hook", required=True)
     parser.add_argument("--diagnostic-hook")
     parser.add_argument("--cleanup-hook", required=True)
-    parser.add_argument("--case", action="append", choices=CASE_IDS)
+    parser.add_argument("--case", action="append", choices=ALL_POOL_CASE_IDS)
     parser.add_argument("--cleanup-on-failure", action="store_true")
     args = parser.parse_args()
     if not args.endpoint or not args.access_key or not args.secret_key:
