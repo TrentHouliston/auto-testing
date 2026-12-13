@@ -13,7 +13,6 @@ import datetime
 import email.utils
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import json
 import re
 import secrets
 import threading
@@ -234,7 +233,7 @@ class ExpressLoopbackServer:
                 return "general", {"host": bare}
 
             def _auth_iam(self) -> tuple[str | None, str | None]:
-                ak, req_region, req_svc = srv._parse_auth(self.headers)
+                ak, _req_region, req_svc = srv._parse_auth(self.headers)
                 if not ak:
                     self._send_error(403, "AccessDenied", "Missing Authorization")
                     return None, None
@@ -313,7 +312,7 @@ class ExpressLoopbackServer:
                 body: bytes,
                 info: dict[str, str],
             ) -> None:
-                ak, req_svc = self._auth_iam()
+                ak, _req_svc = self._auth_iam()
                 if not ak:
                     return
                 if path.startswith("/v20180820/"):
@@ -386,7 +385,6 @@ class ExpressLoopbackServer:
                         self._send_error(400, "InvalidBucketConfiguration", "Missing CreateBucketConfiguration")
                         return
                     root = ET.fromstring(body)
-                    loc_type = xml_find_text(root, "Type")
                     loc_name = xml_find_text(root, "Name")
                     redundancy = xml_find_text(root, "DataRedundancy")
                     tags: dict[str, str] = {}
@@ -849,7 +847,6 @@ class ExpressLoopbackServer:
                                 return
                         all_keys = sorted(k for k in b.objects if k.startswith(prefix))
                         mpu_keys = sorted(m.key for m in b.mpus.values() if m.key.startswith(prefix))
-                        contents: list[_StoredObj] = []
                         content_keys: list[str] = []
                         common_prefixes: set[str] = set()
                         if delim == "/":

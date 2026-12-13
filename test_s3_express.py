@@ -13,15 +13,11 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import datetime
-import hashlib
-import json
 import os
 from pathlib import Path
 import secrets
 import sys
 import unittest
-import urllib.parse
-import xml.etree.ElementTree as ET
 
 REPO_ROOT = Path(__file__).resolve().parent
 if str(REPO_ROOT) not in sys.path:
