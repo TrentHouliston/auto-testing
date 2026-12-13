@@ -961,6 +961,7 @@ class TestE2E07RenameObject(ExpressTestCase):
 
         # Valid ClientToken: first call succeeds, identical replay returns 200, mutated params -> IdempotentParameterMismatch
         token = "tok-" + secrets.token_hex(8)
+        cond_hdrs = {"x-amz-rename-source-if-match": etag_a}
         self.assertEqual(
             self.client.rename_object(
                 bucket,
@@ -968,12 +969,24 @@ class TestE2E07RenameObject(ExpressTestCase):
                 "a.txt",
                 session=sess,
                 client_token=token,
-                headers={"x-amz-rename-source-if-match": etag_a},
+                headers=cond_hdrs,
             ).status,
             200,
         )
-        replay = self.client.rename_object(bucket, "c.txt", "a.txt", session=sess, client_token=token)
+        replay = self.client.rename_object(
+            bucket,
+            "c.txt",
+            "a.txt",
+            session=sess,
+            client_token=token,
+            headers=cond_hdrs,
+        )
         self.assertEqual(replay.status, 200, f"Idempotent replay failed: {replay.status} {replay.text()}")
+
+        # Omitting a conditional header on replay mutates request parameters -> IdempotentParameterMismatch
+        cond_mismatch = self.client.rename_object(bucket, "c.txt", "a.txt", session=sess, client_token=token)
+        self.assertGreaterEqual(cond_mismatch.status, 400)
+        self.assertEqual(cond_mismatch.error_code(), "IdempotentParameterMismatch")
 
         mismatch = self.client.rename_object(bucket, "d.txt", "b.txt", session=sess, client_token=token)
         self.assertGreaterEqual(mismatch.status, 400)

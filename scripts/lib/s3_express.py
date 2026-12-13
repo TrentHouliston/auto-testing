@@ -282,7 +282,7 @@ def _build_unsupported_ops() -> tuple[ExpressOperationSpec, ...]:
         ("GetObjectRetention", "GET", "object", "retention", ""),
         ("GetObjectTagging", "GET", "object", "tagging", ""),
         ("GetObjectTorrent", "GET", "object", "torrent", ""),
-        ("GetPart", "GET", "object", "partNumber=1", ""),
+        ("GetPart", "GET", "object", "part&partNumber=1", ""),
         ("GetPublicAccessBlock", "GET", "bucket", "publicAccessBlock", ""),
         ("ListBucketAnalyticsConfigurations", "GET", "bucket", "analytics", ""),
         ("ListBucketIntelligentTieringConfigurations", "GET", "bucket", "intelligent-tiering", ""),

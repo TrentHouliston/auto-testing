@@ -70,7 +70,7 @@ class _DirBucket:
     inventories: dict[str, bytes] = field(default_factory=dict)
     metrics: dict[str, bytes] = field(default_factory=dict)
     tags: dict[str, str] = field(default_factory=dict)
-    rename_tokens: dict[str, tuple[str, str]] = field(default_factory=dict)  # token -> (src, dst)
+    rename_tokens: dict[str, tuple[str, str, tuple[tuple[str, str | None], ...]]] = field(default_factory=dict)  # token -> (src, dst, conds)
 
 
 @dataclass
@@ -963,7 +963,7 @@ class ExpressLoopbackServer:
                 if any(k in qmap for k in ("acl", "tagging", "legal-hold", "retention", "torrent", "restore", "select", "annotations", "encryption")):
                     self._send_error(501, "NotImplemented", "Object subresource unsupported on directory bucket")
                     return
-                if self.command == "GET" and "partNumber" in qmap and "uploadId" not in qmap:
+                if self.command == "GET" and "part" in qmap:
                     self._send_error(501, "NotImplemented", "GetPart unsupported on directory bucket")
                     return
 
@@ -986,6 +986,26 @@ class ExpressLoopbackServer:
                     if not src_key or src_key.endswith("/") or key.endswith("/"):
                         self._send_error(400, "InvalidArgument", "Trailing slash or empty key invalid for RenameObject")
                         return
+                    # Capture all 8 conditional headers (4 destination + 4 source) for both
+                    # idempotency parameter fingerprinting and precondition evaluation.
+                    dst_if_match = self.headers.get("If-Match")
+                    dst_if_none = self.headers.get("If-None-Match")
+                    dst_if_mod = self.headers.get("If-Modified-Since")
+                    dst_if_unmod = self.headers.get("If-Unmodified-Since")
+                    src_if_match = self.headers.get("x-amz-rename-source-if-match")
+                    src_if_none = self.headers.get("x-amz-rename-source-if-none-match")
+                    src_if_mod = self.headers.get("x-amz-rename-source-if-modified-since")
+                    src_if_unmod = self.headers.get("x-amz-rename-source-if-unmodified-since")
+                    cond_fingerprint = (
+                        ("if-match", dst_if_match),
+                        ("if-none-match", dst_if_none),
+                        ("if-modified-since", dst_if_mod),
+                        ("if-unmodified-since", dst_if_unmod),
+                        ("source-if-match", src_if_match),
+                        ("source-if-none-match", src_if_none),
+                        ("source-if-modified-since", src_if_mod),
+                        ("source-if-unmodified-since", src_if_unmod),
+                    )
                     client_tok = self.headers.get("x-amz-client-token")
                     if client_tok is not None:
                         if not (1 <= len(client_tok) <= 64) or any(not (33 <= ord(c) <= 126) for c in client_tok):
@@ -993,7 +1013,7 @@ class ExpressLoopbackServer:
                             return
                         prev = b.rename_tokens.get(client_tok)
                         if prev is not None:
-                            if prev == (src_key, key):
+                            if prev == (src_key, key, cond_fingerprint):
                                 self._send(200)
                                 return
                             self._send_error(400, "IdempotentParameterMismatch", "ClientToken reused with different parameters")
@@ -1003,15 +1023,6 @@ class ExpressLoopbackServer:
                         self._send_error(404, "NoSuchKey", "Rename source not found")
                         return
                     dst_obj = b.objects.get(key)
-                    # Evaluate 8 conditional headers (4 destination + 4 source)
-                    dst_if_match = self.headers.get("If-Match")
-                    dst_if_none = self.headers.get("If-None-Match")
-                    dst_if_mod = self.headers.get("If-Modified-Since")
-                    dst_if_unmod = self.headers.get("If-Unmodified-Since")
-                    src_if_match = self.headers.get("x-amz-rename-source-if-match")
-                    src_if_none = self.headers.get("x-amz-rename-source-if-none-match")
-                    src_if_mod = self.headers.get("x-amz-rename-source-if-modified-since")
-                    src_if_unmod = self.headers.get("x-amz-rename-source-if-unmodified-since")
 
                     if dst_if_none == "*" and dst_obj is not None:
                         self._send_error(412, "PreconditionFailed", "Destination exists with If-None-Match: *")
@@ -1046,7 +1057,7 @@ class ExpressLoopbackServer:
                         b.objects[key] = src_obj
                         del b.objects[src_key]
                     if client_tok is not None:
-                        b.rename_tokens[client_tok] = (src_key, key)
+                        b.rename_tokens[client_tok] = (src_key, key, cond_fingerprint)
                     self._send(200)
                     return
 
