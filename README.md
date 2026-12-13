@@ -113,11 +113,31 @@ candidate package. The strict check requires at least two complete samples. Set
 A pass covers sampled I/O during this installation. Mixed-version compatibility,
 uninterrupted availability between samples and rollback need dedicated runs.
 
+Use the [upgrade and expansion matrix](docs/upgrade-expansion-validation.md) to run a version pair through hot and cold pool expansion, with and without Rebalance, on auto-testing and a separate Aliyun ECS host.
+
 ## UploadPart client-read timeout
 
 Run the `upload-part-client-read-timeout` case with `python3 scripts/s3_upload_part_timeout.py --rustfs-bin /absolute/path/to/rustfs` with Python 3 and `boto3>=1.36,<2`. The runner starts one RustFS process on loopback with a temporary volume and a two-second request-body idle timeout. A signed UploadPart sends a prefix and keeps the connection open until the server answers HTTP 400 with S3 code `RequestTimeout`. A complete HTTP request carrying fewer S3 bytes than declared must return HTTP 400 with `IncompleteBody`. ListParts checks that the timeout left the slot empty and the short overwrite preserved the retry's ETag and size. Completing the upload and reading the object verifies the retry bytes.
 
 Run `python3 -m unittest test_s3_upload_part_timeout.py` to check the client's wire framing and response assertions.
+
+## Delete recovery discovery of non-bucket directories
+
+Run `python3 scripts/s3_delete_recovery_discovery.py --rustfs-bin /absolute/path/to/rustfs` with Python 3 and `boto3>=1.36,<2`. The `delete-recovery-discovery-non-bucket-dirs` case starts one RustFS process on loopback with a disposable single-drive volume and creates `.rustfs/events` and `.rustfs/audit` in the volume root, as the image does. It creates a control bucket, stops the server, truncates the logs, and restarts on the same volume with info logging. It then requires a delete-recovery `discovery_complete` event with `deferred_sources=0`, `pending_keys=0` and `completed_scans>0`, and verifies the control object is unchanged after the sweep. A positive `deferred_sources` count, a completion without a scanned source, or a missing completion fails the case.
+
+For the scoped heal path in [rustfs/rustfs#9853](https://github.com/rustfs/rustfs/issues/9853), run `scripts/run-heal-pressure-regressions.sh RUSTFS_CHECKOUT CANDIDATE_SHA raw-discovery-admission`. This native case occupies the disk's background slot, asserts raw discovery waits, cancels that blocked request, and checks a fresh page can proceed after the slot is released. It records native disk admission evidence. A fleet run is needed to measure the effect of a cancelled bucket heal on active peer RPCs and foreground latency.
+
+Run `python3 -B -m unittest test_s3_delete_recovery_discovery.py` to check the log oracle without a RustFS process.
+
+## Delete-log restart durability
+
+Run `scripts/s3_delete_log_restart.sh <local-linux-rustfs-candidate-image>` with Docker, curl with SigV4 support, OpenSSL, and `xmllint`. The `delete-log-restart` case pins the image ID, creates a disposable single-drive volume, and uses `strict` durability with the delete log enabled. It checks acknowledgements for `DeleteObject` and individual `DeleteObjects` results, replaces one deleted key, and sends SIGKILL. The same candidate then starts twice with the log disabled on the same volume. On each startup, HEAD and LIST must agree on absence of the deleted keys, and GET must return the exact bytes of both the replacement and an untouched control. See [rustfs/rustfs#10197](https://github.com/rustfs/rustfs/issues/10197).
+
+Run the same command with `--heal-repair` and `jq` to add a four-drive recovery case. After the first replay, the runner removes one metadata replica of the replacement. A signed, recursive Admin Heal dry run on the unversioned bucket must leave the replica absent, and a second Heal must restore it. Both terminal responses must cover the replacement and the untouched key. The runner repeats the exact-byte and absence assertions immediately after Heal and again after the second restart.
+
+The versioned probe sends the same explicit-version batch twice to a separate bucket. Both attempts must succeed for each key. After each restart, HEAD must return 404 for the deleted versions, and GET must return the surviving versions' exact bytes with and without an explicit version ID.
+
+A pass requires a pre-restart snapshot containing delete-log segments and the fixture keys. The four-drive case requires this evidence on every drive. The runner reports `INCONCLUSIVE` (exit 3) if the functional assertions pass and the snapshot lacks proof of log use. Checkpointing may already have retired those records. An older image without delete logging can serve as a negative control for the activation check if it passes the other assertions. An S3 or Heal assertion failure exits 1. This case exercises process loss, and filesystem power-loss testing requires a separate fault device or VM.
 
 ## Veeam SOSAPI capacity
 
@@ -159,6 +179,16 @@ scripts/validation_listing/slow_get_budget.sh <rustfs-candidate-image>
 
 Run it with Docker, jq, and an HTTP/2-enabled curl that supports AWS SigV4. The PR Smoke Gate also runs the case when dispatched with a candidate image.
 
+## Warm single-drive Range GET
+
+Case `s3.warm-range-purge` runs the same candidate image in four fresh single-drive containers, comparing the explicit immediate purge setting (`MIMALLOC_PURGE_DELAY=0`) and the image default in ABBA order. Each round warms one nonzero-offset 4 MiB range from a 128 MiB object, then checks that thirty signed reads of this interval share one HTTP/1.1 connection and return 206 with exact `Content-Range`, `Content-Length`, and payload bytes. The runner reports process minor faults, cgroup CPU, anonymous memory, physical read bytes, throttling and median time to first byte. The PR Smoke Gate runs the wire assertions and reports the allocator comparison when dispatched with a candidate image.
+
+```bash
+scripts/validation_range/warm_range_purge.sh <rustfs-candidate-image> --assert-fault-reduction
+```
+
+The strict allocator comparison requires zero measured physical reads, at least 128 minor faults per request in each immediate-purge control, and at least a 50% reduction in each image-default round compared with both controls. Run it on a quiet Linux Docker engine with cgroup v2 and curl with AWS SigV4 support. Latency and CPU time are recorded for diagnosis without pass thresholds. [Reported workload and baseline](https://github.com/rustfs/rustfs/issues/10059).
+
 ## Retention admission under concurrent updates
 
 Case `s3.retention-admission.cross-bucket-put` enables a one-request retention budget on a disposable single-drive candidate. A burst of retention updates must include successes and `503 SlowDown` rejections with `Retry-After: 1`. A normal PUT to another bucket must succeed and preserve its bytes. The case reads back an accepted retention, verifies that a rejected request published no retention, then retries it after the burst and reads it back.
@@ -178,6 +208,14 @@ scripts/validation_transport/h2_peer_bootstrap.sh <locally available RustFS cand
 ```
 
 Run with Docker Compose and curl with AWS SigV4 support. The default workload lasts 60 seconds. Set `RUSTFS_H2_BOOTSTRAP_TEST_SECONDS=480` to cover the observation window reported in [#9811](https://github.com/rustfs/rustfs/issues/9811). The runner prints the evidence directory and removes the containers, network, and volumes it created. This case covers normal concurrent S3 traffic during a DNS-backed startup. Delayed DNS and per-connection profile selection are exercised by the transport tests.
+
+## Multipart UploadPart ETag spelling over HTTP/1
+
+Case `s3.multipart-upload-part-etag-case` starts a disposable single-drive candidate in Docker. It reads the original response headers from UploadPart over HTTP/1.0 and HTTP/1.1, requires one quoted `ETag` header per part, uses those values to complete each upload, and compares the downloaded bytes with the two parts. A mismatched part tag must return `400 InvalidPart` and leave the object absent.
+
+    scripts/validation_transport/upload_part_etag_case.sh <rustfs-candidate-image>
+
+Run it with Docker, jq, and curl with AWS SigV4 support, or dispatch the PR Smoke Gate with a candidate image and `http1_etag_case` enabled. Add `--expect-lowercase` for a historical baseline known to emit `etag`.
 
 ## Multipart cancellation after a member rejoins
 
@@ -421,6 +459,16 @@ python3 -B -m unittest -v test_4x4_all_volumes_full_restart.py
 python3 -B scripts/live_cluster_diskfull.py --check-config
 ```
 
+## Restart with a missing protected drive
+
+Case `storage.mount-restart` reproduces [RustFS #10047](https://github.com/rustfs/rustfs/issues/10047) with a single four-drive erasure set. It holds four independent tmpfs mounts across container restarts and always configures the same four drive endpoints below `RUSTFS_HEAL_REPLACEMENT_MOUNT_ROOTS`. The fault phases hide the fourth mount and expose either an empty fallback directory or a missing path. Each phase requires the original topology slot to be offline, read and write quorum to hold, and signed S3 PUT/GET to preserve object bytes. The unmounted fallback must remain empty, the missing path must stay absent, and restoring the original mount must preserve its disk format and both objects.
+
+```bash
+scripts/validation_heal/mount_restart.sh <locally available RustFS candidate image>
+```
+
+Run with Docker's Linux local volume driver, jq, and curl with AWS SigV4 support. The harness bypasses the production physical disk layout check for these virtual disks and explicitly enables mount protection. It prints the retained evidence directory and removes its Docker resources. The PR Smoke Gate runs the case when dispatched with a candidate image. Append `missing` to run the missing-path fault first when comparing older releases that fail the default unmounted phase.
+
 ## XFS node replacement regression
 
 `scripts/node_replacement.py` exercises the XFS data-directory layout from
@@ -474,6 +522,8 @@ namespaces. The test uses virtual block devices on one Docker host.
 with exact endpoint mountpoints. The default subdirectory layout keeps the
 same mount relationship as #3283. Each run records its layout and bypass flags;
 a control run has its own result and evidence directory.
+
+Use `--drives-per-node 1 --zero-heal-task-timeout` or the corresponding workflow inputs to run `node-replacement-xfs-admin-deadline` on a candidate that includes the fix for rustfs/rustfs#10282. This case uses exact XFS endpoint mountpoints so RustFS can admit the automatic replacement. A manually requested heal must hit its generic deadline, and the automatic replacement must reach a verified completion for that exact slot. The existing physical and S3 checks then prove that the replacement rebuilt the acknowledged content.
 
 Artifacts include PUT acknowledgments, health responses, independent system
 metadata and object-shard results, stopped physical archives, service logs,
@@ -606,6 +656,7 @@ In addition to the shell cluster harnesses, zero-dependency Python 3.12 standalo
 | `scripts/ft_degraded_probes.py` | Quorum health, ENOSPC readiness, degraded drive-loss startup, EC:1 rejoin, parity upgrade, and degraded CopyObject (`FT-HEALTH-01..FT-COPY-DEGRADED-01`) | `test_ft_degraded_probes.py` |
 | `scripts/security_hardening_regressions.py` | WORM/Object Lock (`WORM-201..206`), IAM/STS/OIDC/presign/ReDoS (`SEC-201..218`), and KMS (`KMS-610..612`) contracts | `test_security_hardening_regressions.py` |
 | `scripts/storage_enterprise_regressions.py` | Quota v2 & raw movement (`STOR-138..140`), S3 Tables/Vectors (`TBL-108..112`), Notifications/Audit (`EVT-109..112`, `AUD-108`), and Replication (`SITE-107..109`, `REP-112..113`) | `test_storage_enterprise_regressions.py` |
+| `scripts/replica_delete_marker_redelivery.py` | Re-delivered replica delete-marker creation keeps the marker, and a marker purge still removes it (`REP-114`); also run by `./rustfs-replication-test.sh --suite bucket` against the target site | `test_replica_delete_marker_redelivery.py` |
 | `scripts/memory_rss_ratchet_probe.py` | Multi-round list/PUT/DeleteObjects/5-way UploadPart RSS ceiling and idle-recovery verifier | `test_memory_rss_ratchet_probe.py` |
 | `scripts/s3_select_regressions.py` | S3 Select JSON LINES compatibility and bounded SQL/CSV/Parquet resource guards (`SEL-101..104`) | `test_s3_select_regressions.py` |
 | `scripts/metrics_contract_probe.py` | Prometheus millisecond duration histogram buckets and offline server gauge recovery (`MET-101..102`) | `test_metrics_contract_probe.py` |
@@ -621,6 +672,7 @@ python3 -B -m unittest -v \
   test_ft_degraded_probes.py \
   test_security_hardening_regressions.py \
   test_storage_enterprise_regressions.py \
+  test_replica_delete_marker_redelivery.py \
   test_memory_rss_ratchet_probe.py \
   test_s3_select_regressions.py \
   test_metrics_contract_probe.py \
