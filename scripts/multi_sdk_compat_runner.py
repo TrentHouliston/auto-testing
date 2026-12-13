@@ -3261,6 +3261,7 @@ def run_multi_sdk_matrix(
         overall_passed = False
 
     summary: dict[str, object] = {
+        "suite": "general",
         "generated_at": utc_now_iso(),
         "verdict": "PASS" if overall_passed else "FAIL",
         "overall_passed": overall_passed,
@@ -3353,15 +3354,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Official multi-language AWS SDK compatibility harness generator & runner."
     )
+    parser.add_argument(
+        "--suite",
+        choices=("general", "s3-express"),
+        default="general",
+        help="Compatibility suite to execute: 'general' (default) or 's3-express' (SDK-01..SDK-07).",
+    )
     parser.add_argument("--endpoint", default=os.environ.get("RUSTFS_ENDPOINT", ""))
     parser.add_argument("--access-key", default=os.environ.get("RUSTFS_ACCESS_KEY", "rustfsadmin"))
     parser.add_argument("--secret-key", default=os.environ.get("RUSTFS_SECRET_KEY", "rustfsadmin"))
     parser.add_argument("--region", default=os.environ.get("RUSTFS_REGION", "us-east-1"))
+    parser.add_argument("--az-id", default=os.environ.get("RUSTFS_AZ_ID", "use1-az1"), help="AZ ID for --suite s3-express.")
+    parser.add_argument("--account-id", default=os.environ.get("RUSTFS_ACCOUNT_ID", "123456789012"), help="Account ID for --suite s3-express.")
     parser.add_argument("--tls-ca-bundle", type=Path, default=None, help="Custom Root CA PEM file.")
     parser.add_argument(
         "--ecosystems",
         default="all",
-        help="all or comma-separated subset of python-boto3,rust-aws-sdk,go-aws-sdk-v2,java-aws-sdk-v2,rclone,python-wire",
+        help="all or comma-separated subset of ecosystems for the selected suite",
     )
     parser.add_argument("--enable-kms", action="store_true", help="Enable SDK-10 SSE-KMS verification.")
     parser.add_argument("--kms-key-id", default="", help="Optional KMS key ID for SDK-10.")
@@ -3391,6 +3400,34 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     try:
         args = parser.parse_args(argv)
+        if args.suite == "s3-express":
+            try:
+                from scripts import s3_express_sdk_runner as express_runner
+            except ImportError:
+                import s3_express_sdk_runner as express_runner  # type: ignore[no-redef]
+
+            forwarded: list[str] = [
+                "--endpoint", args.endpoint,
+                "--access-key", args.access_key,
+                "--secret-key", args.secret_key,
+                "--region", args.region,
+                "--az-id", args.az_id,
+                "--account-id", args.account_id,
+                "--ecosystems", args.ecosystems,
+            ]
+            if args.tls_ca_bundle is not None:
+                forwarded.extend(["--tls-ca-bundle", str(args.tls_ca_bundle)])
+            if args.release_gate:
+                forwarded.append("--release-gate")
+            if args.missing_toolchain is not None:
+                forwarded.extend(["--missing-toolchain", args.missing_toolchain])
+            if args.generate_only is not None:
+                forwarded.extend(["--generate-only", str(args.generate_only)])
+            if args.work_dir is not None:
+                forwarded.extend(["--work-dir", str(args.work_dir)])
+            if args.output_dir is not None:
+                forwarded.extend(["--output-dir", str(args.output_dir)])
+            return express_runner.main(forwarded)
         ecosystems = parse_ecosystems(args.ecosystems)
     except (SystemExit, ValueError) as exc:
         if isinstance(exc, SystemExit):
