@@ -766,6 +766,7 @@ run_all_bucket_tests() {
   run_test REP-109 "PeerTargetVisibility"               test_rep109
   run_test REP-110 "DeleteReplicatedEndState"           test_rep110
   run_test REP-111 "ExistingObjectsLateVersioning"      test_rep111
+  run_test REP-113 "ExistingObjectResyncReportsRefusedVersion" test_rep113
   run_test REP-114 "ReplicaDeleteMarkerRedelivery"      test_rep114
 }
 
@@ -1148,6 +1149,56 @@ test_rep111() {
   rm_bucket_force site2 rep111-dst
 }
 
+# The bucket walk must finish even when the destination refuses one version.
+test_rep113() (
+  local src="rep113-src-$$" dst="rep113-dst-$$" arn body policy reset_id entry deadline
+  trap 'rm_bucket_force main "${src}"; rm_bucket_force site2 "${dst}"' EXIT
+
+  new_versioned_bucket main "${src}" || return 1
+  new_versioned_bucket site2 "${dst}" || return 1
+  make_test_file "${TEST_TMP}/rep113" 4096
+  local key
+  for key in allowed.bin refused.bin; do
+    aws_run s3api put-object --bucket "${src}" --key "${key}" --body "${TEST_TMP}/rep113"
+    assert_aws_ok "write preexisting ${key}" || return 1
+  done
+
+  arn="$(register_replication_target "${src}" "${dst}")" || return 1
+  policy="$(jq -nc --arg resource "arn:aws:s3:::${dst}/refused.bin" '{
+    Version:"2012-10-17", Statement:[
+      {Effect:"Deny", Principal:"*", Action:"s3:ReplicateObject", Resource:$resource}
+    ]
+  }')"
+  aws_run_site2 s3api put-bucket-policy --bucket "${dst}" --policy "${policy}"
+  assert_aws_ok "deny replication of refused.bin" || return 1
+  put_replication_rule "${src}" "${arn}" || return 1
+
+  body="$(node1_admin_api PUT "/${src}" "replication-reset")"
+  [ "$(signed_code)" = "200" ] || { echo "replication-reset HTTP $(signed_code): ${body}"; return 1; }
+  reset_id="$(jq -er --arg arn "${arn}" '.target[] | select(.arn == $arn) | .resetid | select(type == "string" and length > 0)' <<< "${body}")" \
+    || { echo "replication-reset omitted the target reset ID: ${body}"; return 1; }
+
+  deadline=$((SECONDS + CONVERGE_TIMEOUT))
+  while [ "${SECONDS}" -lt "${deadline}" ]; do
+    body="$(node1_admin_api GET "/${src}" "replication-reset-status")"
+    [ "$(signed_code)" = "200" ] || { echo "replication-reset-status HTTP $(signed_code): ${body}"; return 1; }
+    entry="$(jq -c --arg arn "${arn}" --arg id "${reset_id}" '.target[] | select(.arn == $arn and .resetid == $id)' <<< "${body}")" || return 1
+    case "$(jq -r '.resyncStatus' <<< "${entry}")" in
+      Failed|Completed|Canceled) break ;;
+    esac
+    sleep "${CONVERGE_INTERVAL}"
+  done
+
+  jq -e '.resyncStatus == "Failed" and .replicationCount == 1 and .failedReplicationCount == 1
+    and (.Error | type == "string" and length > 0 and . != "Bucket resync scan incomplete")' <<< "${entry:-}" >/dev/null \
+    || { echo "expected one copied version and one per-version failure for reset ${reset_id}: ${body}"; return 1; }
+
+  aws_run_site2 s3api list-object-versions --bucket "${dst}" --output json
+  assert_aws_ok "list destination versions" || return 1
+  jq -e '([.Versions[]?.Key] == ["allowed.bin"])' <<< "${AWS_OUT}" >/dev/null \
+    || { echo "destination has unexpected versions: ${AWS_OUT}"; return 1; }
+)
+
 test_rep114() {
   # A source re-sends a delete-marker creation when the response is lost
   # after the target committed it. The target must keep the marker on every
@@ -1161,6 +1212,7 @@ test_rep114() {
       --endpoint "${SITE2_ENDPOINT}" --case REP-114 \
     || return 1
 }
+
 
 # ==================== Site replication test cases ====================
 
