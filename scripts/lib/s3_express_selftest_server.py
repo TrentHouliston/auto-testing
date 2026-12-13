@@ -93,6 +93,7 @@ class _AccessPoint:
     policy: str | None = None
     scope_prefixes: list[str] = field(default_factory=list)
     scope_permissions: list[str] = field(default_factory=list)
+    scope_version: int = 1
     tags: dict[str, str] = field(default_factory=dict)
 
 
@@ -109,6 +110,7 @@ class _SessionState:
     expires_at: float
     sse_alg: str
     kms_key_id: str | None
+    ap_scope_version: int = 0
     revoked: bool = False
 
 
@@ -481,6 +483,13 @@ class ExpressLoopbackServer:
                     if ap is not None:
                         if sess.ap_instance_id != ap.ap_instance_id:
                             self._send_error(403, "AccessDenied", "Session bound to another access point instance")
+                            return False, None, None
+                        if sess.ap_scope_version != ap.scope_version:
+                            self._send_error(
+                                403,
+                                "AccessDenied",
+                                "S3 Express session was invalidated by an access point scope or policy update",
+                            )
                             return False, None, None
                     elif sess.ap_instance_id is not None:
                         self._send_error(403, "AccessDenied", "Access point session token cannot target backing bucket directly")
@@ -909,6 +918,7 @@ class ExpressLoopbackServer:
                     if self.command == "PUT":
                         root = ET.fromstring(body)
                         ap.policy = xml_find_text(root, "Policy") or ""
+                        ap.scope_version += 1
                         self._send(200)
                     elif self.command == "GET":
                         if not ap.policy:
@@ -918,6 +928,7 @@ class ExpressLoopbackServer:
                             self._send(200, xml.encode("utf-8"), {"Content-Type": "application/xml"})
                     elif self.command == "DELETE":
                         ap.policy = None
+                        ap.scope_version += 1
                         self._send(200)
                     return
                 if sub == "scope":
@@ -925,6 +936,7 @@ class ExpressLoopbackServer:
                         root = ET.fromstring(body)
                         ap.scope_prefixes = [e.text or "" for e in xml_find_all(root, "Prefix")]
                         ap.scope_permissions = [e.text or "" for e in xml_find_all(root, "Permission")]
+                        ap.scope_version += 1
                         self._send(200)
                     elif self.command == "GET":
                         px = "".join(f"<Prefix>{p}</Prefix>" for p in ap.scope_prefixes)
@@ -934,6 +946,7 @@ class ExpressLoopbackServer:
                     elif self.command == "DELETE":
                         ap.scope_prefixes = []
                         ap.scope_permissions = []
+                        ap.scope_version += 1
                         self._send(200)
                     return
 
@@ -1028,6 +1041,7 @@ class ExpressLoopbackServer:
                         bucket_name=b.name,
                         bucket_instance_id=b.instance_id,
                         ap_instance_id=ap.ap_instance_id if ap else None,
+                        ap_scope_version=ap.scope_version if ap else 0,
                         mode=mode,
                         parent_user=ak,
                         expires_at=exp_ts,

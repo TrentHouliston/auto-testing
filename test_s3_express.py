@@ -661,15 +661,30 @@ class TestE2E03S3ControlAccessPointsAndTags(ExpressTestCase):
             direct_put, allowed_statuses=(403,), msg="AP session token must be rejected on backing bucket host"
         )
 
-        # Switch AP scope to Permissions=["ListBucket"] ONLY -> allows ListObjectsV2, denies GetObject
+        # Switch AP scope to Permissions=["ListBucket"] ONLY -> bumps scope_version & revokes stale AP sessions
         self.assertEqual(
             self.client.put_access_point_scope(ap_put_only, prefixes=["p1/"], permissions=["ListBucket"]).status, 200
         )
+        stale_list = self.client.list_objects_v2(
+            bucket, prefix="p1/", delimiter="/", session=ap_sess, host_override=ap_host
+        )
+        self.assert_rejected(
+            stale_list,
+            allowed_statuses=(403,),
+            msg="Stale pre-update AP session must be revoked after PutAccessPointScope",
+        )
+
+        # Fresh AP session under the updated ListBucket-only scope allows ListObjectsV2 and denies GetObject
+        ap_sess2_resp = self.client.create_session(bucket, session_mode="ReadWrite", host_override=ap_host)
+        self.assertEqual(ap_sess2_resp.status, 200, s3x.redact_express_secrets(ap_sess2_resp.text()))
+        ap_sess2 = s3x.parse_create_session_xml(ap_sess2_resp.body, ap_sess2_resp.headers)
         self.assertEqual(
-            self.client.list_objects_v2(bucket, prefix="p1/", delimiter="/", session=ap_sess, host_override=ap_host).status,
+            self.client.list_objects_v2(
+                bucket, prefix="p1/", delimiter="/", session=ap_sess2, host_override=ap_host
+            ).status,
             200,
         )
-        get_denied = self.client.get_object(bucket, "p1/seed.txt", session=ap_sess, host_override=ap_host)
+        get_denied = self.client.get_object(bucket, "p1/seed.txt", session=ap_sess2, host_override=ap_host)
         self.assert_rejected(get_denied, allowed_statuses=(403,), msg="ListBucket-only AP must deny GetObject")
 
 
