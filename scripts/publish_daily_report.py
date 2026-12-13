@@ -24,7 +24,7 @@ MAX_ATTEMPTS = 5
 STATUS_COLUMN_NAMES = {"status", "result", "verdict", "outcome"}
 SUMMARY_COUNT_RE = re.compile(
     r"(?im)^\s*(?:[-*]\s*)?(PASS|FAIL|FAILED|SKIPPED|NOT_RUN|UNSUPPORTED|"
-    r"RUNNING|BLOCKED|INCOMPLETE|INFRA_ERROR|TIMEOUT)\s*:\s*(\d+)\b"
+    r"RUNNING|BLOCKED|INCOMPLETE|INFRA_ERROR|TIMEOUT|UNKNOWN)\s*:\s*(\d+)\b"
 )
 PRODUCT_COUNT_RE = re.compile(r"(?i)\b(\d+)\s+(passed|pass|failed|failures|skipped|not run|unsupported)\b")
 ASSIGNMENT_RE = re.compile(
@@ -43,6 +43,19 @@ UNSAFE_LINK_RE = re.compile(
 )
 TABLE_ROW_RE = re.compile(r"^\s*\|(.+)\|\s*$")
 CASE_MISSING_RE = re.compile(r"(?i)\b(?:missing case results|execution not recorded|no case execution was recorded)\b")
+SUMMARY_STATUS_LABELS = {
+    "PASS": "Passed",
+    "FAIL": "Failed",
+    "SKIPPED": "Skipped",
+    "NOT_RUN": "Not run",
+    "UNSUPPORTED": "Unsupported",
+    "RUNNING": "Running",
+    "BLOCKED": "Blocked",
+    "INCOMPLETE": "Incomplete",
+    "INFRA_ERROR": "Infrastructure error",
+    "TIMEOUT": "Timed out",
+    "UNKNOWN": "Unknown",
+}
 
 
 class GitHubAPIError(RuntimeError):
@@ -99,13 +112,52 @@ def _markdown_cells(line: str) -> list[str] | None:
 
 def _status_from_cell(value: str) -> str | None:
     value = html.unescape(value).strip().upper()
-    match = re.match(r"(PASS|FAIL|FAILED|FAILURE|SKIP|SKIPPED|NOT[_ ]RUN|MISSING|UNSUPPORTED|RUNNING|BLOCKED|"
-                     r"INCOMPLETE|INFRA[_ ]ERROR|TIMEOUT)\b", value)
+    match = re.match(r"(PASSED|PASS|FAILED|FAILURE|FAIL|SKIPPED|SKIP|NOT[_ ]RUN|MISSING|UNSUPPORTED|"
+                     r"RUNNING|BLOCKED|INCOMPLETE|INFRA[_ ]ERROR|TIMEOUT|UNRECOGNIZED|UNKNOWN)\b", value)
     if not match:
         return None
     return {
-        "FAILED": "FAIL", "FAILURE": "FAIL", "SKIP": "SKIPPED", "MISSING": "NOT_RUN",
+        "PASSED": "PASS", "FAILED": "FAIL", "FAILURE": "FAIL", "SKIP": "SKIPPED",
+        "MISSING": "NOT_RUN", "UNRECOGNIZED": "UNKNOWN",
     }.get(match[1], match[1].replace(" ", "_"))
+
+
+def _summary_table_counts(content: str) -> tuple[dict[str, int], int | None]:
+    match = re.search(r"(?ims)^### Summary\s*\n(.*?)(?=^#{2,3}\s|\Z)", content)
+    if not match:
+        return {}, None
+    counts: dict[str, int] = {}
+    total = None
+    headers: list[str] | None = None
+    for line in match[1].splitlines():
+        cells = _markdown_cells(line)
+        if cells is None:
+            headers = None
+            continue
+        normalized = [cell.strip().lower() for cell in cells]
+        outcome_index = next(
+            (index for index, name in enumerate(normalized) if name in {"outcome", "case outcome"}),
+            None,
+        )
+        if outcome_index is not None and ({"cases", "count"} & set(normalized)):
+            headers = normalized
+            continue
+        if headers is None or len(cells) != len(headers):
+            continue
+        if all(re.fullmatch(r":?-+:?", cell) for cell in cells):
+            continue
+        outcome_index = next(index for index, name in enumerate(headers) if name in {"outcome", "case outcome"})
+        outcome = cells[outcome_index].strip()
+        value = cells[next(index for index, name in enumerate(headers) if name in {"cases", "count"})].strip()
+        if not value.isdigit():
+            continue
+        if outcome.lower() == "total":
+            total = int(value)
+            continue
+        status = _status_from_cell(outcome)
+        if status:
+            counts[status] = int(value)
+    return counts, total
 
 
 def summarize_statuses(content: str, *, missing_report: bool = False,
@@ -129,13 +181,18 @@ def summarize_statuses(content: str, *, missing_report: bool = False,
             status_columns = [index for index, name in enumerate(headers) if name in STATUS_COLUMN_NAMES]
             row_statuses = [_status_from_cell(cells[index]) for index in status_columns]
             status = next((value for value in row_statuses if value), None)
-            status = status or "UNRECOGNIZED"
+            status = status or "UNKNOWN"
             counts[status] = counts.get(status, 0) + 1
             case_rows += 1
     if not case_rows:
         for status, value in SUMMARY_COUNT_RE.findall(content):
-            normalized = status.upper().replace("FAILED", "FAIL")
+            normalized = {"FAILED": "FAIL", "UNRECOGNIZED": "UNKNOWN"}.get(status.upper(), status.upper())
             counts[normalized] = max(counts.get(normalized, 0), int(value))
+        if not counts:
+            table_counts, table_total = _summary_table_counts(content)
+            counts.update(table_counts)
+            if table_counts:
+                case_rows = table_total if table_total is not None else sum(table_counts.values())
         if not counts:
             for value, label in PRODUCT_COUNT_RE.findall(content):
                 normalized = {
@@ -143,7 +200,8 @@ def summarize_statuses(content: str, *, missing_report: bool = False,
                     "skipped": "SKIPPED", "not run": "NOT_RUN", "unsupported": "UNSUPPORTED",
                 }[label.lower()]
                 counts[normalized] = max(counts.get(normalized, 0), int(value))
-        case_rows = sum(counts.values())
+        if not case_rows:
+            case_rows = sum(counts.values())
 
     outcome = suite_outcome.strip().lower()
     if counts.get("FAIL", 0) or outcome in {"failure", "failed", "cancelled", "timed_out"}:
@@ -161,14 +219,16 @@ def summarize_statuses(content: str, *, missing_report: bool = False,
     return status, counts, case_rows
 
 
-def _case_summary(counts: dict[str, int], case_rows: int) -> str:
+def _case_summary(counts: dict[str, int], case_rows: int) -> list[str]:
+    rows = ["| Case outcome | Cases |", "| --- | ---: |"]
     if not counts:
-        return "Case results: not reported"
-    ordered = ["PASS", "FAIL", "SKIPPED", "NOT_RUN", "UNSUPPORTED", "RUNNING",
-               "BLOCKED", "INCOMPLETE", "INFRA_ERROR", "TIMEOUT"]
-    parts = [f"{name}={counts[name]}" for name in ordered if counts.get(name)]
-    parts.extend(f"{name}={count}" for name, count in sorted(counts.items()) if name not in ordered and count)
-    return f"Case results ({case_rows} rows): " + ", ".join(parts)
+        rows.append("| Not reported | — |")
+        return rows
+    for status in SUMMARY_STATUS_LABELS:
+        if counts.get(status):
+            rows.append(f"| {SUMMARY_STATUS_LABELS[status]} | {counts[status]} |")
+    rows.append(f"| Total | {case_rows} |")
+    return rows
 
 
 def _run_url(server_url: str, repository: str, run_id: str, attempt: str) -> str:
@@ -201,8 +261,14 @@ def render_section(*, category: str, date: str, suite: str, run_id: str, attempt
         f"<!-- daily-report-section {identity} -->",
         f"## {suite.replace('-', ' ').title()} - {status}",
         "",
+        "### Summary",
+        "",
         f"- **Result**: {status}",
-        f"- **{_case_summary(counts, case_rows)}**",
+        "",
+        *_case_summary(counts, case_rows),
+        "",
+        "### Run metadata",
+        "",
         f"- **Run**: [{repository} run {run_id}, attempt {attempt}]({run_url})",
         f"- **Commit**: `{commit if re.fullmatch(r'[0-9a-fA-F]{40,64}', commit) else 'unknown'}`",
         f"- **Trigger**: `{trigger if re.fullmatch(r'[A-Za-z0-9_-]{1,64}', trigger) else 'unknown'}`",

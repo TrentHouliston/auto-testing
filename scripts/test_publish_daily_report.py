@@ -92,8 +92,19 @@ class DailyReportTest(unittest.TestCase):
             "| Case | Status |\n| --- | --- |\n| T-4 | AMBIGUOUS |\n"
         )
         self.assertEqual("INCOMPLETE", unknown)
-        self.assertEqual({"UNRECOGNIZED": 1}, unknown_counts)
+        self.assertEqual({"UNKNOWN": 1}, unknown_counts)
         self.assertEqual(1, unknown_rows)
+
+    def test_summary_table_is_not_mistaken_for_case_rows(self):
+        text = (
+            "### Summary\n"
+            "| Case outcome | Cases |\n| --- | ---: |\n"
+            "| Passed | 2 |\n| Failed | 1 |\n| Total | 3 |\n"
+        )
+        status, counts, rows = report.summarize_statuses(text)
+        self.assertEqual("FAIL", status)
+        self.assertEqual({"PASS": 2, "FAIL": 1}, counts)
+        self.assertEqual(3, rows)
 
     def test_missing_report_never_appears_successful(self):
         status, _, _ = report.summarize_statuses("", missing_report=True, suite_outcome="success")
@@ -214,6 +225,24 @@ class DailyReportTest(unittest.TestCase):
         self.assertIn("## Table - PASS", final_content)
         self.assertIn("## Storage - PASS", final_content)
         self.assertEqual("latest-sha", final_payload["sha"])
+
+    def test_rendered_summary_uses_a_status_table(self):
+        _, section = report.render_section(
+            category="ft", date="2026-12-11", suite="storage", run_id="11", attempt="1",
+            report_text=(
+                "| Case | Status |\n| --- | --- |\n"
+                "| FT-1 | PASS |\n| FT-2 | FAIL |\n| FT-3 | UNKNOWN |\n"
+            ),
+            server_url="https://github.com", repository="rustfs/auto-testing",
+            commit="a" * 40, trigger="workflow_dispatch", suite_outcome="failure",
+        )
+        self.assertIn("### Summary", section)
+        self.assertIn("| Case outcome | Cases |", section)
+        self.assertIn("| Passed | 1 |", section)
+        self.assertIn("| Failed | 1 |", section)
+        self.assertIn("| Unknown | 1 |", section)
+        self.assertIn("| Total | 3 |", section)
+        self.assertNotIn("Case results (3 rows)", section)
 
     def test_publish_same_run_attempt_is_idempotent(self):
         run_args = {
