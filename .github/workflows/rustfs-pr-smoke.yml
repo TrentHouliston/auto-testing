@@ -13,12 +13,16 @@ on:
       - scripts/validation_scanner_all_in_one/**
       - scripts/validation_listing/**
       - scripts/validation_retention/**
+      - scripts/validation_range/**
       - scripts/validation_transport/**
+      - scripts/validation_heal/mount_restart.sh
       - scripts/perf_gate/**
       - rustfs-scanner-all-in-one-test.sh
       - rustfs-scanner-perf-gate.sh
       - test_validation_scanner_all_in_one.py
       - test_perf_gate.py
+      - scripts/publish_daily_report.py
+      - scripts/test_publish_daily_report.py
   workflow_dispatch:
     inputs:
       smoke_image:
@@ -26,6 +30,11 @@ on:
         type: string
         required: false
         default: ''
+      http1_etag_case:
+        description: Verify exact ETag spelling on an HTTP/1-compatible candidate
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -62,7 +71,10 @@ jobs:
           set -euo pipefail
           bash -n scripts/validation_listing/slow_get_budget.sh
           bash -n scripts/validation_retention/retention_admission.sh
+          bash -n scripts/validation_range/warm_range_purge.sh
           bash -n scripts/validation_transport/h2_peer_bootstrap.sh
+          bash -n scripts/validation_transport/upload_part_etag_case.sh
+          bash -n scripts/validation_heal/mount_restart.sh
           bash -n scripts/run_validation_case.sh \
             rustfs-scanner-all-in-one-test.sh \
             scripts/validation_scanner_all_in_one/run_case.sh \
@@ -79,6 +91,7 @@ jobs:
             test_validation_ilm.py \
             test_validation_replication.py \
             test_rustfs_performance_testing.py
+          python3 -B -m unittest -v scripts.test_publish_daily_report
           (cd scripts && python3 -B -m unittest -v test_functional_dispatch.py test_prepare_functional_package.py)
 
       - name: Verify smoke topology and performance gate dry-run contracts
@@ -103,6 +116,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Verify multipart ETag spelling over HTTP/1
+        if: ${{ inputs.http1_etag_case }}
+        env:
+          RUSTFS_SMOKE_IMAGE: ${{ inputs.smoke_image }}
+        run: scripts/validation_transport/upload_part_etag_case.sh "$RUSTFS_SMOKE_IMAGE"
+
       - name: Verify LIST admission while a slow GET holds its slot
         env:
           RUSTFS_SMOKE_IMAGE: ${{ inputs.smoke_image }}
@@ -112,6 +131,11 @@ jobs:
         env:
           RUSTFS_SMOKE_IMAGE: ${{ inputs.smoke_image }}
         run: scripts/validation_retention/retention_admission.sh "$RUSTFS_SMOKE_IMAGE"
+
+      - name: Verify warm Range GET and sample allocator faults
+        env:
+          RUSTFS_SMOKE_IMAGE: ${{ inputs.smoke_image }}
+        run: scripts/validation_range/warm_range_purge.sh "$RUSTFS_SMOKE_IMAGE"
 
       - name: Verify inter-node HTTP/2 during DNS-backed startup
         env:
@@ -127,6 +151,24 @@ jobs:
           path: |
             ${{ runner.temp }}/h2-peer-bootstrap.*/image
             ${{ runner.temp }}/h2-peer-bootstrap.*/*.log
+
+      - name: Verify restart with a missing protected drive
+        env:
+          RUSTFS_SMOKE_IMAGE: ${{ inputs.smoke_image }}
+          TMPDIR: ${{ runner.temp }}
+        run: scripts/validation_heal/mount_restart.sh "$RUSTFS_SMOKE_IMAGE"
+
+      - name: Upload mount restart evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: mount-restart
+          path: |
+            ${{ runner.temp }}/rustfs-mount-restart.*/image-id
+            ${{ runner.temp }}/rustfs-mount-restart.*/*.log
+            ${{ runner.temp }}/rustfs-mount-restart.*/*.mountinfo
+            ${{ runner.temp }}/rustfs-mount-restart.*/*.ready
+            ${{ runner.temp }}/rustfs-mount-restart.*/unmounted.directory
 
       - name: Run lightweight single-node 4-disk smoke profile
         env:
