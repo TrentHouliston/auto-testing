@@ -695,73 +695,101 @@ class TestE2E06AppendObjectAndChecksums(ExpressTestCase):
     def test_e2e06_append_from_zero_promotion_checksum_combine_and_ranges(self) -> None:
         bucket = self.make_dir_bucket("e2e06-app")
         sess = self.rw_session(bucket)
-        key = "logs/stream.bin"
 
         # Non-zero offset on missing key -> InvalidWriteOffset
-        bad_start = self.client.put_object(bucket, key, b"nope", session=sess, write_offset_bytes=10)
+        bad_start = self.client.put_object(
+            bucket, "logs/missing-offset.bin", b"nope", session=sess, write_offset_bytes=10
+        )
         self.assertGreaterEqual(bad_start.status, 400)
         self.assertEqual(bad_start.error_code(), "InvalidWriteOffset")
 
         # Offset 0 creates object; append multiple segments crossing inline->segmented sizes
+        # using a consistent checksum algorithm per object across all three CRC algorithms.
         seg1 = s3x.deterministic_bytes("e2e06-seg1", 4096)
         seg2 = s3x.deterministic_bytes("e2e06-seg2", 16384)
         seg3 = s3x.deterministic_bytes("e2e06-seg3", 8192)
         expected = seg1 + seg2 + seg3
 
-        r1 = self.client.put_object(
+        crc_cases = (
+            ("crc64nvme", "logs/stream-crc64nvme.bin", "x-amz-checksum-crc64nvme", s3x.crc64nvme_b64),
+            ("crc32c", "logs/stream-crc32c.bin", "x-amz-checksum-crc32c", s3x.crc32c_b64),
+            ("crc32", "logs/stream-crc32.bin", "x-amz-checksum-crc32", s3x.crc32_b64),
+        )
+
+        for alg_label, key, hdr_name, checksum_fn in crc_cases:
+            r1 = self.client.put_object(
+                bucket,
+                key,
+                seg1,
+                session=sess,
+                write_offset_bytes=0,
+                headers={hdr_name: checksum_fn(seg1)},
+            )
+            self.assertEqual(r1.status, 200, f"[{alg_label}] seg1 failed: {r1.text()}")
+            self.assertEqual(r1.header("x-amz-object-size"), str(len(seg1)))
+
+            r2 = self.client.put_object(
+                bucket,
+                key,
+                seg2,
+                session=sess,
+                write_offset_bytes=len(seg1),
+                headers={hdr_name: checksum_fn(seg2)},
+            )
+            self.assertEqual(r2.status, 200, f"[{alg_label}] seg2 failed: {r2.text()}")
+            self.assertEqual(r2.header("x-amz-object-size"), str(len(seg1) + len(seg2)))
+
+            r3 = self.client.put_object(
+                bucket,
+                key,
+                seg3,
+                session=sess,
+                write_offset_bytes=len(seg1) + len(seg2),
+                headers={hdr_name: checksum_fn(seg3)},
+            )
+            self.assertEqual(r3.status, 200, f"[{alg_label}] seg3 failed: {r3.text()}")
+            self.assertEqual(r3.header("x-amz-object-size"), str(len(expected)))
+
+            # Verify full-object GF(2) combined CRC matches full object bytes
+            self.assertEqual(
+                r3.header(hdr_name),
+                checksum_fn(expected),
+                f"[{alg_label}] combined {hdr_name} mismatch on final append response",
+            )
+
+            # Full readback + cross-segment Range readback (spanning seg1 -> seg2 -> seg3)
+            full = self.client.get_object(bucket, key, session=sess)
+            self.assertEqual(full.status, 200, f"[{alg_label}] full GetObject failed: {full.text()}")
+            self.assertEqual(full.body, expected)
+
+            rng = self.client.get_object(
+                bucket,
+                key,
+                session=sess,
+                headers={"Range": f"bytes={len(seg1) - 128}-{len(seg1) + len(seg2) + 127}"},
+            )
+            self.assertEqual(rng.status, 206, f"[{alg_label}] cross-segment Range failed: {rng.text()}")
+            self.assertEqual(rng.body, expected[len(seg1) - 128 : len(seg1) + len(seg2) + 128])
+
+        # Appending with a mismatched checksum algorithm onto an existing CRC64NVME object MUST fail with HTTP 400
+        mismatch_payload = b"mismatched-crc-algorithm"
+        bad_alg = self.client.put_object(
             bucket,
-            key,
-            seg1,
+            "logs/stream-crc64nvme.bin",
+            mismatch_payload,
             session=sess,
-            write_offset_bytes=0,
-            headers={"x-amz-checksum-crc64nvme": s3x.crc64nvme_b64(seg1)},
+            write_offset_bytes=len(expected),
+            headers={"x-amz-checksum-crc32c": s3x.crc32c_b64(mismatch_payload)},
         )
-        self.assertEqual(r1.status, 200, r1.text())
-        self.assertEqual(r1.header("x-amz-object-size"), str(len(seg1)))
-
-        r2 = self.client.put_object(
-            bucket,
-            key,
-            seg2,
-            session=sess,
-            write_offset_bytes=len(seg1),
-            headers={"x-amz-checksum-crc32c": s3x.crc32c_b64(seg2)},
+        self.assertEqual(
+            bad_alg.status,
+            400,
+            f"Expected HTTP 400 on mismatched append checksum algorithm, got {bad_alg.status}: {bad_alg.text()}",
         )
-        self.assertEqual(r2.status, 200, r2.text())
-        self.assertEqual(r2.header("x-amz-object-size"), str(len(seg1) + len(seg2)))
-
-        r3 = self.client.put_object(
-            bucket,
-            key,
-            seg3,
-            session=sess,
-            write_offset_bytes=len(seg1) + len(seg2),
-            headers={"x-amz-checksum-crc32": s3x.crc32_b64(seg3)},
-        )
-        self.assertEqual(r3.status, 200, r3.text())
-        self.assertEqual(r3.header("x-amz-object-size"), str(len(expected)))
-
-        # Verify combined CRC32, CRC32C, CRC64NVME math matches full object
-        exp_crc32 = s3x.crc32_b64(expected)
-        exp_crc32c = s3x.crc32c_b64(expected)
-        exp_crc64 = s3x.crc64nvme_b64(expected)
-        if r3.header("x-amz-checksum-crc32"):
-            self.assertEqual(r3.header("x-amz-checksum-crc32"), exp_crc32)
-        if r3.header("x-amz-checksum-crc32c"):
-            self.assertEqual(r3.header("x-amz-checksum-crc32c"), exp_crc32c)
-        if r3.header("x-amz-checksum-crc64nvme"):
-            self.assertEqual(r3.header("x-amz-checksum-crc64nvme"), exp_crc64)
-
-        # Full readback + cross-segment Range readback (spanning seg1 -> seg2 -> seg3)
-        full = self.client.get_object(bucket, key, session=sess)
-        self.assertEqual(full.status, 200)
-        self.assertEqual(full.body, expected)
-
-        rng = self.client.get_object(
-            bucket, key, session=sess, headers={"Range": f"bytes={len(seg1) - 128}-{len(seg1) + len(seg2) + 127}"}
-        )
-        self.assertEqual(rng.status, 206, rng.text())
-        self.assertEqual(rng.body, expected[len(seg1) - 128 : len(seg1) + len(seg2) + 128])
+        # Ensure zero mutation occurred after the rejected mismatched-algorithm append
+        still_intact = self.client.get_object(bucket, "logs/stream-crc64nvme.bin", session=sess)
+        self.assertEqual(still_intact.status, 200)
+        self.assertEqual(still_intact.body, expected)
 
     def test_e2e06_concurrent_same_offset_race_at_most_one_wins(self) -> None:
         bucket = self.make_dir_bucket("e2e06-race")

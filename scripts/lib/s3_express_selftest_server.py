@@ -36,6 +36,7 @@ class _StoredObj:
     kms_key_id: str | None = None
     bucket_key_enabled: bool = True
     part_count: int = 1
+    checksum_algorithm: str | None = None
     crc32_b64: str | None = None
     crc32c_b64: str | None = None
     crc64nvme_b64: str | None = None
@@ -1217,7 +1218,37 @@ class ExpressLoopbackServer:
                         self._send_error(501, "NotImplemented", "Object tagging unsupported on directory buckets")
                         return
 
+                    # Determine and validate requested checksum algorithm & digest
+                    req_algs: list[str] = []
+                    if "x-amz-checksum-crc32" in self.headers:
+                        req_algs.append("CRC32")
+                        if self.headers["x-amz-checksum-crc32"] != s3x.crc32_b64(body):
+                            self._send_error(400, "BadDigest", "CRC32 mismatch")
+                            return
+                    if "x-amz-checksum-crc32c" in self.headers:
+                        req_algs.append("CRC32C")
+                        if self.headers["x-amz-checksum-crc32c"] != s3x.crc32c_b64(body):
+                            self._send_error(400, "BadDigest", "CRC32C mismatch")
+                            return
+                    if "x-amz-checksum-crc64nvme" in self.headers:
+                        req_algs.append("CRC64NVME")
+                        if self.headers["x-amz-checksum-crc64nvme"] != s3x.crc64nvme_b64(body):
+                            self._send_error(400, "BadDigest", "CRC64NVME mismatch")
+                            return
+                    if len(req_algs) > 1:
+                        self._send_error(400, "InvalidRequest", "Multiple checksum algorithms specified")
+                        return
+                    req_alg: str | None = req_algs[0] if req_algs else None
+                    if req_alg is None:
+                        hdr_alg = (
+                            self.headers.get("x-amz-sdk-checksum-algorithm")
+                            or self.headers.get("x-amz-checksum-algorithm")
+                        )
+                        if hdr_alg:
+                            req_alg = hdr_alg.strip().upper()
+
                     offset_raw = self.headers.get("x-amz-write-offset-bytes")
+                    obj_checksum_alg: str | None = req_alg
                     if offset_raw is not None:
                         try:
                             offset = int(offset_raw)
@@ -1235,25 +1266,22 @@ class ExpressLoopbackServer:
                             if offset != len(existing.data):
                                 self._send_error(400, "InvalidWriteOffset", f"Expected offset {len(existing.data)}, got {offset}")
                                 return
+                            if existing.checksum_algorithm and req_alg and req_alg != existing.checksum_algorithm:
+                                self._send_error(
+                                    400,
+                                    "InvalidRequest",
+                                    f"Append checksum algorithm {req_alg} mismatches existing {existing.checksum_algorithm}",
+                                )
+                                return
                             if existing.part_count + 1 > srv.max_append_parts:
                                 self._send_error(400, "TooManyParts", "Maximum 10000 parts exceeded")
                                 return
                             new_data = existing.data + body
                             part_count = existing.part_count + 1
+                            obj_checksum_alg = existing.checksum_algorithm or req_alg
                     else:
                         new_data = body
                         part_count = 1
-
-                    # Validate explicit checksum headers if sent
-                    if "x-amz-checksum-crc32" in self.headers and self.headers["x-amz-checksum-crc32"] != s3x.crc32_b64(body):
-                        self._send_error(400, "BadDigest", "CRC32 mismatch")
-                        return
-                    if "x-amz-checksum-crc32c" in self.headers and self.headers["x-amz-checksum-crc32c"] != s3x.crc32c_b64(body):
-                        self._send_error(400, "BadDigest", "CRC32C mismatch")
-                        return
-                    if "x-amz-checksum-crc64nvme" in self.headers and self.headers["x-amz-checksum-crc64nvme"] != s3x.crc64nvme_b64(body):
-                        self._send_error(400, "BadDigest", "CRC64NVME mismatch")
-                        return
 
                     etag = f'"{hashlib.md5(new_data).hexdigest()}-{part_count}"' if part_count > 1 else f'"{hashlib.md5(new_data).hexdigest()}"'
                     obj = _StoredObj(
@@ -1263,6 +1291,7 @@ class ExpressLoopbackServer:
                         sse=req_sse or b.encryption_alg,
                         kms_key_id=self.headers.get("x-amz-server-side-encryption-aws-kms-key-id") or b.encryption_kms_key,
                         part_count=part_count,
+                        checksum_algorithm=obj_checksum_alg,
                         crc32_b64=s3x.crc32_b64(new_data),
                         crc32c_b64=s3x.crc32c_b64(new_data),
                         crc64nvme_b64=s3x.crc64nvme_b64(new_data),
