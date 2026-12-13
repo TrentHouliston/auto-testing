@@ -339,7 +339,7 @@ class SigV4Client:
 
     def check_live(self) -> bool:
         try:
-            resp = self.request("HEAD", "/__chaos_probe_bucket__")
+            resp = self.request("HEAD", "/chaos-probe-bucket")
             return resp.status in (200, 403, 404)
         except OSError:
             return False

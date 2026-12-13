@@ -711,6 +711,9 @@ class SimulatedMultiNodeSite:
             def _handle_bucket(self, bname: str, qmap: dict[str, str], body: bytes) -> None:
                 with cluster.lock:
                     if self.command == "HEAD":
+                        if "_" in bname:
+                            self._send(400, "InvalidBucketName")
+                            return
                         self._send(200 if bname in cluster.buckets else 404, "")
                         return
 
@@ -1157,6 +1160,7 @@ class MultiClusterReplicationChaosTests(unittest.TestCase):
     def test_all_five_scenarios_pass_on_convergent_dual_multi_node_clusters(self) -> None:
         harness = SimulatedDualClusterHarness(site_a_nodes=3, site_b_nodes=3)
         try:
+            self.assertTrue(harness.site_a.primary_client().check_live())
             report = mcrc.execute_chaos_suite(
                 harness.site_a,
                 harness.site_b,
