@@ -93,6 +93,102 @@ esac
                     self.assertTrue(any(node in call for call in cleanups))
 
 
+class RestrictedMarkerTests(unittest.TestCase):
+    def run_marker(self, case, mode):
+        script = r'''
+source "$1/rustfs-replication-test.sh"
+CONVERGE_TIMEOUT=2
+CONVERGE_INTERVAL=0
+new_versioned_bucket() { :; }
+rm_bucket_force() { :; }
+bucket_exists() { return 1; }
+aws_wait_ep() { [[ "$*" == *"--version-id data"* ]]; }
+wait_for_delete_marker() { [ "$CASE_MODE" != missing ]; }
+site2_admin_api() {
+  case "$2" in
+    */add-canned-policy)
+      if [ -e "$TEST_TMP/denied" ]; then
+        jq -e '.Statement | length == 1' <<<"$4" >/dev/null && echo cleanup-policy >&2
+      else
+        jq -er '.Statement[1].Action[0]' <<<"$4" >"$TEST_TMP/denied"
+      fi ;;
+    */remove-user) echo removed-user >&2 ;;
+    */remove-canned-policy) echo removed-policy >&2 ;;
+  esac
+}
+signed_code() { echo 200; }
+register_replication_target() {
+  [[ "$3" == repl* && -n "$4" ]] || return 1
+  echo "$3" >"$TEST_TMP/user"
+  echo arn:test
+}
+put_replication_rule() {
+  [ "$2" = arn:test ] && [ "$3" = Enabled ] && [ "$(cat "$TEST_TMP/denied")" = "$EXPECTED_DENY" ]
+}
+aws_run_node1() {
+  AWS_CODE=0
+  case "$2" in
+    put-object) AWS_OUT='{"VersionId":"data"}' ;;
+    delete-object) AWS_OUT='{"DeleteMarker":true,"VersionId":"marker"}' ;;
+  esac
+}
+aws_run_site2() {
+  AWS_CODE=0
+  case "$2" in
+    delete-object)
+      [[ "$AWS_ACCESS_KEY_ID" == "$(cat "$TEST_TMP/user")" && "$*" == *"--version-id data"* ]] || return 1
+      AWS_OUT=AccessDenied
+      if [ "$CASE_MODE" != allowed ]; then AWS_CODE=254; fi ;;
+    get-object)
+      [[ "$*" == *"--version-id data"* ]] || return 1
+      cp "$TEST_TMP/rep105-v" "$9"
+      if [ "$CASE_MODE" = corrupt ]; then : >"$9"; fi ;;
+    list-object-versions)
+      AWS_OUT='{"Versions":[{"Key":"m.txt","IsLatest":true}]}'
+      if [ "$CASE" = test_rep105 ] || [ "$CASE_MODE" = delivered ]; then
+        AWS_OUT='{"DeleteMarkers":[{"Key":"m.txt","VersionId":"marker","IsLatest":true}]}'
+        if [ "$CASE_MODE" = wrong_id ]; then AWS_OUT='{"DeleteMarkers":[{"Key":"m.txt","VersionId":"other","IsLatest":true}]}'; fi
+      fi ;;
+  esac
+}
+signed_request() {
+  if [ "$2:$4" = PUT:replication-reset ]; then
+    echo '{"target":[{"arn":"arn:test","resetid":"current"}]}'
+    return
+  fi
+  [ "$2:$4" = GET:replication-reset-status ] || return 1
+  local state=Failed success=0 failures=1
+  case "$CASE_MODE" in
+    false_success) state=Completed; success=1; failures=0 ;;
+    both) success=1 ;;
+    no_failures) failures=0 ;;
+  esac
+  printf '{"target":[{"arn":"arn:test","resetid":"old","resyncStatus":"Completed"},{"arn":"arn:test","resetid":"current","resyncStatus":"%s","replicationCount":%s,"failedReplicationCount":%s}]}' "$state" "$success" "$failures"
+}
+if "$CASE"; then exit 0; else exit 1; fi
+'''
+        deny = "s3:DeleteObjectVersion" if case == "test_rep105" else "s3:ReplicateDelete"
+        result = subprocess.run(
+            ["bash", "-c", script, "_", str(ROOT)],
+            env={**os.environ, "CASE": case, "CASE_MODE": mode, "EXPECTED_DENY": deny},
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertIn("cleanup-policy", result.stderr)
+        self.assertIn("removed-user", result.stderr)
+        self.assertIn("removed-policy", result.stderr)
+        self.assertEqual(result.returncode == 0, mode == "valid", result.stdout + result.stderr)
+
+    def test_rep105_requires_denial_marker_and_preserved_data(self):
+        for mode in ("valid", "allowed", "missing", "wrong_id", "corrupt"):
+            with self.subTest(mode=mode):
+                self.run_marker("test_rep105", mode)
+
+    def test_rep115_requires_exact_failed_reset_and_no_marker(self):
+        for mode in ("valid", "false_success", "both", "no_failures", "delivered"):
+            with self.subTest(mode=mode):
+                self.run_marker("test_rep115", mode)
+
+
 class ReplicatedDeleteTests(unittest.TestCase):
     def run_case(self, mode):
         source = (ROOT / "rustfs-replication-test.sh").read_text()

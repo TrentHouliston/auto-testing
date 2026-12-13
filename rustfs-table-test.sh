@@ -198,7 +198,11 @@ req.add_header("x-amz-content-sha256", payload_hash)
 if body: req.add_header("Content-Type", "application/json")
 try:
     with urllib.request.urlopen(req, timeout=20) as resp:
-        print(resp.status); print(resp.read().decode("utf-8", "replace"))
+        print(resp.status)
+        if method == "HEAD":
+            print(resp.headers.get("x-amz-request-id", ""))
+        else:
+            print(resp.read().decode("utf-8", "replace"))
 except urllib.error.HTTPError as e:
     print(e.code); print(e.read().decode("utf-8", "replace"))
 except Exception as e:
@@ -229,6 +233,11 @@ RUSTFS_CONSOLE_ENABLE=true
 RUSTFS_OBS_LOGGER_LEVEL=error
 RUSTFS_OBS_LOG_DIRECTORY="/var/log/rustfs/"
 CFG
+  if [[ -z "${VALIDATION_CASE}" && ( -z "${SELECTED_CASES}" || ",${SELECTED_CASES}," == *,TBL-103,* ) ]]; then
+    # Keep per-request evidence for the distributed warehouse lookup only.
+    echo 'RUST_LOG=error,rustfs::server::http=info'
+    echo 'RUSTFS_OBS_LOG_SINK_PER_CALLSITE_MAX_EVENTS_PER_SEC=0'
+  fi
 }
 
 setup_environment() {
@@ -371,6 +380,61 @@ test_tbl102() {
 }
 
 # ==================== TBL-103: namespace + table CRUD over REST ====================
+check_warehouse_read_versions() {
+  local request_id="$1" node records counts heads reads batches peers=0 total=0 batch_total=0 ingress=0
+  [[ "${request_id}" =~ ^[a-zA-Z0-9_-]{1,128}$ ]] || { echo "missing or invalid HEAD request ID"; return 1; }
+  for node in "${NODES[@]}"; do
+    records="$(remote_root "${node}" <<EOF
+set -eo pipefail
+tail -c 16M /var/log/rustfs/rustfs.log | { grep -F -- '${request_id}' || [ \$? = 1 ]; }
+EOF
+)" || { echo "cannot read HTTP events on ${node}"; return 1; }
+    counts="$(jq -Rnr --arg rid "${request_id}" '
+      [inputs | fromjson? | select(.request_id == $rid and .event == "http_request_completed" and .status_code == 200)]
+      | [(map(select(.method == "HEAD")) | length),
+         (map(select(.method == "POST" and (.uri | endswith("/node_service.NodeService/ReadVersion")))) | length),
+         (map(select(.method == "POST" and (.uri | endswith("/node_service.NodeService/BatchReadVersion")))) | length)]
+      | @tsv' <<<"${records}")" || return 1
+    read -r heads reads batches <<<"${counts}"
+    if (( heads == 1 && reads == 0 && batches == 0 )); then
+      ingress=$((ingress + 1))
+    elif (( heads == 0 && reads > 0 && batches == 8 )); then
+      peers=$((peers + 1))
+    else
+      echo "incomplete warehouse HEAD evidence on ${node}: HEAD=${heads} ReadVersion=${reads} BatchReadVersion=${batches}"
+      return 1
+    fi
+    total=$((total + reads))
+    batch_total=$((batch_total + batches))
+  done
+  # Two independent control observations each use one batch per remote drive.
+  # Allow all 12 remote drives for each of the ten other metadata lookups.
+  local limit=$((12 * 3 * 4))
+  echo "warehouse HEAD request=${request_id} ingress=${ingress} peers=${peers} ReadVersion=${total} BatchReadVersion=${batch_total} limit=${limit}"
+  (( ingress == 1 && peers == 3 && total + batch_total <= limit ))
+}
+
+check_warehouse_head() {
+  local location="$1" key request_id="" attempt
+  [[ "${location}" == "s3://${bucket}/"* ]] || { echo "unexpected warehouse location"; return 1; }
+  key="/${bucket}/${location#s3://${bucket}/}"
+  key="${key%/}/data/read-version-probe"
+  REST_OUT="$(signed_rest PUT "${key}" probe)"
+  [ "$(rest_code)" = 200 ] || { echo "warehouse PUT HTTP $(rest_code)"; return 1; }
+  # Exclude first-use index initialization from the measured request.
+  for attempt in 1 2; do
+    REST_OUT="$(signed_rest HEAD "${key}")"
+    if [ "$(rest_code)" != 200 ]; then
+      echo "warehouse HEAD ${attempt} HTTP $(rest_code)"
+      break
+    fi
+    if [ "${attempt}" = 2 ]; then request_id="$(rest_body)"; fi
+  done
+  REST_OUT="$(signed_rest DELETE "${key}")"
+  [ "$(rest_code)" = 204 ] || { echo "warehouse DELETE HTTP $(rest_code)"; return 1; }
+  check_warehouse_read_versions "${request_id}"
+}
+
 test_tbl103() {
   local ns_path="${REST_PATH}/v1/${bucket}/namespaces"
   REST_OUT="$(signed_rest POST "${ns_path}" '{"namespace":["'"${ns}"'"]}')" 
@@ -391,6 +455,10 @@ test_tbl103() {
   # load + list
   REST_OUT="$(signed_rest GET "${tbl_path}/events")"
   [ "$(rest_code)" = "200" ] || { echo "load table HTTP $(rest_code)"; return 1; }
+  # A single-node validation deployment has no remote disk RPCs.
+  if [[ -z "${VALIDATION_CASE}" ]]; then
+    check_warehouse_head "$(rest_body | jq -er '.metadata.location')" || return 1
+  fi
   REST_OUT="$(signed_rest GET "${tbl_path}")"
   [ "$(rest_code)" = "200" ] && printf '%s' "$(rest_body)" | jq -e '(.identifiers // []) | map(.name) | index("events") != null' >/dev/null \
     || { echo "table missing in list: $(rest_body)"; return 1; }
