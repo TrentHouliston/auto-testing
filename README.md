@@ -155,6 +155,10 @@ Run `python3 scripts/s3_request_id_parity.py --rustfs-bin /absolute/path/to/rust
 
 The S3 script tests run the same live case when `RUSTFS_BIN` points to a candidate binary. Without a binary, CI runs the completion matching and error response tests.
 
+## Replication target region on source upgrade
+
+Run `python3 scripts/s3_replication_region.py --previous-bin /path/to/old/rustfs --rustfs-bin /path/to/candidate/rustfs` to create targets with an omitted, empty, or explicit region on an older source and restart it on the same data with the candidate. The `s3.replication-region-reload` case checks stored regions, ARNs, target health, and replicated bytes, then registers a new target without a region. Omit `--previous-bin` to test a same-version restart. All three servers use temporary local storage and loopback ports.
+
 ## Mixed site and bucket replication
 
 Run `python3 scripts/s3_mixed_replication_delete.py --rustfs-bin /absolute/path/to/rustfs` to start three disposable local sites. The source replicates to one site peer and a separate bucket target. The case checks that both receive the original version and the delete marker returned by the source.
