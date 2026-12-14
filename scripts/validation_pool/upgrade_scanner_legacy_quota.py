@@ -53,7 +53,17 @@ def put_with_receipt(s3, key, size, ledger):
 def observe_ready(cluster, nodes, usage, roots):
     snapshots, matched = check_stats(cluster, nodes, usage)
     slots = media_files(roots)
-    return (snapshots, slots) if matched and slots[".usage.v2.json"] > len(roots) // 2 else None
+    status, publication = cluster.admin(nodes[0], "GET", "/datausageinfo")
+    if status != 200 or not isinstance(publication, dict):
+        return None
+    scanner = pool.extract_scanner_progress(publication)
+    if (
+        matched and slots[".usage.v2.json"] > len(roots) // 2
+        and scanner["scanner_epoch"] and scanner["scanner_cycle"]
+        and not publication.get("usage_snapshot_bootstrap_pending")
+    ):
+        return snapshots, slots, scanner
+    return None
 
 
 def run_case(plan, source, target, digests, image, evidence, scratch, results):
@@ -86,6 +96,13 @@ def run_case(plan, source, target, digests, image, evidence, scratch, results):
         results["quotaSet"] = {"status": status, "data": document}
         pool.require(status == 200, "Beta.11 did not admit the quota configuration")
 
+        # Beta.11 peers may retain cached bucket quota settings after a config write.
+        # Restart on the same old drives to verify that the fixture quota is durable.
+        cluster.replace_binary(nodes, source, "source-quota-restart")
+        cluster.wait_ready(nodes)
+        verify_binaries(cluster, dict.fromkeys(nodes, digests["source"]), "source-quota-restart")
+        ledger.checkpoint(cluster, nodes, "source-quota-restart")
+
         def legacy_ready():
             statistics, matched = check_stats(cluster, nodes, SEED)
             files = media_files(roots)
@@ -110,13 +127,13 @@ def run_case(plan, source, target, digests, image, evidence, scratch, results):
         cluster.replace_binary(nodes, target, "target-enable-scanner")
         cluster.wait_ready(nodes)
         expected = sum(obj.size for obj in ledger.plain[BUCKET].values())
-        stats, media = pool.wait_for(
+        stats, media, publication = pool.wait_for(
             "v2 usage and exact quota accounting",
             lambda: observe_ready(cluster, nodes, expected, roots),
             timeout=180, poll_interval=2,
         )
         ledger.checkpoint(cluster, nodes, "after-v2-converged")
-        results["afterV2"] = {"stats": stats, "media": media}
+        results["afterV2"] = {"stats": stats, "media": media, "scannerPublication": publication}
         pre = results["preV2"]
         results["pass"] = (
             pre["baselineRetained"]
