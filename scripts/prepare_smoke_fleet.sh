@@ -163,6 +163,23 @@ for node in "${expected_nodes[@]}"; do
     "${ssh_user}@${node}" true
 done
 
+# ip_list.sh updates /etc/hosts only on the jumpbox; sync rustfs-node* entries
+# to all fleet nodes so multi-node suites can resolve rustfs-node1..N locally.
+hosts_entries="$(grep -E '^[0-9.]+[[:space:]]+rustfs-node[0-9]+([[:space:]]|$)' /etc/hosts || true)"
+[[ -n "$hosts_entries" ]] || {
+  echo "Expected rustfs-node entries in /etc/hosts after ip_list.sh" >&2
+  exit 1
+}
+for node in "${expected_nodes[@]}"; do
+  printf '%s\n' "$hosts_entries" | ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new \
+    "${ssh_user}@${node}" '
+      set -euo pipefail
+      SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo -n"
+      ${SUDO} sed -i -E "/[[:space:]]rustfs-node[0-9]+([[:space:]]|\$)/d" /etc/hosts
+      ${SUDO} tee -a /etc/hosts >/dev/null
+    '
+done
+
 python3 scripts/functional_environment.py enter --suite "$suite"
 
 if [[ "$cleanup_before" == true ]]; then
