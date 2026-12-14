@@ -107,6 +107,20 @@ for version in 1.0 1.1; do
   upload_id=$(sed -n 's/.*<UploadId>\([^<]*\)<\/UploadId>.*/\1/p' "$scratch/response")
   [[ -n "$upload_id" ]] || { echo 'CreateMultipartUpload omitted UploadId' >&2; exit 1; }
   upload_url="$object?uploadId=$(jq -rn --arg id "$upload_id" '$id | @uri')"
+  # Complete before any UploadPart, then retry on this same upload ID.
+  status=$(s3 "--http$version" --header 'Content-Type: application/xml' \
+    --data-binary '<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>unknown-etag</ETag></Part></CompleteMultipartUpload>' \
+    --output "$scratch/response" --write-out '%{http_code}' "$upload_url")
+  if [[ "$status" != 400 ]] || ! grep -Fq '<Code>InvalidPart</Code>' "$scratch/response"; then
+    echo "CompleteMultipartUpload before UploadPart: expected HTTP 400 InvalidPart, got $status" >&2
+    exit 1
+  fi
+  status=$(s3 "--http$version" --output "$scratch/response" --write-out '%{http_code}' "$object")
+  if [[ "$status" != 404 ]] || ! grep -Fq '<Code>NoSuchKey</Code>' "$scratch/response"; then
+    echo "GetObject after missing part: expected HTTP 404 NoSuchKey, got $status" >&2
+    exit 1
+  fi
+
   first_etag=$(upload_part "$version" "$upload_url" 1 "$scratch/first")
   last_etag=$(upload_part "$version" "$upload_url" 2 "$scratch/last")
 

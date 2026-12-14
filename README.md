@@ -215,7 +215,7 @@ Run with Docker Compose and curl with AWS SigV4 support. The default workload la
 
 ## Multipart UploadPart ETag spelling over HTTP/1
 
-Case `s3.multipart-upload-part-etag-case` starts a disposable single-drive candidate in Docker. It reads the original response headers from UploadPart over HTTP/1.0 and HTTP/1.1, requires one quoted `ETag` header per part, uses those values to complete each upload, and compares the downloaded bytes with the two parts. A mismatched part tag must return `400 InvalidPart` and leave the object absent.
+Case `s3.multipart-upload-part-etag-case` starts a disposable single-drive candidate in Docker. It reads the original response headers from UploadPart over HTTP/1.0 and HTTP/1.1, requires one quoted `ETag` header per part, uses those values to complete each upload, and compares the downloaded bytes with the two parts. Completing before the first upload must return `400 InvalidPart`, and GET must still return `404 NoSuchKey`. Both parts must then upload under the same upload ID. A mismatched part tag must return `400 InvalidPart` and leave the object absent.
 
     scripts/validation_transport/upload_part_etag_case.sh <rustfs-candidate-image>
 
