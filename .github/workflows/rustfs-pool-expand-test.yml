@@ -170,7 +170,7 @@ jobs:
 
       - name: Cleanup environment (before)
         timeout-minutes: 5
-        if: ${{ inputs.cleanup_before != false }}
+        if: ${{ format('{0}', inputs.cleanup_before) != 'false' }}
         run: |
           set -euo pipefail
           read -r -a NODES <<< "${RUSTFS_NODES:-vm000 vm001 vm002 vm003}"
@@ -699,7 +699,7 @@ jobs:
       - name: Cleanup environment (after)
         id: environment_cleanup
         timeout-minutes: 5
-        if: ${{ always() && steps.topology.outcome == 'success' && inputs.cleanup_after != false && steps.environment.outcome == 'success' }}
+        if: ${{ always() && steps.topology.outcome == 'success' && format('{0}', inputs.cleanup_after) != 'false' && steps.environment.outcome == 'success' }}
         run: |
           set -euo pipefail
           read -r -a NODES <<< "${RUSTFS_NODES:-vm000 vm001 vm002 vm003}"
