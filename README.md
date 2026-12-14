@@ -683,3 +683,14 @@ python3 -B -m unittest -v \
   test_alt_protocols_smoke.py \
   test_perf_gate.py
 ```
+
+## Windows E2E process cleanup
+
+Run the standalone `windows.e2e-interrupt` case from a clean RustFS checkout on native Windows with Python 3.12 and a private Cargo target directory. Keep auto-testing outside that checkout. Use the same environment for both commands.
+
+```powershell
+python scripts/e2e_binary.py build --features e2e-test-hooks
+python ..\auto-testing\scripts\windows_e2e_interrupt.py
+```
+
+Each run uses a new console. Normal return, an intentional exception, Ctrl+C and Ctrl+Break must produce the expected exit status, drain the owned process tree, release the binary lock, remove the receipt directory and leave an unrelated process alive. The Ctrl+C probe refuses to broadcast if an unexpected process is attached.
