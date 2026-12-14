@@ -527,17 +527,35 @@ def case_s3c_1415(ctx: S3CompatContext) -> dict[str, Any]:
         if set(seen_keys) != {"pfx/", "pfx/child.txt"}:
             raise CaseFailed(f"zero-byte prefix pagination returned unexpected keys: {seen_keys}")
 
-        # (c) ListParts omits NextPartNumberMarker when IsTruncated=false (#8208)
-        uid_parts = _create_mpu(client, bucket, "parts-check.bin")
-        upload_ids.append(("parts-check.bin", uid_parts))
-        _upload_part(client, bucket, "parts-check.bin", uid_parts, 1, b"part-one")
-        lp = client.request("GET", f"/{bucket}/parts-check.bin", query={"uploadId": uid_parts})
-        require_status(lp, 200, "ListParts")
-        lp_root = lp.xml()
-        lp_trunc = (xml_find_text(lp_root, "IsTruncated") or "").lower() == "true"
-        next_marker = xml_find_text(lp_root, "NextPartNumberMarker")
-        if not lp_trunc and next_marker not in (None, "", "0"):
-            raise CaseFailed(f"ListParts returned NextPartNumberMarker={next_marker!r} while IsTruncated=false")
+        # (c) ListParts returns the last part number on every nonempty page,
+        # including the final page, and zero for an empty page (#10447).
+        parts_key = "parts-check.bin"
+        uid_parts = _create_mpu(client, bucket, parts_key)
+        upload_ids.append((parts_key, uid_parts))
+
+        def check_parts(expected: list[str], truncated: bool, **params: str) -> str:
+            response = client.request("GET", f"/{bucket}/{parts_key}", query={"uploadId": uid_parts, **params})
+            require_status(response, 200, "ListParts")
+            root = response.xml()
+            numbers = [xml_find_text(part, "PartNumber") for part in xml_find_all(root, "Part")]
+            if numbers != expected:
+                raise CaseFailed(f"ListParts returned part numbers {numbers!r}, expected {expected!r}")
+            flag = xml_find_text(root, "IsTruncated")
+            if flag != str(truncated).lower():
+                raise CaseFailed(f"ListParts returned IsTruncated={flag!r} for parts {expected!r}")
+            marker = xml_find_text(root, "NextPartNumberMarker")
+            expected_marker = expected[-1] if expected else "0"
+            if marker != expected_marker:
+                raise CaseFailed(f"ListParts returned NextPartNumberMarker={marker!r}, expected {expected_marker!r}")
+            return marker
+
+        check_parts([], False)
+        _upload_part(client, bucket, parts_key, uid_parts, 1, b"part-one")
+        check_parts(["1"], False)
+        # Sparse numbering distinguishes the last part from the page size.
+        _upload_part(client, bucket, parts_key, uid_parts, 3, b"part-three")
+        cursor = check_parts(["1"], True, **{"max-parts": "1"})
+        check_parts(["3"], False, **{"max-parts": "1", "part-number-marker": cursor})
 
         # (d) ListObjectVersions + delimiter truncation (#8423, #7362)
         require_status(client.request("PUT", f"/{bucket}/vdir/a.txt", body=b"a"), 200, "PUT vdir/a.txt")
