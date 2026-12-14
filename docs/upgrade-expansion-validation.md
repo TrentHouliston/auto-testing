@@ -23,6 +23,7 @@ The GitHub-hosted auto-testing job provisions independent loop-backed ext4 drive
 | `rebalance-restart`, `rebalance-concurrent-versions` | Restart the owner after observing non-zero active movement, or overwrite, remove a specific version and create a delete marker during movement. Require exact post-move inventory and contents. |
 | `rebalance-multipart-fence` | Read both source-created uploads by ID and through the paginated upload listing on every node during actual movement. Require retryable fencing for UploadPart, UploadPartCopy, Complete and Abort. After movement, abort one upload and complete the other with a full readback. |
 | `legacy-admin-admission` | On original disks, verify read-only requests preserve bucket identities. Complete the first administrator Heal and Integrity migration, read the original and migrated data, and verify identity and job state after restart. Select this companion using `coverage: legacy-admin-admission` for target binaries that provide the Integrity API. |
+| `legacy-origin-decommission` | Rebalance tagged legacy PUTs, reconstruct an interrupted source cleanup offline, and drain the new pool back to its originals. Require intact bytes and tags, zero failed objects and bytes, no extra shards and zero duplicate capacity charges. Select this case explicitly with a matching offline reader. |
 | `legacy-decommission` | On independent original disks, cold-expand without Rebalance and drain the original pool. Require positive durable movement, inspect the old and destination disks, and verify bucket identities, version lists, and full bodies after restarting with the retired pool removed. |
 | `ilm-hot-*`, `tier-hot-*`, `replication-cold-*`, `all-features-hot-rebalance` | Lifecycle expiry with a surviving control, transition and restore using an independent tier, and bucket replication with an independent peer and outage backlog. The separate feature cases exercise both Rebalance choices. |
 
@@ -115,6 +116,31 @@ python3 -B -m scripts.validation_pool.upgrade_expansion \
 Repeat `--case` to select individual cases. A custom JSON plan can use a verified local `path` or an immutable HTTPS `url` for either version. Supported formats are `zip`, `tar.gz`, `deb`, and `binary`. Supply the SHA-256 and release version or full source commit. `pools` contains the ordered existing and appended layouts, and `existing_pools` specifies where expansion begins. Set `objects`, `object_bytes`, and `timeout_seconds` for the fixture and recovery window. Cases requiring an active Rebalance window use `movement_objects`, which defaults to 128. Use a larger data fixture when movement finishes before the required fault or mutation window.
 
 To resolve the two independent management cases, add `--coverage legacy-admin-admission` to the resolver command. The source writes its ordinary format. Only the isolated Heal and migration fixture enables Integrity writes. The Decommission fixture enables the required pool metadata V2 write and fleet-confirmation gates on the cold-upgraded fleet and completes its seeded upload before moving objects. It restarts with the source pool still attached when movement or verification fails. The artifacts include physical sidecars, admin responses and per-node full-object receipts.
+
+## Return a rebalanced object to its legacy original
+
+Run `legacy-origin-decommission` explicitly on a disposable Linux fixture. This companion needs a reader built from the target commit, so the version-only presets do not select it. Use a pinned beta.11 source and two single-set pools of equal width and parity. The regular `legacy-decommission` case continues to cover draining the original pool without rebalance.
+
+Resolve the plan as above and set `RUSTFS_CHECKOUT` to the clean RustFS checkout for the plan's target. Prepare the reader in a new directory outside that checkout. The helper copies the pinned codecs, adds a read-only bridge to the private decoder in that copy and records the build inputs. Run only a trusted reader. The server binaries come from the unmodified plan.
+
+```sh
+target_sha=$(python3 -c 'import json; print(json.load(open("resolved-upgrade/plan.json"))["target"]["source_sha"])')
+python3 -B -m scripts.validation_pool.prepare_legacy_origin_reader \
+  --rustfs "$RUSTFS_CHECKOUT" --commit "$target_sha" --output origin-codec
+(
+  cd origin-codec
+  cargo test --locked -p rustfs-ecstore --example legacy-origin-proof
+  cargo build --locked -p rustfs-ecstore --example legacy-origin-proof
+)
+python3 -B -m scripts.validation_pool.upgrade_expansion \
+  --config resolved-upgrade/plan.json --case legacy-origin-decommission \
+  --origin-reader origin-codec/target/debug/examples/legacy-origin-proof \
+  --evidence-dir origin-evidence
+```
+
+The source writes tagged, unversioned single PUTs larger than 4 MiB to keep them above the small-write capacity batching limit. The cold upgrade enables V2 pool metadata writes with fleet confirmation. After expansion, the fixture removes its placement probe and saves the original shards while every node is stopped. It runs a real rebalance and requires at least one complete move. With the nodes stopped again, it restores only the original bytes on their original slots for those keys. This simulates interrupted cleanup without depending on a timeout. The reader checks the old part size, the new object-level size marker and the moved copy's reference to the original data directory.
+
+Every endpoint must return the expected object list, full SHA-256, range, length, metadata and tags. After retiring pool 1, both pools stay attached for the stopped-disk checks. The original shards and metadata must be unchanged and the returning copies must be gone. The drain migrates system prefixes before the single user bucket. The fixture samples both pools' metadata heads into bounded private memory. The reader requires a committed checkpoint with only the user bucket queued. It compares the same reservation at completion, after all drives have stopped. The user bucket must account for exactly the restored objects and bytes. Its committed data and consumed physical byte increments must both be zero, even when system migration incurred a charge. A missing checkpoint, incomplete replica set, pending mutation or inconsistent counter fails the case. Finally the original pool restarts alone for another full readback and a new write. Inspect the top-level `report.json`, then the `origin-status.json` and per-node integrity receipts in the case directory.
 
 ## Run Aliyun on demand
 

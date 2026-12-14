@@ -36,6 +36,10 @@ from scripts.validation_pool.upgrade_tier_transactions import (
     ALL_NODES, INTENT_SCHEMA, TierCapture, canonical_json, matches_etag, require_interrupted_client,
 )
 
+# Keep both legacy return contracts in the upgrade workflow's unittest suite.
+from scripts.validation_pool.tests.legacy_origin import LegacyOriginReturnTests as LegacyOriginReturnTests
+from scripts.validation_pool.tests.legacy_origin_disk import UpgradeOriginDiskTests as UpgradeOriginDiskTests
+
 ROOT = Path(__file__).resolve().parent
 EXAMPLE = ROOT / "examples/beta11-to-main-nightly.json"
 
