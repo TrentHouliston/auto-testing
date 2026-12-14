@@ -289,5 +289,40 @@ class DailyReportTest(unittest.TestCase):
         self.assertEqual(["GET"], calls)
 
 
+    def test_jespen_and_dst_use_daily_paths_and_require_cases(self):
+        source = "| Case | Status |\n| --- | --- |\n| lane-1 | PASS |\n"
+        for category, title in (("jespen", "Jepsen"), ("dst", "DST")):
+            with self.subTest(category=category):
+                _identity, section = report.render_section(
+                    category=category, date="2026-12-14", suite="expansion-gate",
+                    run_id="11", attempt="1", report_text=source,
+                    server_url="https://github.com", repository="rustfs/rustfs",
+                    commit="a" * 40, trigger="workflow_run", suite_outcome="success",
+                )
+                self.assertIn("## Expansion Gate - PASS", section)
+                merged = report.merge_daily_report(
+                    None, category=category, date="2026-12-14",
+                    identity="suite=expansion-gate run=11 attempt=1", section=section,
+                )
+                self.assertTrue(merged.startswith(f"# RustFS {title} reports (2026-12-14)\n"))
+                payload = report.build_upload_payload("2026-12-14", category, "expansion-gate", merged)
+                self.assertEqual(f"reports/{category}/2026-12-14.md", payload["path"])
+                empty_identity, empty = report.render_section(
+                    category=category, date="2026-12-14", suite="expansion-gate",
+                    run_id="11", attempt="1", report_text="",
+                    server_url="https://github.com", repository="rustfs/rustfs",
+                    commit="a" * 40, trigger="schedule", suite_outcome="success",
+                )
+                self.assertIn("## Expansion Gate - INCOMPLETE", empty)
+                self.assertIn("suite=expansion-gate run=11 attempt=1", empty_identity)
+        with self.assertRaisesRegex(ValueError, "jespen"):
+            report.render_section(
+                category="jepsen", date="2026-12-14", suite="expansion-gate",
+                run_id="11", attempt="1", report_text=source,
+                server_url="https://github.com", repository="rustfs/rustfs",
+                commit="a" * 40, trigger="schedule", suite_outcome="success",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
