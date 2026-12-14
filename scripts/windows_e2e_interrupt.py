@@ -47,7 +47,8 @@ def check_status(mode, status, received):
     if mode == "ctrl-break":
         require(status == 128 + signal.SIGBREAK, "wrapper did not handle SIGBREAK")
     elif mode == "ctrl-c":
-        require(received == ["ctrl-c"] and status != 0, "CTRL+C was not delivered or was swallowed")
+        # CPython reports an unhandled KeyboardInterrupt as STATUS_CONTROL_C_EXIT on Windows.
+        require(received == ["ctrl-c"] and status == 0xC000013A, f"unexpected CTRL+C outcome: {received}, {status}")
     else:
         require(status == int(mode == "exception"), f"unexpected wrapper exit code {status}")
 

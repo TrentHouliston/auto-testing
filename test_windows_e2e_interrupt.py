@@ -20,7 +20,7 @@ class InterruptChecks(unittest.TestCase):
             for mode, code, received in [
                 ("normal", 0, []),
                 ("exception", 1, []),
-                ("ctrl-c", 130, ["ctrl-c"]),
+                ("ctrl-c", 0xC000013A, ["ctrl-c"]),
                 ("ctrl-break", 149, []),
             ]:
                 with self.subTest(mode=mode):
@@ -28,6 +28,9 @@ class InterruptChecks(unittest.TestCase):
                     with self.assertRaises(RuntimeError):
                         check_status(mode, int(not code), received)
             with self.assertRaises(RuntimeError):
-                check_status("ctrl-c", 130, [])
+                check_status("ctrl-c", 0xC000013A, [])
+            for failure in (1, 2):
+                with self.assertRaises(RuntimeError):
+                    check_status("ctrl-c", failure, ["ctrl-c"])
             with self.assertRaises(RuntimeError):
                 check_status("ctrl-break", 1, [])
