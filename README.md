@@ -26,6 +26,10 @@ port that does not conflict with the local package server or another service.
 All top-level suite entrypoints are directly executable; `bash <script>` also
 works when a local checkout or transport drops executable modes.
 
+## Windows S3 key positions
+
+Run `python scripts/windows_s3_keys.py --binary C:\path\to\rustfs.exe` on native Windows with Python 3.12. The `windows.s3-key-positions` case starts a private loopback server on a temporary volume. A trailing space in a path segment, an asterisk or double quotes must cause `400 InvalidArgument` without changing the key list or any control object's bytes.
+
 ## Performance benchmark lifecycle
 
 `rustfs_performance_testing.sh` needs Warp, GNU `timeout`, Python 3 and boto3
