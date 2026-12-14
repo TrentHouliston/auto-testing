@@ -146,9 +146,11 @@ def generate_report(log_file: Path, case_file: Path, matrix_file: Path | None = 
                 for group in groups:
                     out.write("| " + " | ".join(group.get(field, "NOT_RUN") for field in
                               ("topology", "backend", "from_version", "to_version", "result", "cleanup", "diagnostics")) + " |\n")
-                out.write("\nPREPARE_FAILED: 旧版环境或种子准备失败；UPGRADE_FAILED: 升级阶段失败；"
-                          "VERIFY_FAILED: 升级后断言失败；NOT_RUN: 未执行；INTERRUPTED: 被中断。"
-                          "INCOMPLETE: 计划中的终态证据缺失；DIAGNOSTICS_FAILED / CLEANUP_FAILED: 证据归档或环境恢复失败。\n")
+                out.write("\nPREPARE_FAILED: preparation of the previous-version environment or test seed failed; "
+                          "UPGRADE_FAILED: the upgrade phase failed; "
+                          "VERIFY_FAILED: post-upgrade assertions failed; NOT_RUN: not executed; INTERRUPTED: interrupted. "
+                          "INCOMPLETE: planned terminal evidence is missing; "
+                          "DIAGNOSTICS_FAILED / CLEANUP_FAILED: evidence archiving or environment recovery failed.\n")
             else:
                 for topo, backend, old_v, new_v, npass, nfail in topo_rows:
                     result = "PASS" if nfail == "0" else "FAIL"
