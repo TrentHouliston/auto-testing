@@ -772,15 +772,17 @@ class SigV4Client:
         raise RuntimeError(f"Unexpected set-remote-target response: {resp.text()}")
 
     def put_bucket_replication_rule(
-        self, bucket: str, target_arn: str, *, rule_id: str = "active-active-rule", role: str = ""
+        self, bucket: str, target_arn: str, *, rule_id: str = "active-active-rule", role: str = "",
+        version_deletes: bool = False,
     ) -> None:
+        delete = "<DeleteReplication><Status>Enabled</Status></DeleteReplication>" if version_deletes else ""
         xml_body = (
             '<ReplicationConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
             f"<Role>{xml_escape(role)}</Role>"
             f"<Rule><ID>{xml_escape(rule_id)}</ID><Priority>1</Priority><Status>Enabled</Status>"
             "<Filter><Prefix></Prefix></Filter>"
             "<DeleteMarkerReplication><Status>Enabled</Status></DeleteMarkerReplication>"
-            "<ExistingObjectReplication><Status>Enabled</Status></ExistingObjectReplication>"
+            f"{delete}<ExistingObjectReplication><Status>Enabled</Status></ExistingObjectReplication>"
             f"<Destination><Bucket>{xml_escape(target_arn)}</Bucket></Destination>"
             "</Rule></ReplicationConfiguration>"
         )

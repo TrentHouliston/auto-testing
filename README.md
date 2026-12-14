@@ -159,6 +159,10 @@ The S3 script tests run the same live case when `RUSTFS_BIN` points to a candida
 
 Run `python3 scripts/s3_mixed_replication_delete.py --rustfs-bin /absolute/path/to/rustfs` to start three disposable local sites. The source replicates to one site peer and a separate bucket target. The case checks that both receive the original version and the delete marker returned by the source.
 
+## Lost replica PUT response
+
+Run `python3 scripts/s3_replication_replay.py --rustfs-bin /path/to/rustfs` to exercise `s3.replication-lost-put-reply` on two disposable local servers. A loopback relay forwards ordinary S3 writes so the target assigns its own version IDs. It drops the first successful response for the test key. With the scanner disabled, recovery must complete without creating another version. Deleting the source version must remove the exact replica and leave an independent version with the same bytes readable.
+
 ## Site replication warp dual-write network partition
 
 Case `site-replication.warp-dual-write-partition` (`scripts/site_replication_warp_partition.py`) pairs two independent RustFS sites (for example, two single-node 4-disk hosts) in bidirectional site replication, runs `warp put` (`1KiB` objects, `--noclear`) continuously against site 1 for 10 minutes, severs inter-site connectivity after 1 minute while starting a 5-minute `warp put` against site 2, restores connectivity after 5 minutes, waits for both `warp` runs to finish, and polls until both sites converge with identical full `(key, size, ETag)` manifests and SHA-256 digests:
