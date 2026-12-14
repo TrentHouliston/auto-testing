@@ -104,12 +104,24 @@ jobs:
         with:
           name: resolved-upgrade
           path: resolved-upgrade
-      - name: Run on independent loop-backed drives
+      - name: Exercise the staged startup files on independent loop-backed drives
+        env:
+          RUSTFS_UPGRADE_FIXTURE_HOT_CONFIG: staged
         run: |
           python3 -m venv "$RUNNER_TEMP/upgrade-test"
           "$RUNNER_TEMP/upgrade-test/bin/pip" install boto3==1.40.72
+          "$RUNNER_TEMP/upgrade-test/bin/python" -B - <<'PY'
+          import json
+          from pathlib import Path
+          from scripts.validation_pool.upgrade_expansion import CASES
+          path = Path("resolved-upgrade/plan.json")
+          plan = json.loads(path.read_text())
+          plan["cases"] = [name for name in plan["cases"] if CASES[name][1] == "hot"]
+          assert plan["cases"]
+          path.with_name("staged-hot.json").write_text(json.dumps(plan) + "\n")
+          PY
           "$RUNNER_TEMP/upgrade-test/bin/python" -B -m scripts.validation_pool.upgrade_expansion \
-            --config resolved-upgrade/plan.json --scratch "$RUNNER_TEMP" --evidence-dir upgrade-evidence
+            --config resolved-upgrade/staged-hot.json --scratch "$RUNNER_TEMP" --evidence-dir upgrade-evidence
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

@@ -29,6 +29,7 @@ from .upgrade_integrity import (
 from .upgrade_admin_admission import (
     ADMIN_ADMISSION_CASE, LEGACY_DECOMMISSION_CASE, LEGACY_MANAGEMENT_CASES, AdminAdmission, seed_integrity_source,
 )
+from .upgrade_ready_reads import first_ready_tier_reads
 from .upgrade_features import (
     TIER_BUCKET, Features, ScannerWindowUnavailable, inject_before_expansion, inject_before_upgrade, verify_recovery,
 )
@@ -349,13 +350,16 @@ def add_pool(cluster, mode, active, joining, next_allocations, volumes, parity, 
     old_processes = cluster.processes(active)
     profiles = tuple(profile for _, profile in next_allocations)
     if mode == "hot":
+        staged_config = os.environ.get("RUSTFS_UPGRADE_FIXTURE_HOT_CONFIG") == "staged"
+
         def prepare_joiners():
-            cluster.stage(joining, volumes, profiles[0].stripe_width, parity)
+            cluster.stage(active + joining if staged_config else joining, volumes, profiles[0].stripe_width, parity)
             cluster.start_new(joining)
 
         anchor = "before/000"
         with pool.live_io(cluster, active, anchor, ledger.plain[pool.BUCKET][anchor].sha256, label) as traffic:
-            receipt = pool.hot_apply(cluster, active[0], "expand", volumes, prepare_joiners, traffic, label)
+            candidate = None if staged_config else volumes
+            receipt = pool.hot_apply(cluster, active[0], "expand", candidate, prepare_joiners, traffic, label)
         pool.require(
             (receipt["previousPoolCount"], receipt["newPoolCount"]) == (len(profiles) - 1, len(profiles)),
             "Hot reload returned an unexpected pool count",
@@ -934,12 +938,27 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         phases["current"] = "full-restart"
         cluster.stop(active)
         cluster.start(active)
+        if features.tier:
+            first_ready_tier_reads(cluster, active, ledger, "tier-first-ready", phases, plan.timeout)
         cluster.wait_ready(active)
         verify_binaries(cluster, active_digests, "full-restart")
         ledger.record_checkpoint(cluster, active, "full-restart", phases)
         if admission is not None:
             admission.record_phase(phases, "admin-restart-identities", admission.verify_after_restart)
         features.checkpoint(cluster, active, ledger, "full-restart", plan.timeout)
+        if features.tier and ledger.versions.get(TIER_BUCKET):
+            slow = active[1]
+            cluster.stop(active)
+            pool.run("docker", "update", "--cpu-period", "100000", "--cpu-quota", "33000", cluster.name(slow))
+            try:
+                cluster.start((slow,) + tuple(node for node in active if node != slow))
+                first_ready_tier_reads(cluster, active, ledger, "tier-staggered-first-ready", phases, plan.timeout)
+            finally:
+                pool.run("docker", "update", "--cpu-quota", "-1", cluster.name(slow))
+            cluster.wait_ready(active)
+            verify_binaries(cluster, active_digests, "tier-staggered")
+            ledger.record_checkpoint(cluster, active, "tier-staggered", phases)
+            features.checkpoint(cluster, active, ledger, "tier-staggered", plan.timeout)
         final_formats, final_locations = placements(cluster, allocations, stable_keys, "full-restart")
         pool.require(final_formats == formats, "Restart changed persisted disk or pool identity")
         if rebalance == "none":
