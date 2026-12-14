@@ -1176,8 +1176,36 @@ def case_s3c_1425(ctx: S3CompatContext) -> dict[str, Any]:
         _cleanup_bucket(client, bucket)
 
 
+def _list_v2_delimited(
+    client: SigV4Client, bucket: str, expected_prefixes: list[str], *, start_after: str | None = None,
+) -> int:
+    query = {"list-type": "2", "prefix": "p/", "delimiter": "/", "max-keys": "2"}
+    if start_after is not None:
+        query["start-after"] = start_after
+    prefixes = []
+    tokens: set[str] = set()
+    for page in range(1, 65):
+        resp = client.request("GET", f"/{bucket}", query=query)
+        require_status(resp, 200, f"ListObjectsV2 page {page}")
+        root = resp.xml()
+        if xml_find_all(root, "Contents"):
+            raise CaseFailed(f"ListObjectsV2 returned unexpected Contents on page {page}")
+        prefixes.extend(xml_find_text(item, "Prefix") for item in xml_find_all(root, "CommonPrefixes"))
+        token = xml_find_text(root, "NextContinuationToken")
+        if xml_find_text(root, "IsTruncated") == "false":
+            if token or prefixes != expected_prefixes:
+                raise CaseFailed(f"ListObjectsV2 expected {expected_prefixes} and no final token, got {prefixes}")
+            return page
+        if xml_find_text(root, "IsTruncated") != "true" or not token or token in tokens:
+            raise CaseFailed(f"ListObjectsV2 page {page} did not advance its continuation token")
+        tokens.add(token)
+        query.pop("start-after", None)
+        query["continuation-token"] = token
+    raise CaseFailed("ListObjectsV2 exceeded 64 pages without completing")
+
+
 def case_s3c_1426(ctx: S3CompatContext) -> dict[str, Any]:
-    """ListObjects V1 with delimiter advances past thousands of delete markers without re-wrapping NextMarker (rustfs/rustfs#10053)."""
+    """ListObjects V1 and V2 paginate past delete markers and V2 StartAfter treats a V1 cursor as a literal key."""
     client = ctx.client
     bucket = unique_bucket("s3c1426")
     _create_bucket(client, bucket)
@@ -1192,6 +1220,7 @@ def case_s3c_1426(ctx: S3CompatContext) -> dict[str, Any]:
         _delete_objects_batch(client, bucket, [(k, None) for k in dm_keys])
 
         marker: str | None = None
+        scan_marker: str | None = None
         seen_markers: set[str] = set()
         common_prefixes: list[str] = []
         contents_keys: list[str] = []
@@ -1223,6 +1252,8 @@ def case_s3c_1426(ctx: S3CompatContext) -> dict[str, Any]:
                 max_marker_len = max(max_marker_len, len(next_marker))
                 _validate_v1_next_marker(next_marker, marker, seen_markers, page_idx)
                 seen_markers.add(next_marker)
+                if scan_marker is None and "[rustfs_cache:v2,scan:1,payload:" in next_marker:
+                    scan_marker = next_marker
 
             if not is_truncated:
                 break
@@ -1241,10 +1272,31 @@ def case_s3c_1426(ctx: S3CompatContext) -> dict[str, Any]:
             raise CaseFailed(
                 f"ListObjects V1 CommonPrefixes mismatch: expected {expected_prefixes}, got {common_prefixes}"
             )
+        v2_pages = _list_v2_delimited(client, bucket, expected_prefixes)
+        marker_source = "issued"
+        if scan_marker is None:
+            # A server that finishes V1 without a RustFS scan marker can still test the same literal key.
+            marker_source = "fixture"
+            payload = {
+                "version": 1, "bucket": bucket, "prefix": "p/", "delimiter": "/",
+                "after": "p/C/0099", "pending_prefix": "p/C/", "fallback": "p/A/",
+            }
+            encoded = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+            scan_marker = f"p/A/[rustfs_cache:v2,scan:1,payload:{encoded}]"
+
+        # A prefix between the literal cursor and its embedded scan cut must still be listed.
+        control = "p/B/"
+        if not scan_marker < control:
+            raise CaseFailed(f"V1 scan marker no longer precedes control prefix {control}")
+        _put_objects_batch(client, bucket, [(control + "after-cursor", b"live")])
+        literal_pages = _list_v2_delimited(client, bucket, [control, "p/C/", "p/G/"], start_after=scan_marker)
         return {
             "bucket": bucket,
             "delete_markers": delete_marker_count,
             "pages": pages,
+            "v2_pages": v2_pages,
+            "v2_literal_cursor_pages": literal_pages,
+            "v2_literal_cursor_source": marker_source,
             "max_marker_len": max_marker_len,
             "common_prefixes": common_prefixes,
         }

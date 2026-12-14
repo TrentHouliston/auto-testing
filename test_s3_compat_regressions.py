@@ -521,6 +521,18 @@ def _make_handler(state: _MockS3State):
                             )
                             self._send(200, xml.encode(), {"Content-Type": "application/xml"})
                             return
+                        if not marker and state.defect in ("v1_issued_scan_marker", "v2_decodes_literal_cursor"):
+                            payload = base64.urlsafe_b64encode(json.dumps({
+                                "version": 1, "bucket": bucket, "prefix": "p/", "delimiter": "/",
+                                "after": "p/C/0099", "pending_prefix": "p/C/", "fallback": "p/A/",
+                            }).encode()).decode().rstrip("=")
+                            xml = (
+                                "<ListBucketResult><IsTruncated>true</IsTruncated>"
+                                f"<NextMarker>p/A/[rustfs_cache:v2,scan:1,payload:{payload}]</NextMarker>"
+                                "<CommonPrefixes><Prefix>p/A/</Prefix></CommonPrefixes></ListBucketResult>"
+                            )
+                            self._send(200, xml.encode(), {"Content-Type": "application/xml"})
+                            return
                     token = q.get("continuation-token") if is_v2 else None
 
                     keys = sorted(
@@ -550,6 +562,12 @@ def _make_handler(state: _MockS3State):
                                 cursor = token
                         else:
                             cursor = start_after or None
+                            if state.defect in ("v2_decodes_literal_cursor", "v2_decodes_literal_fixture"):
+                                _, tag, encoded = start_after.partition("[rustfs_cache:v2,scan:1,payload:")
+                                if tag:
+                                    encoded = encoded.removesuffix("]")
+                                    payload = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+                                    cursor = payload["after"]
                         if cursor is not None and state.defect != "start_after_before_fold":
                             ordered = [(name, kind) for name, kind in ordered if name > cursor]
                     else:
@@ -779,6 +797,20 @@ class S3CompatRegressionsTest(unittest.TestCase):
         self.assertEqual(detail["common_prefixes"], ["p/A/", "p/C/", "p/G/"])
         self.assertEqual(detail["delete_markers"], 2000)
         self.assertEqual(detail["pages"], 1)
+        self.assertEqual(detail["v2_pages"], 2)
+        self.assertEqual(detail["v2_literal_cursor_pages"], 2)
+        self.assertEqual(detail["v2_literal_cursor_source"], "fixture")
+        with self.assertRaisesRegex(CaseFailed, r"ListObjectsV2 expected \['p/B/'"):
+            self._run_with_stub("S3C-1426", defect="v2_decodes_literal_fixture")
+
+    def test_s3c_1426_checks_v2_resume_and_literal_v1_cursor(self):
+        detail = self._run_with_stub("S3C-1426", defect="v1_issued_scan_marker")
+        self.assertEqual(detail["v2_literal_cursor_pages"], 2)
+        self.assertEqual(detail["v2_literal_cursor_source"], "issued")
+        with self.assertRaisesRegex(CaseFailed, r"ListObjectsV2 expected \['p/B/'"):
+            self._run_with_stub("S3C-1426", defect="v2_decodes_literal_cursor")
+        with self.assertRaisesRegex(CaseFailed, "did not advance its continuation token"):
+            self._run_with_stub("S3C-1426", defect="zero_byte_prefix_loop")
 
     def test_s3c_1426_fails_on_rewrapped_cache_marker_and_loop(self):
         with self.assertRaises(CaseFailed) as rewrap_ctx:
