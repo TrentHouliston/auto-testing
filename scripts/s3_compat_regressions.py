@@ -230,7 +230,11 @@ def case_s3c_1409(ctx: S3CompatContext) -> dict[str, Any]:
         presigned_target = client.presign_path(
             "PUT",
             f"/{bucket}/hoisted.txt",
-            query=[("x-amz-meta-owner", "alice"), ("x-amz-meta-trace-id", "req-9142")],
+            query=[
+                ("x-amz-meta-owner", "alice"),
+                ("x-amz-meta-trace-id", "req-9142"),
+                ("x-amz-website-redirect-location", "/new-page"),
+            ],
         )
         put_resp = client.raw_request_path("PUT", presigned_target, body=payload)
         require_status(put_resp, 200, "presigned PUT with hoisted metadata query")
@@ -246,6 +250,11 @@ def case_s3c_1409(ctx: S3CompatContext) -> dict[str, Any]:
         require_status(get_resp, 200, "GET hoisted object")
         if get_resp.body != payload:
             raise CaseFailed("GET body mismatch after presigned PUT")
+        for method, response in (("HEAD", head_resp), ("GET", get_resp)):
+            if response.header("x-amz-website-redirect-location") != "/new-page":
+                raise CaseFailed(f"{method} lost the website redirect metadata")
+            if response.header("location") is not None:
+                raise CaseFailed(f"{method} returned a website redirect on the S3 endpoint")
         return {"bucket": bucket, "owner": head_resp.header("x-amz-meta-owner")}
     finally:
         _cleanup_bucket(client, bucket)
