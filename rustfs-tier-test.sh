@@ -3430,9 +3430,37 @@ test_aud102() {
   assert_aws_ok || return 1
   aws_run s3api get-object --bucket aud102-b1 --key f1 ${TEST_TMP}/tier-dl1
   assert_aws_ok || return 1
-  wait_audit 2 "aud102-b1" || return 1
-  audit_grep "aud102-b1" | grep -qiE 'api|bucket|object|status|request_id|remote_host|time_to_response' \
-    || { echo "audit entry missing required fields: $(audit_grep 'aud102-b1')"; return 1; }
+  aws_run s3api get-object --bucket aud102-b1 --key f1 --range bytes=0-1 "${TEST_TMP}/tier-range"
+  assert_aws_ok || return 1
+  [ "$(wc -c < "${TEST_TMP}/tier-range")" -eq 2 ] || { echo "expected a two-byte range"; return 1; }
+  aws_run s3api head-object --bucket aud102-b1 --key f1 --if-none-match '*'
+  assert_aws_fails || return 1
+  aws_run s3api head-object --bucket aud102-b1 --key f1 --if-match '"stale"'
+  assert_aws_fails || return 1
+  aws_run s3api head-object --bucket aud102-b1 --key f1 --range bytes=65536-
+  assert_aws_fails || return 1
+  aws_run s3api get-object-attributes --bucket aud102-b1 --key missing --object-attributes ObjectSize
+  assert_aws_fails || return 1
+
+  local waited=0 outcomes='
+    [.[] | (.Records // [.])[] | select(.api.bucket == "aud102-b1" and (.api.object == "f1" or .api.object == "missing"))] |
+    (map(.requestID | select(type == "string" and length > 0)) | unique | length == 7) and
+    (map([.api.name, .api.object, .api.status_code]) | sort == ([
+      ["s3:PutObject","f1",200], ["s3:GetObject","f1",200], ["s3:GetObject","f1",206],
+      ["s3:HeadObject","f1",304], ["s3:HeadObject","f1",412], ["s3:HeadObject","f1",416],
+      ["s3:GetObjectAttributes","missing",404]
+    ] | sort))'
+  until jq -es "${outcomes}" "${AUDIT_EVENTS}" >/dev/null 2>&1; do
+    if [ "${waited}" -ge 30 ]; then
+      echo "audit entries for aud102-b1 lack distinct request IDs or have unexpected read outcomes"
+      return 1
+    fi
+    sleep 1
+    waited=$((waited+1))
+  done
+  # Catch a duplicate delivered just after the last expected operation.
+  sleep 1
+  jq -es "${outcomes}" "${AUDIT_EVENTS}" >/dev/null || { echo "audit outcomes changed after settling"; return 1; }
   rm_bucket aud102-b1
 }
 
