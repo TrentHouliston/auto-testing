@@ -285,13 +285,16 @@ def verify_current(s3, bucket, records, *, read=True, optional=None, failures=No
     possible = records | (optional or {})
     selected = possible
     with record_integrity_failure(failures, "current-inventory", bucket):
-        observed = [
-            (row["Key"], row["Size"])
-            for page in list_pages(s3, "list_objects_v2", bucket, len(possible))
-            for row in page.get("Contents", [])
-        ]
+        pages = list(list_pages(s3, "list_objects_v2", bucket, len(possible)))
+        observed = [(row["Key"], row["Size"]) for page in pages for row in page.get("Contents", [])]
         selected = records | {key: optional[key] for key, _ in observed if optional and key in optional}
-        require(observed == sorted((key, data.size) for key, data in selected.items()), f"{bucket}: current listing differs")
+        expected = sorted((key, data.size) for key, data in selected.items())
+        if observed != expected:
+            missing = list((Counter(expected) - Counter(observed)).elements())
+            unexpected = list((Counter(observed) - Counter(expected)).elements())
+            request_ids = [page.get("ResponseMetadata", {}).get("RequestId") for page in pages]
+            require(False, f"{bucket}: current listing differs; missing={missing!r}; unexpected={unexpected!r}; "
+                           f"matches_after_sorting={sorted(observed) == expected}; request_ids={request_ids!r}")
     if not read:
         return len(selected)
     verified = 0
