@@ -26,6 +26,17 @@ port that does not conflict with the local package server or another service.
 All top-level suite entrypoints are directly executable; `bash <script>` also
 works when a local checkout or transport drops executable modes.
 
+## Windows E2E receipt paths
+
+Run the standalone `windows.e2e-receipt` case from a clean drive-letter RustFS checkout on native Windows. Use Python 3.12, PowerShell and a private Cargo target directory. Keep auto-testing outside the checkout. The runner builds the Rust test harness and passes it the Python wrapper's real run receipt.
+
+```powershell
+python scripts/e2e_binary.py build --features e2e-test-hooks
+python ..\auto-testing\scripts\windows_e2e_receipt.py
+```
+
+Ordinary, extended-length, case-varied and junction paths must resolve to the issued workspace and binary. Missing receipts, relative paths, other files or workspaces, and changed metadata must fail for the expected reason. Add `--unc` to require ordinary and extended-length UNC checks on the local administrative share. The extra checks fail if the share is unavailable.
+
 ## Performance benchmark lifecycle
 
 `rustfs_performance_testing.sh` needs Warp, GNU `timeout`, Python 3 and boto3
