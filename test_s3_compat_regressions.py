@@ -203,7 +203,7 @@ def _make_handler(state: _MockS3State):
                         meta[k.lower()] = v
                 if state.defect != "drop_hoisted_meta":
                     for k, v in q.items():
-                        if k.lower().startswith("x-amz-meta-"):
+                        if k.lower().startswith("x-amz-meta-") or k.lower() == "x-amz-website-redirect-location":
                             meta[k.lower()] = v
 
                 tagging = self.headers.get("x-amz-tagging", "")
@@ -653,6 +653,10 @@ def _make_handler(state: _MockS3State):
                     return
                 hdrs = {"ETag": rec["etag"]}
                 hdrs.update(rec["meta"])
+                if state.defect == "drop_get_website_redirect":
+                    hdrs.pop("x-amz-website-redirect-location", None)
+                if state.defect == "get_website_location":
+                    hdrs["Location"] = "/new-page"
                 hdrs.update(self._cors_headers(bucket))
                 if rec["expires"] and state.defect != "missing_expires":
                     hdrs["Expires"] = rec["expires"]
@@ -832,6 +836,8 @@ class S3CompatRegressionsTest(unittest.TestCase):
     def test_mutations_fail_every_oracle(self):
         mutations = [
             ("S3C-1409", "drop_hoisted_meta"),
+            ("S3C-1409", "drop_get_website_redirect"),
+            ("S3C-1409", "get_website_location"),
             ("S3C-1410", "empty_mpu_version_etag"),
             ("S3C-1411", "leading_slash_invalid_arg"),
             ("S3C-1412", "bad_sha256_returns_500"),
