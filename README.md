@@ -26,6 +26,26 @@ port that does not conflict with the local package server or another service.
 All top-level suite entrypoints are directly executable; `bash <script>` also
 works when a local checkout or transport drops executable modes.
 
+## Native Windows E2E regressions
+
+Run from the RustFS checkout root on x86_64 Windows with Python 3.11+, the native Rust build prerequisites and cargo-nextest. Use a private Cargo target and a fresh output path under an existing directory outside the checkout.
+
+```powershell
+$env:CARGO_TARGET_DIR = 'D:\build\rustfs'
+python ..\auto-testing\scripts\windows_native_e2e.py --output D:\evidence\run1 cas proxy versioning
+```
+
+Select any combination of `cas`, `proxy`, `disks`, `quorum`, `handoff`, `parity`, `upgrade`, `multipart`, `audit`, `topology`, `scanner` and `versioning`, or use `all`. The runner groups exact test names by their original nextest profile. The disk rebuild runs in both `e2e-full` and `e2e-nightly`. The two startup CAS cases and the endpoint rewrite check run in `ci`.
+
+- `cas` requires a clean Git checkout before and after the hooks build.
+- `disks` requires an elevated Windows shell, the PowerShell Storage module, DiskPart and an NTFS volume for private VHDX mount points. After a forced interruption, check the status of the fixture’s temporary images and mounts before reusing the host.
+- `topology` needs `RUSTFS_E2E_POOL_ROOTS` with four existing absolute directories on distinct volumes, separated by semicolons.
+- `upgrade` needs `RUSTFS_UPGRADE_SOURCE_BINARY` for 1.0.1. `parity` needs `RUSTFS_PERSISTENCE_REFERENCE_BINARY` for 1.0.5 and a checkout with Windows clock support. Both paths must be absolute. The runner checks the extracted Windows executables against the SHA-256 pins in the script before building and before and after each affected profile.
+
+The RustFS build wrapper verifies the hooks binary. The Windows launcher and Rust fixtures own all test processes and data. The runner does not provision hosts or clean up mounts itself. Each profile runs serially with zero retries. Check `summary.json`, `identity.json` and the per-profile logs and JUnit reports. A blocked group, nonzero exit, stale report or mismatch in the executed tests fails the run even if a later profile passes. Treat raw logs as private.
+
+Run `python -B -m unittest test_windows_native_e2e.py` from auto-testing to check the runner against simulated wrapper reports on any host.
+
 ## Performance benchmark lifecycle
 
 `rustfs_performance_testing.sh` needs Warp, GNU `timeout`, Python 3 and boto3
