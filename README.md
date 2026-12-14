@@ -115,6 +115,8 @@ uninterrupted availability between samples and rollback need dedicated runs.
 
 Use the [upgrade and expansion matrix](docs/upgrade-expansion-validation.md) to run a version pair through hot and cold pool expansion, with and without Rebalance, on auto-testing and a separate Aliyun ECS host.
 
+For the 1.0.7 mixed-width restart regression, mount ten independent writable test filesystems at `MOUNTS/pool-a/disk{1..4}` and `MOUNTS/pool-b/disk{1..6}`. Run `python3 -m scripts.upgrade_mixed_width_restart --source-bin /path/to/1.0.7/rustfs --candidate-bin /path/to/candidate/rustfs --mount-root MOUNTS --artifacts NEW_DIR`. The probe uses a new temporary directory on each drive. It checks both pools' object bytes and metadata after restart, and checks that the candidate refuses a fresh mixed-width cluster and a cluster with missing identity records.
+
 ## UploadPart client-read timeout
 
 Run the `upload-part-client-read-timeout` case with `python3 scripts/s3_upload_part_timeout.py --rustfs-bin /absolute/path/to/rustfs` with Python 3 and `boto3>=1.36,<2`. The runner starts one RustFS process on loopback with a temporary volume and a two-second request-body idle timeout. A signed UploadPart sends a prefix and keeps the connection open until the server answers HTTP 400 with S3 code `RequestTimeout`. A complete HTTP request carrying fewer S3 bytes than declared must return HTTP 400 with `IncompleteBody`. ListParts checks that the timeout left the slot empty and the short overwrite preserved the retry's ETag and size. Completing the upload and reading the object verifies the retry bytes.
