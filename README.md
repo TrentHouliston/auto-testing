@@ -1,6 +1,10 @@
 # auto-testing
 Auto testing scripts
 
+## Windows E2E node stop
+
+From a RustFS checkout with the Windows Job runner and private-console stop helper, run `python ..\auto-testing\scripts\windows_e2e_node_stop.py` with Python 3.12 on native Windows. This case starts the RustFS helper with `--run` in a new process group. Only a confirmed node in a private console may receive Ctrl+C. An unconfirmed request and a shared console must be rejected, and the peer and independent sentinel must survive until cleanup.
+
 ## Portable execution environments
 
 The suite defaults and CI topology remain unchanged. Local fleets can run the
