@@ -494,18 +494,46 @@ test_s3c305
 ''')
         self.assertNotEqual(s3c305_accept.returncode, 0)
 
-        # S3C-803: fails when PolicyStatus.IsPublic stays false after public policy
-        s3c803_false = run_bash('''
+        # S3C-803: a missing policy and a private policy must be distinguishable.
+        policy_case = r'''
+state=missing
 aws_run() {
   AWS_CODE=0
+  AWS_OUT='{}'
   case "$2" in
-    get-bucket-policy-status) AWS_OUT='{"PolicyStatus":{"IsPublic":false}}' ;;
-    *) AWS_OUT='{}' ;;
+    put-bucket-policy)
+      if [[ "$*" == *'"Effect":"Deny"'* ]]; then state=private; else state=public; fi ;;
+    delete-bucket-policy) state=deleted ;;
+    delete-bucket) echo "cleanup $4" ;;
+    get-bucket-policy-status)
+      echo "read $state"
+      local public=false
+      if [[ $state == public ]]; then public=true; fi
+      if [[ $fault == "$state" ]]; then
+        if [[ $public == true ]]; then public=false; else public=true; fi
+      fi
+      AWS_OUT=$(printf '{"PolicyStatus":{"IsPublic":%s}}' "$public") ;;
   esac
 }
-test_s3c803
-''')
-        self.assertNotEqual(s3c803_false.returncode, 0)
+s3_signed_curl() {
+  [[ $1 == GET && $2 == '/s3c803-b1?policyStatus' ]] || return 1
+  echo "read $state" >&2
+  local code=NoSuchBucketPolicy
+  if [[ $fault == wrong-code ]]; then code=NoSuchBucket; fi
+  printf '<Error><Code>%s</Code></Error>' "$code" > "${TEST_TMP}/curl.out"
+  if [[ $fault == "$state" ]]; then printf '200'; else printf '404'; fi
+}
+test_s3c803 2>&1
+'''
+        for fault in ("none", "missing", "private", "public", "deleted", "wrong-code"):
+            with self.subTest(fault=fault):
+                result = run_bash(f"fault={fault}; " + policy_case)
+                self.assertIn("cleanup s3c803-b1", result.stdout.splitlines(), result.stdout + result.stderr)
+                if fault == "none":
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(result.stdout.splitlines()[:-1], ["read missing", "read private", "read public", "read deleted"])
+                else:
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
 
         # S3C-1001: exercises skewed --amz-date and --tamper-signature (NOT --no-sign-request)
         s3c1001_ok = run_bash('''

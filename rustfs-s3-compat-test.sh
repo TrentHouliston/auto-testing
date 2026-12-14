@@ -2845,20 +2845,40 @@ test_s3c802() {
   rm_bucket "s3c802-b1"
 }
 
-test_s3c803() {
-  new_bucket "s3c803-b1" || return 1
+test_s3c803() (
+  new_bucket "s3c803-b1" || exit 1
+  trap 'rm_bucket "s3c803-b1"' EXIT
+
+  expect_no_policy_status() {
+    local status
+    status="$(s3_signed_curl GET "/s3c803-b1?policyStatus")" || return 1
+    if [ "${status}" != 404 ] || ! grep -Fq '<Code>NoSuchBucketPolicy</Code>' "${TEST_TMP}/curl.out"; then
+      echo "expected 404 NoSuchBucketPolicy for policy status, got HTTP ${status}"
+      return 1
+    fi
+  }
+
+  expect_no_policy_status || exit 1
+  aws_run s3api put-bucket-policy --bucket "s3c803-b1" \
+    --policy '{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::s3c803-b1/*"}]}'
+  assert_aws_ok || exit 1
   aws_run s3api get-bucket-policy-status --bucket "s3c803-b1"
-  assert_aws_ok || { rm_bucket "s3c803-b1"; return 1; }
-  printf '%s' "${AWS_OUT}" | jq -e '.PolicyStatus.IsPublic == false' >/dev/null || { echo "no-policy bucket should be not public: ${AWS_OUT}"; rm_bucket "s3c803-b1"; return 1; }
+  assert_aws_ok || exit 1
+  printf '%s' "${AWS_OUT}" | jq -e '.PolicyStatus.IsPublic == false' >/dev/null \
+    || { echo "private bucket policy should report IsPublic=false: ${AWS_OUT}"; exit 1; }
+
   aws_run s3api put-bucket-policy --bucket "s3c803-b1" \
     --policy '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::s3c803-b1/*"}]}'
-  assert_aws_ok || { rm_bucket "s3c803-b1"; return 1; }
+  assert_aws_ok || exit 1
   aws_run s3api get-bucket-policy-status --bucket "s3c803-b1"
-  assert_aws_ok || { rm_bucket "s3c803-b1"; return 1; }
+  assert_aws_ok || exit 1
   printf '%s' "${AWS_OUT}" | jq -e '.PolicyStatus.IsPublic == true' >/dev/null \
-    || { echo "public bucket policy should report IsPublic=true: ${AWS_OUT}"; rm_bucket "s3c803-b1"; return 1; }
-  rm_bucket "s3c803-b1"
-}
+    || { echo "public bucket policy should report IsPublic=true: ${AWS_OUT}"; exit 1; }
+
+  aws_run s3api delete-bucket-policy --bucket "s3c803-b1"
+  assert_aws_ok || exit 1
+  expect_no_policy_status || exit 1
+)
 
 test_s3c804() {
   new_bucket "s3c804-b1" || return 1
