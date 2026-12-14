@@ -132,7 +132,7 @@ jobs:
 
       - name: Cleanup environment (before)
         timeout-minutes: 5
-        if: ${{ inputs.cleanup_before != false }}
+        if: ${{ format('{0}', inputs.cleanup_before) != 'false' }}
         run: |
           ./rustfs-fault-tolerance-test.sh --cleanup -y --log-file "${LOG_FILE}"
 
@@ -281,7 +281,7 @@ jobs:
       - name: Cleanup environment (after)
         id: environment_cleanup
         timeout-minutes: 5
-        if: ${{ always() && inputs.cleanup_after != false && steps.environment.outcome == 'success' }}
+        if: ${{ always() && format('{0}', inputs.cleanup_after) != 'false' && steps.environment.outcome == 'success' }}
         run: |
           ./rustfs-fault-tolerance-test.sh --cleanup -y --log-file "${LOG_FILE}"
 
