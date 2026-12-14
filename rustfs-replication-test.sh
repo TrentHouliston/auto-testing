@@ -1845,6 +1845,7 @@ run_all_site_tests() {
   run_test SITE-103 "ObjectConvergenceBothDirections"  test_site103
   run_test SITE-104 "BucketPolicyConvergence"          test_site104
   run_test SITE-105 "SiteStatusAndResync"              test_site105
+  run_test SITE-110 "ObjectLockBucketReplicatorRead"   test_site110
   run_test SITE-106 "SiteReplicationRemove"            test_site106
 }
 
@@ -2012,6 +2013,48 @@ test_site105() {
     && wait_for_delete_marker "${SITE2_ENDPOINT}" "delete marker after resync" site105-b1 gone.txt \
     || { rm_bucket_force main site105-b1; return 1; }
   rm_bucket_force main site105-b1
+}
+
+# SITE-110: an Object Lock bucket created on one site reaches the peer with the
+# same lock configuration, and the site-replicator account on every site may
+# read a bucket's Object Lock configuration. A MinIO peer reads it with that
+# account before it saves the bucket's replication rule and treats a refusal
+# as a bucket without Object Lock, so nothing in the bucket would replicate.
+site_replicator_reads_object_lock() {
+  local api_fn="$1" site="$2" body
+  body="$("${api_fn}" GET "/rustfs/admin/v3/info-service-account" "accessKey=site-replicator-0")"
+  [ "$(signed_code)" = "200" ] || { echo "${site}: info-service-account HTTP $(signed_code): ${body}"; return 1; }
+  jq -e '
+    (.policy | if type == "string" then fromjson else . end) as $policy
+    | [$policy.Statement[]
+        | select(.Effect == "Allow")
+        | (.Action | if type == "string" then [.] else . end)[]
+        | select(. == "s3:GetBucketObjectLockConfiguration" or . == "s3:*")]
+    | length > 0' <<<"${body}" >/dev/null 2>&1 \
+    || { echo "${site}: site-replicator-0 may not read Object Lock configuration: ${body}"; return 1; }
+}
+
+test_site110() {
+  local b="site110-lock-$$" src_cfg dst_cfg
+  aws_run s3api create-bucket --bucket "${b}" --object-lock-enabled-for-bucket
+  assert_aws_ok "create Object Lock bucket on site1" || return 1
+  aws_run s3api put-object-lock-configuration --bucket "${b}" \
+    --object-lock-configuration '{"ObjectLockEnabled":"Enabled","Rule":{"DefaultRetention":{"Mode":"GOVERNANCE","Days":1}}}'
+  assert_aws_ok "set default retention" || { rm_bucket_force main "${b}"; return 1; }
+  aws_wait_ep "${SITE2_ENDPOINT}" "Object Lock configuration on site2" --expect-true \
+    s3api get-object-lock-configuration --bucket "${b}" \
+    --query 'ObjectLockConfiguration.Rule.DefaultRetention.Days == `1`' --output text \
+    || { rm_bucket_force main "${b}"; return 1; }
+  aws_run s3api get-object-lock-configuration --bucket "${b}"
+  src_cfg="$(jq -cS '.ObjectLockConfiguration' <<<"${AWS_OUT}" 2>/dev/null)"
+  aws_run_site2 s3api get-object-lock-configuration --bucket "${b}"
+  dst_cfg="$(jq -cS '.ObjectLockConfiguration' <<<"${AWS_OUT}" 2>/dev/null)"
+  [ -n "${src_cfg}" ] && [ "${src_cfg}" = "${dst_cfg}" ] \
+    || { echo "Object Lock configuration differs: site1 ${src_cfg}, site2 ${dst_cfg}"; rm_bucket_force main "${b}"; return 1; }
+  site_replicator_reads_object_lock admin_api site1 \
+    && site_replicator_reads_object_lock site2_admin_api site2 \
+    || { rm_bucket_force main "${b}"; return 1; }
+  rm_bucket_force main "${b}"
 }
 
 test_site106() {

@@ -438,6 +438,31 @@ class InteropRegressionWiringTests(unittest.TestCase):
         bucket = source[source.index("run_all_bucket_tests() {"):source.index("\ntest_rep101() {")]
         for case in range(117, 124):
             self.assertRegex(bucket, rf"run_test REP-{case} \"\w+\" +test_rep{case}\n")
+        site = source[source.index("run_all_site_tests() {"):source.index("\ntest_site101() {")]
+        self.assertLess(site.index("run_test SITE-110"), site.index("run_test SITE-106"),
+                        "SITE-110 needs the site replication group that SITE-106 removes")
+
+    def run_replicator_check(self, body):
+        script = r'''
+source "$1/rustfs-replication-test.sh"
+api() { printf '%s' "$BODY"; }
+signed_code() { echo 200; }
+site_replicator_reads_object_lock api site2
+'''
+        return subprocess.run(["bash", "-c", script, "_", str(ROOT)], env={**os.environ, "BODY": body},
+                              capture_output=True, text=True, timeout=10)
+
+    def test_replicator_policy_must_allow_reading_object_lock_configuration(self):
+        granted = {"Version": "2012-10-17", "Statement": [
+            {"Effect": "Allow", "Action": ["s3:ListBucket", "s3:GetBucketObjectLockConfiguration"],
+             "Resource": ["arn:aws:s3:::*"]}]}
+        missing = {"Version": "2012-10-17", "Statement": [
+            {"Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": ["arn:aws:s3:::*"]},
+            {"Effect": "Deny", "Action": ["s3:GetBucketObjectLockConfiguration"], "Resource": ["arn:aws:s3:::*"]}]}
+        for policy, passes in ((granted, True), (json.dumps(granted), True), (missing, False), (json.dumps(missing), False)):
+            with self.subTest(policy=policy):
+                result = self.run_replicator_check(json.dumps({"parentUser": "root", "policy": policy}))
+                self.assertEqual(result.returncode == 0, passes, result.stdout + result.stderr)
 
 
 class ReplicationPollingTests(unittest.TestCase):
