@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
-import unittest
+import hashlib
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -8,7 +9,9 @@ import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
+import unittest
 from unittest.mock import Mock, create_autospec, patch
+from urllib.parse import parse_qsl
 
 from scripts.validation_pool.case_plan import POOL_CASE_IDS, pool_harness_scored_cases
 from scripts.validation_pool.pool_helpers import active_endpoint_indices, active_fixture_bytes, active_rebalance_fixture_bytes
@@ -347,6 +350,117 @@ class DecommissionContentionCaseTests(unittest.TestCase):
         harness.args = SimpleNamespace(diagnostic_hook=None, node_endpoint=("http://node-1",))
         with self.assertRaisesRegex(RuntimeError, "journal hook"):
             harness.case_decommission("pool.decommission")
+
+
+class DecommissionCancelMultipartTests(unittest.TestCase):
+    CASE_ID = "pool.decommission-cancel-clear-resume"
+
+    def test_cancel_restart_and_retirement_keep_the_multipart_fixture(self) -> None:
+        harness = Mock(spec=PoolHarness)
+        harness.args = SimpleNamespace(fixture_bytes=1024)
+        harness.client = Mock()
+        harness.create_bucket.return_value = "bucket"
+        harness.put_inventory.return_value = [{"key": "baseline"}]
+        harness.seed_cancel_multipart.return_value = {"key": "completed"}
+        harness.seed_and_expand.side_effect = lambda *a, **kw: PoolHarness.seed_and_expand(harness, *a, **kw)
+        harness.wait_decommission.side_effect = lambda _, pool, state, **kw: kw.get("label", state)
+        checks = []
+
+        def check(_, client, bucket, inventory, label):
+            self.assertEqual([entry["key"] for entry in inventory], ["baseline", "completed"])
+            checks.append(label)
+
+        harness.assert_inventory.side_effect = check
+        PoolHarness.case_decommission_cancel_clear_resume(harness, self.CASE_ID)
+        self.assertEqual(checks, [
+            "before-expansion", "after-expansion-pool1-node0", "after-decommission-cancel",
+            "after-canceled-restart", "after-cleared-restart", "before-resumed-retirement",
+            "after-decommission-resume",
+        ])
+        self.assertEqual(
+            [call.args for call in harness.assert_zero_decommission_failures.call_args_list],
+            [("canceled-before-restart", 0), ("canceled-after-restart", 0), ("complete", 0)],
+        )
+        self.assertIs(harness.assert_inventory.call_args.args[1], harness.retire_decommissioned_pool.return_value)
+
+    def test_failure_counts_must_be_explicit_integer_zeros(self) -> None:
+        fields = ("objectsDecommissionedFailed", "bytesDecommissionedFailed")
+        info = dict.fromkeys(fields, 0)
+        document = {"pools": [{
+            "id": 0, "cmdline": "pool-0", "poolStatus": "decommissioning",
+            "status": "canceled", "decommissionInfo": info,
+        }]}
+        PoolHarness.assert_zero_decommission_failures(document, 0)
+        for field in fields:
+            for invalid in (None, False, 0.0, 1):
+                with self.subTest(field=field, invalid=invalid), self.assertRaises(AssertionError):
+                    if invalid is None:
+                        del info[field]
+                    else:
+                        info[field] = invalid
+                    PoolHarness.assert_zero_decommission_failures(document, 0)
+            info[field] = 0
+
+    def test_cancel_manifest_matches_the_eight_uploaded_parts(self) -> None:
+        harness = PoolHarness.__new__(PoolHarness)
+        harness.save_json = Mock()
+        digest = hashlib.sha256()
+        parts = []
+
+        def upload_part(**request):
+            self.assertEqual(request["PartNumber"], len(parts) + 1)
+            self.assertEqual(len(request["Body"]), 8 * 1024**2)
+            digest.update(request["Body"])
+            etag = hashlib.sha256(request["Body"]).hexdigest()
+            parts.append({"PartNumber": request["PartNumber"], "ETag": etag})
+            return {"ETag": etag}
+
+        harness.client = SimpleNamespace(
+            create_multipart_upload=Mock(return_value={"UploadId": "upload"}),
+            upload_part=upload_part,
+            complete_multipart_upload=Mock(return_value={"ETag": '"complete-8"'}),
+        )
+        item = harness.seed_cancel_multipart(self.CASE_ID, "bucket")
+        created = harness.client.create_multipart_upload.call_args.kwargs
+        self.assertEqual(created["ContentType"], "text/plain")
+        self.assertEqual(item["contentType"], created["ContentType"])
+        self.assertEqual(len(item["tags"]), 5)
+        self.assertEqual(item["tags"], dict(parse_qsl(created["Tagging"])))
+        self.assertEqual(len(parts), 8)
+        self.assertEqual(len({part["ETag"] for part in parts}), 8)
+        self.assertEqual(harness.client.complete_multipart_upload.call_args.kwargs["MultipartUpload"]["Parts"], parts)
+        self.assertEqual(item["size"], 64 * 1024**2)
+        self.assertEqual(item["sha256"], digest.hexdigest())
+
+    def test_cancel_inventory_rejects_data_metadata_and_upload_drift(self) -> None:
+        harness = PoolHarness.__new__(PoolHarness)
+        harness.args = SimpleNamespace(workers=1, timeout=5, active_timeout=5)
+        harness.save_json = Mock()
+        item = {
+            "key": "log", "size": 3, "sha256": hashlib.sha256(b"log").hexdigest(),
+            "etag": "completed-8", "metadata": {}, "contentType": "text/plain", "tags": {"type": "log"},
+        }
+        client = Mock()
+        objects = Mock()
+        objects.paginate.return_value = [{"Contents": [{"Key": "log"}]}]
+        uploads = Mock()
+        client.get_paginator.side_effect = {"list_objects_v2": objects, "list_multipart_uploads": uploads}.__getitem__
+
+        def check(fault=None):
+            client.get_object.return_value = {
+                "Body": BytesIO(b"bad" if fault == "body" else b"log"), "ETag": '"completed-8"',
+                "ContentType": "image/jpeg" if fault == "type" else "text/plain",
+            }
+            tags = [{"Key": "type", "Value": "changed" if fault == "tags" else "log"}]
+            client.get_object_tagging.return_value = {"TagSet": tags}
+            pending = [{"Key": "log", "UploadId": "stale"}] if fault == "upload" else []
+            uploads.paginate.return_value = [{"IsTruncated": False, "Uploads": pending}]
+            harness.assert_inventory(self.CASE_ID, client, "bucket", [item], "after-restart")
+
+        check()
+        for fault in ("body", "type", "tags", "upload"):
+            with self.subTest(fault=fault), self.assertRaises(AssertionError):
+                check(fault)
 
 
 class RebalanceWindowTests(unittest.TestCase):
