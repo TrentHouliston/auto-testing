@@ -148,7 +148,7 @@ done
   echo "VMSS returned duplicate private IPs" >&2
   exit 1
 }
-inventory_json="$(sudo -n ansible-inventory -i /etc/ansible/hosts --list --json)"
+inventory_json="$(sudo -n ansible-inventory -i /etc/ansible/hosts --list)"
 inventory_count="$(python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("testing", {}).get("hosts", [])))' <<< "$inventory_json")"
 [[ "$inventory_count" == "$capacity" ]] || {
   echo "Ansible inventory does not contain exactly ${capacity} PF nodes" >&2
