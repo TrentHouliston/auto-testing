@@ -407,6 +407,7 @@ step3_install() {
   local script
   script="$(
     printf 'PACKAGE_SHA256=%q\n' "${PACKAGE_SHA256}"
+    printf 'DRIVES_PER_NODE=%q\n' "${DRIVES_PER_NODE}"
     cat <<'EOF'
 set -euo pipefail
 SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo -n"
