@@ -29,7 +29,7 @@ from scripts.validation_pool.upgrade_features import Features, REPL_BUCKET, TIER
 from scripts.validation_pool.upgrade_integrity import (
     Ledger, METADATA, MPU_ABORT_KEY, MPU_KEY, NIL_UUID, Object, PendingUpload, TAGS, VERSIONED, Version,
     create_fixture_bucket, delete_noncurrent_version, delete_with_marker, local_object_reads, overwrite_version,
-    verify_object, verify_versions, wait_fixture_write_quorum,
+    verify_current, verify_object, verify_versions, wait_fixture_write_quorum,
 )
 from scripts.validation_pool.upgrade_tier_capture import client_state, issue_tier_add
 from scripts.validation_pool.upgrade_tier_transactions import (
@@ -438,6 +438,22 @@ class IntegrityTests(unittest.TestCase):
             "ContentLength": len(self.data), "Metadata": METADATA, "ContentType": "application/octet-stream",
         }
         self.s3.get_object_tagging.return_value = {"TagSet": TAGS}
+
+    def test_listing_evidence_preserves_order_and_first_failure(self):
+        paginator = self.s3.get_paginator.return_value
+        paginator.paginate.return_value = iter([
+            {"Contents": [{"Key": "z", "Size": self.item.size}], "IsTruncated": True,
+             "NextContinuationToken": "opaque", "ResponseMetadata": {"RequestId": "page-1"}},
+            {"Contents": [{"Key": "a", "Size": self.item.size}], "IsTruncated": False},
+        ])
+        failures = []
+        verify_current(self.s3, "bucket", {"a": self.item, "z": self.item}, read=False, failures=failures)
+        self.assertEqual(failures[0]["check"], "current-inventory")
+        listing = failures[0]["listing"]
+        self.assertTrue(listing["outOfOrder"])
+        self.assertEqual(listing["observed"][0][0], "z")
+        self.assertEqual(listing["pages"][0]["requestId"], "page-1")
+        self.assertEqual(listing["pages"][0]["cursorDigests"], [hashlib.sha256(b"opaque").hexdigest()])
 
     def test_explicit_version_checked_by_full_and_range_get(self):
         self.s3.get_object.side_effect = [

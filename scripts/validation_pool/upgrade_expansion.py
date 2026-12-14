@@ -313,6 +313,43 @@ def verify_rebalance_idle(cluster, nodes, label):
     )
 
 
+def wait_for_rolling_readmission(cluster, survivors, drive_count, label, timeout):
+    """Require each survivor to see the restarted fleet, including legacy observers."""
+    observations = {}
+
+    def confirmed():
+        for node in survivors:
+            ready, body = cluster.request(cluster.endpoint(node), "GET", "/health/ready")
+            try:
+                doc = json.loads(body)
+            except (TypeError, ValueError):
+                doc = {}
+            storage = doc.get("details", {}).get("storage", {}) if isinstance(doc, dict) else {}
+            unavailable = storage.get("unavailableDrives")
+            missing = storage.get("missingDrives")
+            if isinstance(unavailable, list) and isinstance(missing, list):
+                observations[node] = {"ready": ready, "unavailable": unavailable, "missing": missing}
+                continue
+            code, report = cluster.admin(node, "GET", "/storageinfo")
+            payload = report.get("info", report) if isinstance(report, dict) else {}
+            disks = payload.get("disks", []) if isinstance(payload, dict) else []
+            visible = {disk.get("endpoint") for disk in disks if isinstance(disk, dict)
+                       and disk.get("endpoint") and str(disk.get("runtimeState") or disk.get("state")).lower() in {"ok", "online"}}
+            observations[node] = {"ready": ready, "storageStatus": code, "onlineDrives": len(visible)}
+        return all(
+            item["ready"] == 200 and (
+                not item["unavailable"] and not item["missing"] if "unavailable" in item
+                else item["storageStatus"] == 200 and item["onlineDrives"] == drive_count
+            )
+            for item in observations.values()
+        ) and len(observations) == len(survivors)
+
+    try:
+        pool.wait_for(f"{label} survivor disk re-admission", confirmed, timeout=timeout)
+    finally:
+        pool.write_json(cluster.evidence / f"{label}-readmission.json", observations)
+
+
 def rolling_delete(cluster, node, key, *, mixed):
     with cluster.s3(node) as s3:
         try:
@@ -807,6 +844,18 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
                 active_digests.update(dict.fromkeys(group, target_digest))
                 verify_binaries(cluster, active_digests, label)
                 null_tag_alias_nodes.difference_update(group)
+                if upgrade == "rolling":
+                    prefix = f"{label}-first-ready"
+                    try:
+                        ledger.checkpoint(cluster, existing, prefix, null_tag_alias_nodes=null_tag_alias_nodes)
+                    except Exception as error:
+                        phases[prefix] = {"pass": False, "error": str(error)}
+                    else:
+                        phases[prefix] = {"pass": True}
+                    wait_for_rolling_readmission(
+                        cluster, survivors, sum(spec.nodes * spec.drives for _, spec in source_allocations),
+                        label, plan.timeout,
+                    )
                 ledger.checkpoint(cluster, existing, label, null_tag_alias_nodes=null_tag_alias_nodes)
         if delete_keys:
             retried = [rolling_delete(cluster, existing[-1], key, mixed=False) for key in rejected_deletes]

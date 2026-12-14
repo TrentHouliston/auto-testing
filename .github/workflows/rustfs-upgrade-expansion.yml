@@ -86,6 +86,15 @@ jobs:
           "$RUNNER_TEMP/upgrade-resolver/bin/python" -B -m scripts.resolve_upgrade_expansion \
             --from-version="$FROM_VERSION" --to-version="$TO_VERSION" --coverage="$COVERAGE" \
             --fixture-runtime="$FIXTURE_RUNTIME" --output-dir resolved-upgrade "${cases[@]}"
+      - name: Resolve the real intermediate release for the quota migration fixture
+        if: inputs.coverage == 'full' && !inputs.case_name && inputs.from_version == '1.0.0-beta.11'
+        env:
+          GH_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN || github.token }}
+          FIXTURE_RUNTIME: ${{ inputs.fixture_runtime }}
+        run: |
+          "$RUNNER_TEMP/upgrade-resolver/bin/python" -B -m scripts.resolve_upgrade_expansion \
+            --from-version=1.0.0-beta.11 --to-version=1.0.7 --case upgrade-only \
+            --fixture-runtime="$FIXTURE_RUNTIME" --output-dir resolved-upgrade/intermediate
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: resolved-upgrade
@@ -115,4 +124,45 @@ jobs:
         with:
           name: upgrade-auto-testing
           path: upgrade-evidence
+          if-no-files-found: error
+
+  legacy-quota:
+    if: inputs.coverage == 'full' && !inputs.case_name && inputs.from_version == '1.0.0-beta.11'
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        path: [direct, staged]
+        order: [write-first, stats-first]
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: resolved-upgrade
+          path: resolved-upgrade
+      - name: Verify scanner-independent quota admission on an independent legacy cluster
+        env:
+          UPGRADE_PATH: ${{ matrix.path }}
+          REQUEST_ORDER: ${{ matrix.order }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/upgrade-quota"
+          "$RUNNER_TEMP/upgrade-quota/bin/pip" install boto3==1.40.72
+          options=()
+          if [[ "$UPGRADE_PATH" == staged ]]; then
+            options+=(--intermediate-plan resolved-upgrade/intermediate/plan.json)
+          fi
+          if [[ "$REQUEST_ORDER" == stats-first ]]; then
+            options+=(--stats-first)
+          fi
+          "$RUNNER_TEMP/upgrade-quota/bin/python" -B -m scripts.validation_pool.upgrade_scanner_legacy_quota \
+            --config resolved-upgrade/plan.json --scratch "$RUNNER_TEMP" --evidence-dir quota-evidence "${options[@]}"
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: quota-evidence-${{ matrix.path }}-${{ matrix.order }}
+          path: quota-evidence
           if-no-files-found: error
