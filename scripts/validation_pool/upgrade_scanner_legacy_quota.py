@@ -66,7 +66,7 @@ def observe_ready(cluster, nodes, usage, roots):
     return None
 
 
-def run_case(plan, source, target, digests, image, evidence, scratch, results):
+def run_case(plan, source, target, digests, image, evidence, scratch, results, *, intermediate=None):
     allocation = plan.scenario.pool_allocations()[:1]
     start, profile = allocation[0]
     nodes = tuple(range(start, start + profile.nodes))
@@ -111,6 +111,27 @@ def run_case(plan, source, target, digests, image, evidence, scratch, results):
 
         pool.wait_for("beta.11 usage baseline and old on-disk usage", legacy_ready, timeout=130, poll_interval=2)
 
+        if intermediate is not None:
+            cluster.replace_binary(nodes, intermediate, "intermediate-start")
+            cluster.wait_ready(nodes)
+            verify_binaries(cluster, dict.fromkeys(nodes, digests["intermediate"]), "intermediate")
+            ledger.checkpoint(cluster, nodes, "intermediate")
+
+            def stalled_bootstrap():
+                files = media_files(roots)
+                results["intermediateMedia"] = files
+                if files[".usage.json"] <= len(roots) // 2 or files[".usage.v2.json"] <= len(roots) // 2:
+                    return False
+                message = "scanner usage bootstrap conflicts with persisted usage state at buckets/.usage.json"
+                for log in cluster.node_logs(nodes).values():
+                    if message in log:
+                        results["intermediateBootstrapConflict"] = message
+                        return True
+                return False
+
+            pool.wait_for("intermediate release leaves both usage generations and a bootstrap conflict",
+                          stalled_bootstrap, timeout=80, poll_interval=2)
+
         cluster.server_env["RUSTFS_SCANNER_ENABLED"] = "false"
         cluster.replace_binary(nodes, target, "upgraded-before-v2")
         cluster.wait_ready(nodes)
@@ -137,7 +158,8 @@ def run_case(plan, source, target, digests, image, evidence, scratch, results):
         pre = results["preV2"]
         results["pass"] = (
             pre["baselineRetained"]
-            and pre["media"][".usage.v2.json"] == 0
+            and (pre["media"][".usage.v2.json"] == 0 if intermediate is None
+                 else bool(results.get("intermediateBootstrapConflict")))
             and pre["underLimit"]["status"] == 200
             and pre["overLimit"].get("code") == "InvalidRequest"
             and "quota exceeded" in pre["overLimit"].get("message", "").lower()
@@ -148,9 +170,11 @@ def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--evidence-dir", type=Path, required=True)
+    parser.add_argument("--intermediate-plan", type=Path)
     parser.add_argument("--scratch", type=Path, required=True)
     args = parser.parse_args()
     plan = Plan.load(args.config.resolve(strict=True), ("upgrade-only",))
+    intermediate_plan = Plan.load(args.intermediate_plan.resolve(strict=True), ("upgrade-only",)) if args.intermediate_plan else None
     args.evidence_dir.mkdir(parents=True, exist_ok=False)
     report = {"pass": False, "fixture": "real beta.11 legacy usage before target scanner starts"}
     try:
@@ -161,7 +185,14 @@ def main():
             source, report["source"] = plan.source.prepare(root / "source", image)
             target, report["target"] = plan.target.prepare(root / "target", image)
             digests = {item: report[item]["binarySha256"] for item in ("source", "target")}
-            run_case(plan, source, target, digests, image, args.evidence_dir, args.scratch, report)
+            intermediate = None
+            if intermediate_plan is not None:
+                pool.require(intermediate_plan.source.sha256 == plan.source.sha256, "Intermediate source differs")
+                intermediate, report["intermediate"] = intermediate_plan.target.prepare(root / "intermediate", image)
+                digests["intermediate"] = report["intermediate"]["binarySha256"]
+                report["fixture"] = "on-disk half-migration produced by the intermediate official release"
+            run_case(plan, source, target, digests, image, args.evidence_dir, args.scratch, report,
+                     intermediate=intermediate)
     except Exception as error:
         report.update(errorType=type(error).__name__, error=str(error))
     finally:

@@ -86,6 +86,9 @@ jobs:
           "$RUNNER_TEMP/upgrade-resolver/bin/python" -B -m scripts.resolve_upgrade_expansion \
             --from-version="$FROM_VERSION" --to-version="$TO_VERSION" --coverage="$COVERAGE" \
             --fixture-runtime="$FIXTURE_RUNTIME" --output-dir resolved-upgrade "${cases[@]}"
+          "$RUNNER_TEMP/upgrade-resolver/bin/python" -B -m scripts.resolve_upgrade_expansion \
+            --from-version="$FROM_VERSION" --to-version=1.0.7 --fixture-runtime="$FIXTURE_RUNTIME" \
+            --coverage=full --case upgrade-only --output-dir resolved-upgrade/intermediate
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: resolved-upgrade
@@ -104,12 +107,13 @@ jobs:
         with:
           name: resolved-upgrade
           path: resolved-upgrade
-      - name: Verify the legacy usage and hard quota baseline
+      - name: Verify usage left by an intermediate official release
         run: |
           python3 -m venv "$RUNNER_TEMP/upgrade-test"
           "$RUNNER_TEMP/upgrade-test/bin/pip" install boto3==1.40.72
           "$RUNNER_TEMP/upgrade-test/bin/python" -B -m scripts.validation_pool.upgrade_scanner_legacy_quota \
-            --config resolved-upgrade/plan.json --scratch "$RUNNER_TEMP" --evidence-dir upgrade-evidence
+            --config resolved-upgrade/plan.json --intermediate-plan resolved-upgrade/intermediate/plan.json \
+            --scratch "$RUNNER_TEMP" --evidence-dir upgrade-evidence
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
