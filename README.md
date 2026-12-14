@@ -663,6 +663,7 @@ In addition to the shell cluster harnesses, zero-dependency Python 3.12 standalo
 | `scripts/replica_delete_marker_redelivery.py` | Re-delivered replica delete-marker creation keeps the marker, and a marker purge still removes it (`REP-114`); also run by `./rustfs-replication-test.sh --suite bucket` against the target site | `test_replica_delete_marker_redelivery.py` |
 | `scripts/memory_rss_ratchet_probe.py` | Multi-round list/PUT/DeleteObjects/5-way UploadPart RSS ceiling and idle-recovery verifier | `test_memory_rss_ratchet_probe.py` |
 | `scripts/s3_select_regressions.py` | S3 Select JSON LINES compatibility and bounded SQL/CSV/Parquet resource guards (`SEL-101..104`) | `test_s3_select_regressions.py` |
+| `python3 -m scripts.admin_disk_counts --rustfs-bin /path/to/rustfs` | Four-node Console inventory (`/rustfs/admin/v3/info?include=inventory`): every observer checks the 16 drive identities and the healthy, offline, and recovered disk counts. | `test_admin_disk_counts.py` |
 | `scripts/metrics_contract_probe.py` | Prometheus millisecond duration histogram buckets and offline server gauge recovery (`MET-101..102`) | `test_metrics_contract_probe.py` |
 | `scripts/alt_protocols_smoke.py` | WebDAV CORS/SA, FTPS `RMD`/active-mode/mTLS CA, SFTP bucket scope, and sustained accept-liveness (`ALT-*`) | `test_alt_protocols_smoke.py` |
 
@@ -679,6 +680,7 @@ python3 -B -m unittest -v \
   test_replica_delete_marker_redelivery.py \
   test_memory_rss_ratchet_probe.py \
   test_s3_select_regressions.py \
+  test_admin_disk_counts.py \
   test_metrics_contract_probe.py \
   test_alt_protocols_smoke.py \
   test_perf_gate.py

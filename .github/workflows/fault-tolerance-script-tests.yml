@@ -5,6 +5,9 @@ on:
     paths:
       - rustfs-fault-tolerance-test.sh
       - test_rustfs_fault_tolerance.py
+      - scripts/admin_disk_counts.py
+      - scripts/rolling_upgrade_rollback.py
+      - test_admin_disk_counts.py
       - scripts/ft_s3_diagnostics.py
       - scripts/node_replacement.py
       - scripts/node_replacement_node.py
@@ -18,6 +21,9 @@ on:
     paths:
       - rustfs-fault-tolerance-test.sh
       - test_rustfs_fault_tolerance.py
+      - scripts/admin_disk_counts.py
+      - scripts/rolling_upgrade_rollback.py
+      - test_admin_disk_counts.py
       - scripts/ft_s3_diagnostics.py
       - scripts/node_replacement.py
       - scripts/node_replacement_node.py
@@ -41,4 +47,4 @@ jobs:
       - name: Check shell syntax
         run: bash -n rustfs-fault-tolerance-test.sh
       - name: Run contract tests
-        run: python3 -B -m unittest -v test_rustfs_fault_tolerance.py test_node_replacement.py
+        run: python3 -B -m unittest -v test_rustfs_fault_tolerance.py test_node_replacement.py test_admin_disk_counts.py
