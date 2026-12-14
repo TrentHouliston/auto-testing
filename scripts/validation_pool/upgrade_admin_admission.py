@@ -72,7 +72,7 @@ class AdminAdmission:
     def heal(self, *, dry_run):
         path = f"/heal/{VERSIONED}"
         label = "dry-run" if dry_run else "heal"
-        status, response = self.admin(label, "POST", path, {"recursive": True, "scanMode": 2, "dryRun": dry_run})
+        status, response = self.admin(label, "POST", path, {"recursive": True, "scanMode": 2, "dryRun": dry_run, "remove": False, "recreate": False, "updateParity": False})
         if dry_run and status == 500 and not self.receipts["beforeOperations"][VERSIONED]:
             # The storage-backed admission check can reject a dry run when the
             # legacy bucket has no durable identity. The disk check below still
