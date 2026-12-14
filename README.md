@@ -26,6 +26,10 @@ port that does not conflict with the local package server or another service.
 All top-level suite entrypoints are directly executable; `bash <script>` also
 works when a local checkout or transport drops executable modes.
 
+## Windows E2E child process control
+
+From a RustFS checkout on native Windows with CPython 3.12, run `python ..\auto-testing\scripts\windows_e2e_child.py`. The standalone `windows.e2e-child` case rejects a mismatched PID, suspends and resumes an echo process, then requires the injected exit code `0x52534653`. An unrelated echo process must stay responsive and exit normally.
+
 ## Performance benchmark lifecycle
 
 `rustfs_performance_testing.sh` needs Warp, GNU `timeout`, Python 3 and boto3
