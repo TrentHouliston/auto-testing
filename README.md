@@ -35,7 +35,7 @@ python scripts/e2e_binary.py build --features e2e-test-hooks
 python ..\auto-testing\scripts\windows_e2e_receipt.py
 ```
 
-Ordinary, extended-length, case-varied and junction paths must resolve to the issued workspace and binary. Missing receipts, relative paths, other files or workspaces, and changed metadata must fail for the expected reason. Add `--unc` to require ordinary and extended-length UNC checks on the local administrative share. The extra checks fail if the share is unavailable.
+Ordinary, extended-length, case-varied and junction paths must resolve to the issued workspace and binary. Missing receipts, unsupported schemas, relative paths, other files or workspaces, changed metadata, and mismatched build features must fail for the expected reason. Add `--unc` to require ordinary and extended-length UNC checks on the local administrative share. The extra checks fail if the share is unavailable.
 
 ## Performance benchmark lifecycle
 

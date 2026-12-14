@@ -99,6 +99,7 @@ def inspect_receipt(executable, work, unc):
         probe("verbatim-unc", {"binary": VERBATIM + "UNC\\" + share[2:]}, override=share)
 
     probe("missing", missing=True, error="missing E2E run receipt")
+    probe("schema", {"schema": 0}, error=MISMATCH)
     probe("relative", {"binary": binary.name}, error=MISMATCH)
     probe("other-workspace", {"workspace": str(work)}, error=MISMATCH)
     probe("other-executable", {"binary": executable}, error=MISMATCH)
@@ -128,6 +129,12 @@ def main():
     if args.unc:
         command.append("--unc")
     subprocess.run(command, check=True)
+    wrong_features = subprocess.run(
+        [sys.executable, "scripts/e2e_binary.py", "run", "--features", "e2e-test-hooks,missing-feature",
+         "--", sys.executable, "-c", "pass"],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", timeout=90,
+    )
+    check_result("wrong-features", wrong_features, "E2E binary build features/profile differ")
 
 
 if __name__ == "__main__":
