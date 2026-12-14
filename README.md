@@ -251,6 +251,10 @@ Run `python3 scripts/heal_timeout_followup.py --rustfs-bin /absolute/path/to/rus
 
 Run `python3 scripts/scanner_prefix_usage_invalidation.py --rustfs-bin /absolute/path/to/rustfs` with Python 3.10+ (stdlib only). The `scanner.prefix-usage-invalidation` case starts a four-disk scanner-enabled instance, warms the 30-second prefix usage cache on `GET /rustfs/admin/v3/usage/{bucket}?prefix=alpha/`, mutates `alpha/` with PUT and DELETE, waits on `/rustfs/admin/v3/datausageinfo` for each certified scanner cycle without touching the prefix cache, checks that concurrent readers converge well within the 30-second cache TTL without regressing to stale cached values, and verifies unrelated sibling prefixes stay exact. Run `python3 -B -m unittest test_scanner_prefix_usage_invalidation.py` to check the response and monotonicity verifiers without a RustFS binary.
 
+## AWS KMS with an IAM Identity Center profile
+
+Run `python3 -m scripts.kms_sso_profile --rustfs-bin /path/to/rustfs` to test the candidate with a disposable AWS profile and local SSO and KMS endpoints. A cached token must yield temporary role credentials that sign the KMS health check and an admin DescribeKey request. With the cache removed, startup must fail before any AWS request. The probe uses only the Python standard library.
+
 ## Strict SSE contract cases
 
 `ENC-201` to `ENC-210` in `rustfs-s3-compat-test.sh` and `KMS-601` to `KMS-609` in `rustfs-kms-test.sh` state what a client must observe from server-side encryption, exactly: a response carries the SSE headers of its scheme and no other SSE header, a refusal has the expected HTTP status and S3 error code, and a HEAD after a refused write answers 404. The older `S3C-90x`, `ENC-1xx` and `KMS-3xx` cases mostly accept a successful command with matching bytes and match a refusal against a loose pattern; they stay as they are.

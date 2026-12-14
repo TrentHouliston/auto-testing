@@ -5,6 +5,8 @@ on:
     paths:
       - rustfs-kms-test.sh
       - test_rustfs_kms_presign.py
+      - scripts/kms_sso_profile.py
+      - test_kms_sso_profile.py
       - scripts/sse_contract_cases.py
       - rustfs-tier-test.sh
       - scripts/encrypted_version_reads.py
@@ -17,6 +19,8 @@ on:
     paths:
       - rustfs-kms-test.sh
       - test_rustfs_kms_presign.py
+      - scripts/kms_sso_profile.py
+      - test_kms_sso_profile.py
       - scripts/sse_contract_cases.py
       - rustfs-tier-test.sh
       - scripts/encrypted_version_reads.py
@@ -40,6 +44,8 @@ jobs:
         run: bash -n rustfs-kms-test.sh
       - name: Test presigned KMS case without a server
         run: python3 -m unittest test_rustfs_kms_presign.py
+      - name: Test the local SSO and KMS fixture
+        run: python3 -B -m unittest test_kms_sso_profile.py
       - name: Test strict SSE contract cases without a server
         run: python3 -B -m unittest test_sse_contract_cases.py test_encrypted_version_reads.py
       - name: Test canonical KMS round trip without a server
