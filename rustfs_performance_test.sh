@@ -363,7 +363,9 @@ fi
 for i in \$(seq 1 ${DRIVES_PER_NODE}); do
   \${SUDO} rm -rf /data/rustfs\${i}/mnmd
   \${SUDO} mkdir -p /data/rustfs\${i}/mnmd
-  \${SUDO} chown -R rustfs:rustfs /data/rustfs\${i}/mnmd
+  if id -u rustfs >/dev/null 2>&1; then
+    \${SUDO} chown -R rustfs:rustfs /data/rustfs\${i}/mnmd
+  fi
 done
 echo "cleanup done on \$(hostname)"
 EOF
@@ -416,6 +418,10 @@ fi
 # prompts interactively and dies with "end of file on stdin at conffile
 # prompt". Keep the on-disk config -- step 4 rewrites it from scratch anyway.
 ${SUDO} dpkg -i --force-confold /home/rustfs/packages/rustfs.deb
+for i in $(seq 1 ${DRIVES_PER_NODE}); do
+  ${SUDO} mkdir -p /data/rustfs${i}/mnmd
+  ${SUDO} chown -R rustfs:rustfs /data/rustfs${i}/mnmd
+done
 # A stale /etc/systemd/system/rustfs.service and/or rustfs.service.d drop-ins
 # (e.g. left by ad-hoc node cleanup or other test suites that share these VMs)
 # shadow the unit shipped in /lib/systemd/system. They can repoint ExecStart
