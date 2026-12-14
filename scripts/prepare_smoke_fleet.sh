@@ -166,6 +166,17 @@ done
 python3 scripts/functional_environment.py enter --suite "$suite"
 
 if [[ "$cleanup_before" == true ]]; then
+  for node in "${expected_nodes[@]}"; do
+    ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new \
+      "${ssh_user}@${node}" '
+        set -euo pipefail
+        SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo -n"
+        ${SUDO} systemctl stop rustfs 2>/dev/null || true
+        while IFS= read -r mp; do
+          [ -n "$mp" ] && ${SUDO} umount "$mp"
+        done < <(findmnt -rn -o TARGET | grep -E "^/data/rustfs[0-9]*$" | sort -r || true)
+      '
+  done
   sudo -n env ANSIBLE_HOST_KEY_CHECKING=False \
     ansible-playbook -i /etc/ansible/hosts "$disk_playbook"
 else
