@@ -173,11 +173,11 @@ jobs:
         timeout-minutes: 45
         env:
           FUNCTIONAL_ENVIRONMENT_RECEIPT: ${{ runner.temp }}/environment-performance.json
-          CLEANUP_BEFORE: ${{ inputs.cleanup_before != false }}
+          CLEANUP_BEFORE: ${{ format('{0}', inputs.cleanup_before) != 'false' }}
         run: bash scripts/prepare_smoke_fleet.sh performance
 
       - name: Reset test environment (before)
-        if: ${{ inputs.cleanup_before != false }}
+        if: ${{ format('{0}', inputs.cleanup_before) != 'false' }}
         run: |
           chmod +x rustfs_performance_test.sh
           ./rustfs_performance_test.sh --step 1 -y --log-file "${LOG_FILE:-/dev/null}"
@@ -409,7 +409,7 @@ jobs:
 
       - name: Reset test environment (after)
         id: environment_cleanup
-        if: ${{ always() && inputs.cleanup_after != false && steps.environment.outcome == 'success' }}
+        if: ${{ always() && format('{0}', inputs.cleanup_after) != 'false' && steps.environment.outcome == 'success' }}
         run: |
           ./rustfs_performance_test.sh --step 7 -y --log-file "${LOG_FILE:-/dev/null}"
 
