@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Run the real replicated-delete case without a cluster."""
 
+import hashlib
+import hmac
 import json
 import os
 import subprocess
@@ -349,6 +351,93 @@ site2_admin_api() { echo "$SECOND"; }
                 self.assertIn("as the add request did", result.stdout)
         swapped = self.site_info("site1", names=("site2", "site1"))
         self.assertEqual(self.run_site101(swapped, self.site_info("site2")).returncode, 0, "site order is not significant")
+
+
+class SignedEmptyRequestTests(unittest.TestCase):
+    """signed_empty_request must sign exactly the headers it sends, over the empty payload."""
+
+    AMZ_DATE = "20261214T010203Z"
+    EMPTY = hashlib.sha256(b"").hexdigest()
+
+    def run_helper(self, framing, *headers):
+        with tempfile.TemporaryDirectory() as temporary:
+            capture = Path(temporary) / "curl-args"
+            script = r'''
+source "$1/rustfs-replication-test.sh"
+date() { echo "$AMZ_DATE"; }
+curl() { printf '%s\n' "$@" > "$CAPTURE"; printf 200; }
+ACCESS_KEY=access@test
+SECRET_KEY=secret@test
+signed_empty_request http://target:19000 POST /minio/admin/v3/replication/diff "bucket=b1&prefix=a b" "$2" "${@:3}" >/dev/null
+printf 'code=%s\n' "$(signed_code)"
+'''
+            result = subprocess.run(
+                ["bash", "-c", script, "_", str(ROOT), framing, *headers],
+                env={**os.environ, "AMZ_DATE": self.AMZ_DATE, "CAPTURE": str(capture)},
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("code=200", result.stdout)
+            return capture.read_text().splitlines()
+
+    @staticmethod
+    def sent_headers(args):
+        headers = {}
+        for flag, value in zip(args, args[1:]):
+            if flag == "-H":
+                name, _, rest = value.partition(":")
+                headers[name.strip().lower()] = rest.strip()
+        return headers
+
+    def expected_signature(self, signed, headers):
+        canonical_headers = "".join(f"{name}:{headers[name]}\n" for name in signed)
+        canonical_request = "\n".join([
+            "POST", "/minio/admin/v3/replication/diff", "bucket=b1&prefix=a%20b",
+            canonical_headers, ";".join(signed), self.EMPTY,
+        ])
+        scope = f"{self.AMZ_DATE[:8]}/us-east-1/s3/aws4_request"
+        string_to_sign = "\n".join([
+            "AWS4-HMAC-SHA256", self.AMZ_DATE, scope,
+            hashlib.sha256(canonical_request.encode()).hexdigest(),
+        ])
+        key = ("AWS4" + "secret@test").encode()
+        for part in (self.AMZ_DATE[:8], "us-east-1", "s3", "aws4_request"):
+            key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+        return hmac.new(key, string_to_sign.encode(), hashlib.sha256).hexdigest()
+
+    def test_chunked_request_signs_the_empty_payload_and_sends_no_length(self):
+        args = self.run_helper("chunked")
+        headers = self.sent_headers(args)
+        self.assertEqual(headers["transfer-encoding"], "chunked")
+        self.assertEqual(headers["content-type"], "")
+        self.assertNotIn("content-length", headers)
+        self.assertEqual(headers["x-amz-content-sha256"], self.EMPTY)
+        self.assertEqual(args[args.index("--data-binary") + 1], "")
+        auth = headers["authorization"]
+        self.assertIn("SignedHeaders=host;x-amz-content-sha256;x-amz-date,", auth)
+        signed = ["host", "x-amz-content-sha256", "x-amz-date"]
+        self.assertTrue(auth.endswith("Signature=" + self.expected_signature(signed, headers)), auth)
+        self.assertEqual(args[-1], "http://target:19000/minio/admin/v3/replication/diff?bucket=b1&prefix=a b")
+
+    def test_extra_headers_are_sent_lowercased_and_signed_in_order(self):
+        args = self.run_helper("length", "X-Minio-Source-Mtime:2026-12-14T00:00:00Z",
+                               "x-amz-copy-source:b1/k?versionId=v1", "content-type:text/plain")
+        headers = self.sent_headers(args)
+        self.assertNotIn("transfer-encoding", headers)
+        self.assertEqual(headers["content-type"], "text/plain")
+        signed = ["content-type", "host", "x-amz-content-sha256", "x-amz-copy-source", "x-amz-date",
+                  "x-minio-source-mtime"]
+        auth = headers["authorization"]
+        self.assertIn("SignedHeaders=" + ";".join(signed) + ",", auth)
+        self.assertTrue(auth.endswith("Signature=" + self.expected_signature(signed, headers)), auth)
+
+
+class InteropRegressionWiringTests(unittest.TestCase):
+    def test_suites_run_the_interop_regression_cases(self):
+        source = (ROOT / "rustfs-replication-test.sh").read_text()
+        bucket = source[source.index("run_all_bucket_tests() {"):source.index("\ntest_rep101() {")]
+        for case in range(117, 124):
+            self.assertRegex(bucket, rf"run_test REP-{case} \"\w+\" +test_rep{case}\n")
 
 
 class ReplicationPollingTests(unittest.TestCase):
