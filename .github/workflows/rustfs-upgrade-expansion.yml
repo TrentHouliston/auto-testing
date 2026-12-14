@@ -104,11 +104,11 @@ jobs:
         with:
           name: resolved-upgrade
           path: resolved-upgrade
-      - name: Run on independent loop-backed drives
+      - name: Verify the legacy usage and hard quota baseline
         run: |
           python3 -m venv "$RUNNER_TEMP/upgrade-test"
           "$RUNNER_TEMP/upgrade-test/bin/pip" install boto3==1.40.72
-          "$RUNNER_TEMP/upgrade-test/bin/python" -B -m scripts.validation_pool.upgrade_expansion \
+          "$RUNNER_TEMP/upgrade-test/bin/python" -B -m scripts.validation_pool.upgrade_scanner_legacy_quota \
             --config resolved-upgrade/plan.json --scratch "$RUNNER_TEMP" --evidence-dir upgrade-evidence
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
