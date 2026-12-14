@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Publish idempotent daily performance or functional reports to rustfs/performance."""
+"""Publish idempotent daily reports to rustfs/performance.
+
+Categories are performance (pf), functional (ft), Jepsen (jespen), and DST (dst).
+The Jepsen directory is spelled jespen.
+"""
 
 from __future__ import annotations
 
@@ -56,6 +60,14 @@ SUMMARY_STATUS_LABELS = {
     "TIMEOUT": "Timed out",
     "UNKNOWN": "Unknown",
 }
+# jespen keeps the directory spelling used by the daily report tree.
+DAILY_REPORT_CATEGORIES = {
+    "ft": "functional test",
+    "pf": "performance",
+    "jespen": "Jepsen",
+    "dst": "DST",
+}
+CASE_REQUIRED_CATEGORIES = frozenset({"ft", "jespen", "dst"})
 
 
 class GitHubAPIError(RuntimeError):
@@ -79,6 +91,13 @@ def _date_from_environment(value: str | None) -> str:
             raise ValueError("REPORT_DATE must include a timezone")
         return started_at.astimezone(timezone.utc).date().isoformat()
     return datetime.now(timezone.utc).date().isoformat()
+
+
+def _require_category(category: str) -> str:
+    try:
+        return DAILY_REPORT_CATEGORIES[category]
+    except KeyError:
+        raise ValueError("category must be ft, pf, jespen, or dst") from None
 
 
 def _validate_identity(suite: str, run_id: str, attempt: str) -> None:
@@ -245,14 +264,13 @@ def render_section(*, category: str, date: str, suite: str, run_id: str, attempt
                    trigger: str, suite_outcome: str = "", secrets: list[str] | tuple[str, ...] = (),
                    missing_report: bool = False) -> tuple[str, str]:
     _validate_identity(suite, run_id, attempt)
-    if category not in {"ft", "pf"}:
-        raise ValueError("category must be ft or pf")
+    _require_category(category)
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
         raise ValueError("date must be YYYY-MM-DD")
     status, counts, case_rows = summarize_statuses(
         report_text, missing_report=missing_report, suite_outcome=suite_outcome
     )
-    if category == "ft" and not case_rows and status == "PASS":
+    if category in CASE_REQUIRED_CATEGORIES and not case_rows and status == "PASS":
         status = "INCOMPLETE"
     run_url = _run_url(server_url, repository, run_id, attempt)
     safe_report = redact_report(report_text, secrets)
@@ -287,7 +305,7 @@ def render_section(*, category: str, date: str, suite: str, run_id: str, attempt
 
 def merge_daily_report(existing: str | None, *, category: str, date: str,
                        identity: str, section: str) -> str:
-    header = f"# RustFS {('functional test' if category == 'ft' else 'performance')} reports ({date})"
+    header = f"# RustFS {_require_category(category)} reports ({date})"
     block_start = f"<!-- daily-report-section {identity} -->"
     pattern = re.compile(re.escape(block_start) + r".*?<!-- /daily-report-section -->", re.DOTALL)
     if existing is None or existing == "":
@@ -310,9 +328,8 @@ def merge_daily_report(existing: str | None, *, category: str, date: str,
 def build_upload_payload(date: str, category: str, suite: str, content: str,
                          sha: str | None = None) -> dict[str, str]:
     _validate_identity(suite, "1", "1")
+    _require_category(category)
     path = f"reports/{category}/{date}.md"
-    if category not in {"ft", "pf"}:
-        raise ValueError("category must be ft or pf")
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
         raise ValueError("date must be YYYY-MM-DD")
     payload = {
@@ -368,8 +385,7 @@ def publish_report(*, category: str, suite: str, report_file: Path | None, date:
     if not token:
         raise ValueError("GH_TOKEN is required to publish daily reports")
     _validate_identity(suite, run_id, attempt)
-    if category not in {"ft", "pf"}:
-        raise ValueError("category must be ft or pf")
+    _require_category(category)
     missing_report = report_file is None or not report_file.is_file()
     report_text = ""
     if not missing_report and report_file is not None:
@@ -412,7 +428,7 @@ def publish_report(*, category: str, suite: str, report_file: Path | None, date:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--category", choices=("ft", "pf"), required=True)
+    parser.add_argument("--category", choices=tuple(DAILY_REPORT_CATEGORIES), required=True)
     parser.add_argument("--suite", default=os.environ.get("SUITE", ""))
     parser.add_argument("--report-file", default=os.environ.get("REPORT_FILE", ""))
     args = parser.parse_args()
