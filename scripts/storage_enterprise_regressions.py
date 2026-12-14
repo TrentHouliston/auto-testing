@@ -139,9 +139,14 @@ def case_stor_138(ctx: EnterpriseContext) -> dict[str, Any]:
         "set Quota v2 8KiB",
     )
 
+    def require_quota_error(response: Response, label: str) -> None:
+        require_error(response, (400, 403, 507), ("QuotaExceeded", "InvalidRequest"), label)
+        if response.error_code() == "InvalidRequest" and b"quota" not in response.body.lower():
+            raise CaseFailed(f"{label} failed for a reason unrelated to quota")
+
     # 1. Cross-node quota reload (#8728, #9271): peer node enforces 8 KiB immediately.
     over_peer = peer.request("PUT", f"/{bucket}/too-big-peer.bin", body=b"X" * 9000)
-    require_status(over_peer, (400, 403, 507), "peer node enforces freshly set quota")
+    require_quota_error(over_peer, "peer node enforces freshly set quota")
 
     # 2. Sharded credit reclaim (#9807): fill 6 KiB across shards, delete 4 KiB, then write 4 KiB on another shard (total 6 KiB < 8 KiB).
     for i in range(6):
@@ -152,19 +157,40 @@ def case_stor_138(ctx: EnterpriseContext) -> dict[str, Any]:
     if reclaimed_put.status != 200:
         raise CaseFailed(f"false QuotaExceeded after deleting freed bytes across shards: HTTP {reclaimed_put.status}")
 
-    # 3. UploadPart must respect hard quota (existing 6 KiB + 4 KiB part = 10 KiB > 8 KiB).
-    init = client.request("POST", f"/{bucket}/mpu-over.bin", query={"uploads": ""})
+    # 3. Staging and publication have separate limits. A rejected completion keeps the part retryable.
+    path = f"/{bucket}/mpu-over.bin"
+    init = client.request("POST", path, query={"uploads": ""})
     require_status(init, 200, "CreateMultipartUpload")
-    uid = xml_find_text(init.xml(), "UploadId") or ""
-    over_part = client.request("PUT", f"/{bucket}/mpu-over.bin", query={"partNumber": "1", "uploadId": uid}, body=b"P" * 4096)
-    if over_part.status == 200:
-        raise CaseFailed("UploadPart bypassed bucket hard quota")
-    require_status(over_part, (400, 403, 507), "UploadPart over quota")
+    uid = xml_find_text(init.xml(), "UploadId")
+    if not uid:
+        raise CaseFailed("CreateMultipartUpload returned no UploadId")
+    upload = {"uploadId": uid}
+    try:
+        first = client.request("PUT", path, query={**upload, "partNumber": "1"}, body=b"P" * 4096)
+        require_status(first, 200, "stage 4 KiB")
+        etag = first.headers.get("etag")
+        if not etag:
+            raise CaseFailed("UploadPart returned no ETag")
+        over_part = client.request("PUT", path, query={**upload, "partNumber": "2"}, body=b"P" * 4097)
+        require_quota_error(over_part, "stage 8193 bytes")
+        body = f"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
+        require_quota_error(peer.request("POST", path, query=upload, body=body.encode()), "publish 6 + 4 KiB")
+        require_status(client.request("HEAD", path), 404, "rejected completion must not publish")
+        listed = client.request("GET", path, query=upload)
+        require_status(listed, 200, "ListParts after rejected completion")
+        parts = xml_find_all(listed.xml(), "Part")
+        retained = [
+            (xml_find_text(part, "PartNumber"), xml_find_text(part, "Size"), (xml_find_text(part, "ETag") or "").strip('"'))
+            for part in parts
+        ]
+        if retained != [("1", "4096", etag.strip('"'))]:
+            raise CaseFailed("rejected completion did not preserve exactly the original part")
+    finally:
+        require_status(client.request("DELETE", path, query=upload), (200, 204), "AbortMultipartUpload")
 
     # 4. Trailing-slash key must respect hard quota.
     over_slash = client.request("PUT", f"/{bucket}/dir-slash/", body=b"S" * 4096)
-    if over_slash.status == 200:
-        raise CaseFailed("trailing-slash key PUT bypassed bucket hard quota")
+    require_quota_error(over_slash, "trailing-slash key PUT")
 
     # 5. Suspended-version CopyObject must respect hard quota.
     require_status(
@@ -173,8 +199,7 @@ def case_stor_138(ctx: EnterpriseContext) -> dict[str, Any]:
         "suspend versioning",
     )
     over_copy = client.request("PUT", f"/{bucket}/copy-over.bin", headers={"x-amz-copy-source": f"/{bucket}/reclaimed-shard.bin"})
-    if over_copy.status == 200:
-        raise CaseFailed("suspended-version CopyObject bypassed bucket hard quota")
+    require_quota_error(over_copy, "suspended-version CopyObject")
     return {"bucket": bucket, "reclaimed_put": reclaimed_put.status, "over_part": over_part.status}
 
 
