@@ -994,6 +994,20 @@ class PoolHarness:
                         f"{label} {item['key']} {field} mismatch: expected "
                         f"{item[field]!r}, got {observed[field]!r}"
                     )
+            if "tags" in item:
+                observed["contentType"] = response.get("ContentType")
+                if observed["contentType"] != item["contentType"]:
+                    raise AssertionError(f"{label} {item['key']} content type mismatch")
+                tagging = self.s3_retrying(
+                    f"GET tags for {label}",
+                    lambda: client.get_object_tagging(Bucket=bucket, Key=item["key"]),
+                )
+                tag_set = tagging.get("TagSet")
+                if not isinstance(tag_set, list) or len(tag_set) != len(item["tags"]):
+                    raise AssertionError(f"{label} {item['key']} tag count mismatch")
+                observed["tags"] = {tag["Key"]: tag["Value"] for tag in tag_set}
+                if observed["tags"] != item["tags"]:
+                    raise AssertionError(f"{label} {item['key']} tag mismatch")
             if item.get("versionId") is not None and observed["versionId"] != item["versionId"]:
                 raise AssertionError(
                     f"{label} {item['key']} version ID changed: "
@@ -1015,6 +1029,13 @@ class PoolHarness:
         missing = sorted(item["key"] for item in inventory if item["key"] not in listed)
         if missing:
             raise AssertionError(f"{label} listing omitted keys: {missing[:10]!r}")
+        # This case completes every client upload before expansion. Other
+        # cases deliberately retain pending uploads to exercise drain guards.
+        if case_id == "pool.decommission-cancel-clear-resume" and self.s3_retrying(
+            f"LIST pending multipart uploads for {label}",
+            lambda: self.multipart_entries(case_id, label, client, "list_multipart_uploads", Bucket=bucket),
+        ):
+            raise AssertionError(f"{label} completed fixture left an unexpected multipart upload")
         self.save_json(case_id, f"integrity-{safe_name(label)}.json", observed)
 
     def pool_snapshot(
@@ -1533,9 +1554,13 @@ class PoolHarness:
         *,
         count: int | None = None,
         size: int | None = None,
+        cancel_multipart: bool = False,
     ) -> tuple[str, list[dict[str, Any]]]:
         bucket = self.create_bucket(case_id)
         inventory = self.put_inventory(case_id, bucket, count=count, size=size)
+        if cancel_multipart:
+            inventory.append(self.seed_cancel_multipart(case_id, bucket))
+            self.save_json(case_id, "cancel-resume-manifest.json", inventory)
         self.assert_inventory(case_id, self.client, bucket, inventory, "before-expansion")
         self.census(case_id, "before-expansion")
         self.apply_topology(case_id, "expanded")
@@ -1907,9 +1932,56 @@ class PoolHarness:
                 case_id, survivor, bucket, inventory, f"decommission-survivor-bucket-{index}"
             )
 
+    def seed_cancel_multipart(self, case_id: str, bucket: str) -> dict[str, Any]:
+        """Complete the tagged object on the original pool before expansion."""
+        key = "baseline/cancel-resume.log"
+        tags = {"kind": "log", "source": "original", "format": "plain", "parts": "8", "case": "resume"}
+        metadata = {"case": safe_name(case_id), "kind": "multipart"}
+        content_type = "text/plain"
+        created = self.multipart_request(
+            case_id, "cancel-create", self.client, "create_multipart_upload",
+            Bucket=bucket, Key=key, ContentType=content_type, Metadata=metadata,
+            Tagging=urllib.parse.urlencode(tags),
+        )
+        upload_id = created.get("UploadId")
+        if not isinstance(upload_id, str) or not upload_id:
+            raise AssertionError("cancel fixture creation omitted its upload ID")
+        digest = hashlib.sha256()
+        parts = []
+        part_size = 8 * 1024 * 1024
+        for number in range(1, 9):
+            data = deterministic_payload(f"{case_id}:{key}:{number}", part_size)
+            digest.update(data)
+            response = self.multipart_request(
+                case_id, f"cancel-part-{number}", self.client, "upload_part",
+                Bucket=bucket, Key=key, UploadId=upload_id, PartNumber=number, Body=data,
+            )
+            if not isinstance(response.get("ETag"), str) or not response["ETag"]:
+                raise AssertionError(f"cancel fixture part {number} omitted its ETag")
+            parts.append({"PartNumber": number, "ETag": response["ETag"]})
+        completed = self.multipart_request(
+            case_id, "cancel-complete", self.client, "complete_multipart_upload",
+            Bucket=bucket, Key=key, UploadId=upload_id, MultipartUpload={"Parts": parts},
+        )
+        if not isinstance(completed.get("ETag"), str) or not completed["ETag"]:
+            raise AssertionError("cancel fixture completion omitted its ETag")
+        return {
+            "key": key, "size": part_size * len(parts), "sha256": digest.hexdigest(),
+            "etag": completed["ETag"].strip('"'), "metadata": metadata,
+            "versionId": completed.get("VersionId"), "contentType": content_type, "tags": tags,
+        }
+
+    @staticmethod
+    def assert_zero_decommission_failures(document: Any, pool_id: int) -> None:
+        info = decommission_entry(document, pool_id).get("decommissionInfo")
+        for field in ("objectsDecommissionedFailed", "bytesDecommissionedFailed"):
+            value = info.get(field) if isinstance(info, dict) else None
+            if type(value) is not int or value != 0:
+                raise AssertionError(f"expected an explicit zero for {field}, got {value!r}")
+
     def case_decommission_cancel_clear_resume(self, case_id: str) -> None:
         bucket, inventory = self.seed_and_expand(
-            case_id, size=active_fixture_bytes(self.args.fixture_bytes)
+            case_id, size=active_fixture_bytes(self.args.fixture_bytes), cancel_multipart=True
         )
         self.start_decommission(case_id)
         self.wait_decommission(case_id, 0, "active")
@@ -1920,6 +1992,7 @@ class PoolHarness:
             "canceled",
             label="canceled-before-restart",
         )
+        self.assert_zero_decommission_failures(canceled_before, 0)
         self.assert_inventory(case_id, self.client, bucket, inventory, "after-decommission-cancel")
         self.restart_topology(case_id, "expanded")
         canceled_after = self.wait_decommission(
@@ -1928,6 +2001,8 @@ class PoolHarness:
             "canceled",
             label="canceled-after-restart",
         )
+        self.assert_zero_decommission_failures(canceled_after, 0)
+        self.assert_inventory(case_id, self.client, bucket, inventory, "after-canceled-restart")
         if self.decommission_counters(canceled_before, 0) != self.decommission_counters(canceled_after, 0):
             raise AssertionError("canceled decommission progress changed across restart")
         self.clear_decommission(case_id)
@@ -1944,8 +2019,11 @@ class PoolHarness:
             "cleared",
             label="cleared-after-restart",
         )
+        self.assert_inventory(case_id, self.client, bucket, inventory, "after-cleared-restart")
         self.start_decommission(case_id)
-        self.wait_decommission(case_id, 0, "complete")
+        completed = self.wait_decommission(case_id, 0, "complete")
+        self.assert_zero_decommission_failures(completed, 0)
+        self.assert_inventory(case_id, self.retained_pool_client(), bucket, inventory, "before-resumed-retirement")
         self.assert_inventory(
             case_id, self.retire_decommissioned_pool(case_id), bucket, inventory, "after-decommission-resume"
         )
