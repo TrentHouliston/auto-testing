@@ -164,6 +164,14 @@ verify_prior_versions() {
     expect_status 200 "$object?versionId=$old"
     cmp "$evidence/$key-old" "$evidence/response" || fail "Prior version payload mismatch for $key"
     expect_status 404 --head "$object?versionId=$new"
+    if (( !heal_repair )); then
+      expect_status 404 --head "$object?versionId=null"
+      docker cp "$container:${drives[0]}/$versioned_bucket/$key/xl.meta" "$evidence/$key-after"
+      LC_ALL=C grep -aqF -- "$key-old-payload" "$evidence/$key-after" || fail "Missing surviving inline version for $key"
+      if LC_ALL=C grep -aqF -- "$key-null-payload" "$evidence/$key-after"; then
+        fail "Deleted null payload still present in xl.meta for $key"
+      fi
+    fi
   done
   expect_listed_keys "$versioned_bucket" "${versioned_keys[@]}"
 }
@@ -210,6 +218,12 @@ done
 start true writer
 
 expect_status 200 -X PUT "$endpoint/$versioned_bucket"
+if (( !heal_repair )); then
+  for key in "${versioned_keys[@]}"; do
+    printf '%s-null-payload' "$key" > "$evidence/$key-null"
+    expect_status 200 -T "$evidence/$key-null" "$endpoint/$versioned_bucket/$key"
+  done
+fi
 expect_status 200 -X PUT -H 'Content-Type: application/xml' \
   --data-binary '<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>' "$endpoint/$versioned_bucket?versioning"
 {
@@ -221,6 +235,18 @@ expect_status 200 -X PUT -H 'Content-Type: application/xml' \
   done
   printf '</Delete>\n'
 } > "$evidence/delete-versions.xml"
+# The single-drive fixture stores these small, unencrypted payloads inline.
+if (( !heal_repair )); then
+  for key in "${versioned_keys[@]}"; do
+    docker cp "$container:${drives[0]}/$versioned_bucket/$key/xl.meta" "$evidence/$key-before"
+    LC_ALL=C grep -aqF -- "$key-null-payload" "$evidence/$key-before" || fail "Missing inline null fixture for $key"
+  done
+  expect_status 204 -X DELETE "$endpoint/$versioned_bucket/${versioned_keys[0]}?versionId=null"
+  printf '<Delete><Object><Key>%s</Key><VersionId>null</VersionId></Object></Delete>' \
+    "${versioned_keys[1]}" > "$evidence/delete-null.xml"
+  delete_objects "$versioned_bucket" "$evidence/delete-null.xml"
+  expect_deleted_keys "${versioned_keys[1]}"
+fi
 for attempt in initial retry; do
   delete_objects "$versioned_bucket" "$evidence/delete-versions.xml"
   cp "$evidence/response" "$evidence/delete-versions-$attempt.xml"
