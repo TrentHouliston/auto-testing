@@ -32,7 +32,7 @@ class _MockEnterpriseState:
         self.generic_objects: dict[str, dict[str, list[dict]]] = {}
         self.quotas: dict[str, int] = {}
         self.usage: dict[str, int] = {}
-        self.reclaimed_blocked: set[str] = set()
+        self.parts: dict[str, dict[str, int]] = {}
         self.vector_buckets: dict[str, dict[str, list[dict]]] = {}
         self.table_buckets: dict[str, dict] = {}
         self.events: dict[str, list[dict]] = {"evt109": [], "evt111": [], "kafka": []}
@@ -150,8 +150,16 @@ def _make_handler(state: _MockEnterpriseState, role: str):
                         if state.usage[bucket] + eff_size > limit and state.defect == "stor138_copy_bypass":
                             self._send(200)
                             return
-                    if "uploadId" in q and state.usage[bucket] + eff_size > limit and state.defect == "stor138_uploadpart_bypass":
-                        self._send(200)
+                    if "uploadId" in q:
+                        parts = state.parts[q["uploadId"]]
+                        staged = sum(parts.values()) + eff_size
+                        if state.defect == "stor138_combined_budget":
+                            staged += state.usage[bucket]
+                        if staged > limit and state.defect != "stor138_uploadpart_bypass":
+                            self._err(507, "QuotaExceeded")
+                            return
+                        parts[q["partNumber"]] = eff_size
+                        self._send(200, headers={"ETag": '"p"'})
                         return
                     if key.endswith("/") and state.usage[bucket] + eff_size > limit and state.defect == "stor138_slash_bypass":
                         self._send(200)
@@ -243,7 +251,20 @@ def _make_handler(state: _MockEnterpriseState, role: str):
                     self._send(200, json.dumps({"status": st}).encode())
                     return
                 if "uploads" in q:
-                    self._send(200, f"<InitiateMultipartUploadResult><UploadId>{state.next_id('u')}</UploadId></InitiateMultipartUploadResult>".encode())
+                    uid = state.next_id("u")
+                    state.parts[uid] = {}
+                    self._send(200, f"<InitiateMultipartUploadResult><UploadId>{uid}</UploadId></InitiateMultipartUploadResult>".encode())
+                    return
+                if "uploadId" in q and bucket in state.quotas:
+                    parts = state.parts[q["uploadId"]]
+                    if state.defect == "stor138_completion_bypass" or state.usage[bucket] + sum(parts.values()) <= state.quotas[bucket]:
+                        self._send(200)
+                    elif state.defect == "stor138_wrong_error":
+                        self._err(400, "InvalidRequest")
+                    else:
+                        if state.defect == "stor138_lost_part":
+                            parts.clear()
+                        self._err(507, "QuotaExceeded")
                     return
                 if not key and "delete" in q:
                     if bucket.startswith("site107") and state.defect == "site107_bulk_503":
@@ -272,6 +293,14 @@ def _make_handler(state: _MockEnterpriseState, role: str):
             full_path, bucket, key, q = self._parse()
             caller = self._caller()
             with state.lock:
+                if "uploadId" in q:
+                    parts = state.parts[q["uploadId"]]
+                    entries = "".join(
+                        f'<Part><PartNumber>{number}</PartNumber><Size>{size}</Size><ETag>"p"</ETag></Part>'
+                        for number, size in parts.items()
+                    )
+                    self._send(200, f"<ListPartsResult>{entries}</ListPartsResult>".encode())
+                    return
                 if full_path == "/rustfs/admin/v3/info":
                     self._send(200, b'{"status":"ok"}')
                     return
@@ -356,6 +385,9 @@ def _make_handler(state: _MockEnterpriseState, role: str):
         def do_HEAD(self):
             _, bucket, key, _ = self._parse()
             with state.lock:
+                if state.defect == "stor138_published_on_failure" and key == "mpu-over.bin":
+                    self._send(200)
+                    return
                 if role == "site2":
                     if not key:
                         if bucket in state.site2_buckets:
@@ -371,6 +403,10 @@ def _make_handler(state: _MockEnterpriseState, role: str):
         def do_DELETE(self):
             full_path, bucket, key, q = self._parse()
             with state.lock:
+                if "uploadId" in q:
+                    state.parts.pop(q["uploadId"], None)
+                    self._send(204)
+                    return
                 if full_path.startswith("/rustfs/admin/v3/notification/targets/"):
                     if state.defect == "evt110_delete_target_500":
                         self._err(500, "InternalError")
@@ -490,7 +526,12 @@ class StorageEnterpriseRegressionsTests(unittest.TestCase):
         mutations = [
             ("STOR-138", "stor138_peer_stale_quota"),
             ("STOR-138", "stor138_no_reclaim"),
+            ("STOR-138", "stor138_combined_budget"),
             ("STOR-138", "stor138_uploadpart_bypass"),
+            ("STOR-138", "stor138_completion_bypass"),
+            ("STOR-138", "stor138_wrong_error"),
+            ("STOR-138", "stor138_published_on_failure"),
+            ("STOR-138", "stor138_lost_part"),
             ("STOR-138", "stor138_slash_bypass"),
             ("STOR-138", "stor138_copy_bypass"),
             ("STOR-139", "stor139_corrupt_body"),
