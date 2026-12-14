@@ -311,7 +311,7 @@ jobs:
               cat "${CASE_TABLE}"
               echo ""
             fi
-            echo "- 用例结果：${CASES_PASS} 通过，${CASES_FAIL} 断言失败，${CASES_NOT_RUN} 未完成；准备、升级及恢复状态见矩阵。"
+            echo "- Case results: ${CASES_PASS} passed, ${CASES_FAIL} assertion failures, ${CASES_NOT_RUN} incomplete; preparation, upgrade, and recovery states are shown in the matrix."
             echo ""
             if [ -s "${CASE_TABLE}" ]; then
               echo "## Log tail"

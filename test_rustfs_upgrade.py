@@ -392,6 +392,17 @@ main --all-topologies -y --artifacts-dir "$TEST_ARTIFACTS" "$@"
         with self.assertRaises(OSError):
             evidence.check_cleanup(path)
 
+    def test_published_upgrade_summary_is_english(self):
+        workflow = (ROOT / ".github/workflows/rustfs-upgrade-test.yml").read_text(encoding="utf-8")
+        self.assertIn(
+            "Case results: ${CASES_PASS} passed, ${CASES_FAIL} assertion failures, "
+            "${CASES_NOT_RUN} incomplete; preparation, upgrade, and recovery states are shown in the matrix.",
+            workflow,
+        )
+        self.assertNotRegex(workflow, r"[\u3400-\u9fff]")
+        source = (ROOT / "scripts/functional_case_report.py").read_text(encoding="utf-8")
+        self.assertNotRegex(source, r"[\u3400-\u9fff]")
+
     def test_workflow_release_gate_leaves_fleet_quarantined(self):
         workflow = (ROOT / ".github/workflows/rustfs-upgrade-test.yml").read_text()
         gate = workflow.split("      - name: Release environment only after successful cleanup", 1)[1].split("      - name:", 1)[0]
@@ -446,6 +457,10 @@ else:
         self.assertTrue(report.generate_report(log, cases, matrix))
         log.write_text(log.read_text() + "[UPG-STATE] single local old new PASS\n")
         self.assertFalse(report.generate_report(log, cases, matrix))
+        legend = matrix.read_text(encoding="utf-8")
+        self.assertIn("PREPARE_FAILED: preparation of the previous-version environment or test seed failed", legend)
+        self.assertIn("DIAGNOSTICS_FAILED / CLEANUP_FAILED: evidence archiving or environment recovery failed.", legend)
+        self.assertNotRegex(legend, r"[\u3400-\u9fff]")
 
     def test_truncated_or_duplicate_matrix_never_reports_success(self):
         artifacts = self.directory / "artifacts"
