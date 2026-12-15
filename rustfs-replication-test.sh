@@ -550,7 +550,7 @@ EMPTY_PAYLOAD_SHA256="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b78
 signed_empty_request() {
   local endpoint="$1" method="$2" path="$3" query="${4:-}" framing="$5"
   shift 5
-  local amz_date date_stamp host_port raw_query entry name value
+  local amz_date date_stamp host_port entry name value
   local canonical_headers signed_headers canonical_request string_to_sign
   local scope k_secret k_date k_region k_service k_signing signature auth url tmp code
   local entries=() curl_args=()
@@ -560,12 +560,16 @@ signed_empty_request() {
     printf '200' > "${SIGNED_CODE_FILE}"
     return 0
   fi
+  # Clear the previous request's code first, so any early return below reads
+  # as "no response" rather than the last caller's status.
+  printf '000' > "${SIGNED_CODE_FILE}"
 
   host_port="${endpoint#*://}"
   host_port="${host_port%%/*}"
   amz_date="$(date -u +%Y%m%dT%H%M%SZ)"
   date_stamp="${amz_date:0:8}"
-  raw_query="${query}"
+  # The canonical form is percent-encoded, so it is both what gets signed and
+  # what goes on the wire; a raw value with a space would not be a valid URL.
   query="$(canonical_query "${query}")"
 
   entries=("host:${host_port}" "x-amz-content-sha256:${EMPTY_PAYLOAD_SHA256}" "x-amz-date:${amz_date}")
@@ -610,15 +614,17 @@ $(sha256_hex "${canonical_request}")"
     *) echo "unknown framing: ${framing}" >&2; return 1 ;;
   esac
 
-  url="http://${host_port}${path}${raw_query:+?${raw_query}}"
-  tmp="$(mktemp)"
+  url="http://${host_port}${path}${query:+?${query}}"
+  tmp="$(mktemp "${TEST_TMP}/signed-empty.XXXXXX")" || return 1
+  # A curl failure must not abort the caller under errexit before the body
+  # file is removed; keep whatever code -w printed, as signed_request does.
   code="$(curl -sS --max-time "${API_REQUEST_TIMEOUT}" -o "${tmp}" -w '%{http_code}' \
     -H "Host: ${host_port}" \
     -H "x-amz-content-sha256: ${EMPTY_PAYLOAD_SHA256}" \
     -H "x-amz-date: ${amz_date}" \
     -H "Authorization: ${auth}" \
     -H "Expect:" \
-    "${curl_args[@]}" -X "${method}" "${url}")"
+    "${curl_args[@]}" -X "${method}" "${url}")" || true
   [ -n "${code}" ] || code="000"
   printf '%s' "${code}" > "${SIGNED_CODE_FILE}"
   cat "${tmp}"
@@ -1752,10 +1758,19 @@ test_rep122() (
   new_versioned_bucket site2 "${dst}" || return 1
   arn="$(register_replication_target "${src}" "${dst}")" || return 1
   put_replication_rule "${src}" "${arn}" || return 1
+  # Remove the destination so the seeded version can never complete: it stays
+  # PENDING or turns FAILED, and the diff must list it. An empty 200 body would
+  # otherwise pass without proving the handler ran.
+  rm_bucket_force site2 "${dst}"
+  printf 'rep122\n' > "${TEST_TMP}/rep122-v"
+  aws_run_node1 s3api put-object --bucket "${src}" --key pending.bin --body "${TEST_TMP}/rep122-v"
+  assert_aws_ok "put unreplicable object" || return 1
   for path in /rustfs/admin/v3/replication/diff /minio/admin/v3/replication/diff; do
     for framing in chunked length; do
       body="$(signed_empty_request "$(node1_endpoint)" POST "${path}" "bucket=${src}" "${framing}")"
-      [ "$(signed_code)" = "200" ] && jq -se 'all(type == "object")' <<<"${body}" >/dev/null 2>&1 \
+      [ "$(signed_code)" = "200" ] && jq -se 'length > 0 and all(type == "object")
+          and any(.object == "pending.bin" and (.rStatus == "PENDING" or .rStatus == "FAILED"))' \
+          <<<"${body}" >/dev/null 2>&1 \
         || { echo "body-less diff POST ${path} (${framing}): HTTP $(signed_code): ${body}"; return 1; }
     done
   done

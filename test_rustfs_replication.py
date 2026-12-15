@@ -417,7 +417,51 @@ printf 'code=%s\n' "$(signed_code)"
         self.assertIn("SignedHeaders=host;x-amz-content-sha256;x-amz-date,", auth)
         signed = ["host", "x-amz-content-sha256", "x-amz-date"]
         self.assertTrue(auth.endswith("Signature=" + self.expected_signature(signed, headers)), auth)
-        self.assertEqual(args[-1], "http://target:19000/minio/admin/v3/replication/diff?bucket=b1&prefix=a b")
+        # The wire query is the canonical (signed) form, so a space is sent percent-encoded.
+        self.assertEqual(args[-1], "http://target:19000/minio/admin/v3/replication/diff?bucket=b1&prefix=a%20b")
+
+    def run_failing_curl(self, framing):
+        with tempfile.TemporaryDirectory() as temporary:
+            script = r'''
+source "$1/rustfs-replication-test.sh"
+set -euo pipefail
+CAPTURE_DIR="$2"
+curl() {
+  local out=""
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = "-o" ]; then out="$2"; fi
+    shift
+  done
+  printf 'partial' > "${out}"
+  printf '%s\n' "${out}" > "${CAPTURE_DIR}/curl-out"
+  return 7
+}
+printf '200' > "${SIGNED_CODE_FILE}"
+signed_empty_request http://target:19000 POST /x "" "$3" >/dev/null || true
+printf 'code=%s\n' "$(signed_code)"
+printf 'test_tmp=%s\n' "${TEST_TMP}"
+printf 'leftover=%s\n' "$(find "${TEST_TMP}" -name 'signed-empty.*' | wc -l | tr -d ' ')"
+'''
+            result = subprocess.run(
+                ["bash", "-c", script, "_", str(ROOT), temporary, framing],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            values = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+            curl_out = Path(temporary, "curl-out")
+            return values, (curl_out.read_text().strip() if curl_out.exists() else None)
+
+    def test_curl_failure_keeps_errexit_caller_alive_and_cleans_up(self):
+        values, curl_out = self.run_failing_curl("length")
+        self.assertEqual(values["code"], "000")
+        self.assertEqual(values["leftover"], "0")
+        self.assertIsNotNone(curl_out)
+        self.assertTrue(curl_out.startswith(values["test_tmp"] + "/"), curl_out)
+
+    def test_rejected_framing_does_not_report_the_previous_code(self):
+        values, curl_out = self.run_failing_curl("bogus")
+        self.assertEqual(values["code"], "000")
+        self.assertIsNone(curl_out)
 
     def test_extra_headers_are_sent_lowercased_and_signed_in_order(self):
         args = self.run_helper("length", "X-Minio-Source-Mtime:2026-12-14T00:00:00Z",
