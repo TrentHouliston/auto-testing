@@ -588,10 +588,24 @@ def _make_handler(state: _MockS3State):
                     if not up:
                         self._xml_err(404, "NoSuchUpload")
                         return
-                    parts = ["<ListPartsResult><IsTruncated>false</IsTruncated>"]
-                    if state.defect == "list_parts_emits_next_marker":
-                        parts.append("<NextPartNumberMarker>1</NextPartNumberMarker>")
-                    for pnum, (_, etag, _) in sorted(up["parts"].items()):
+                    marker = int(q.get("part-number-marker", "0"))
+                    limit = int(q.get("max-parts", "1000"))
+                    remaining = sorted(number for number in up["parts"] if number > marker)
+                    page = remaining[:limit]
+                    truncated = len(remaining) > len(page)
+                    next_marker = page[-1] if page else 0
+                    if not page and state.defect == "list_parts_nonzero_empty_marker":
+                        next_marker = 1
+                    elif truncated and state.defect == "list_parts_wrong_page_marker":
+                        next_marker = remaining[-1]
+                    elif page and not truncated and state.defect == "list_parts_final_marker_is_count":
+                        next_marker = len(page)
+                    reported = truncated and state.defect != "list_parts_premature_end"
+                    parts = [f"<ListPartsResult><IsTruncated>{str(reported).lower()}</IsTruncated>"]
+                    if not (page and not truncated and state.defect == "list_parts_missing_final_marker"):
+                        parts.append(f"<NextPartNumberMarker>{next_marker}</NextPartNumberMarker>")
+                    for pnum in page:
+                        _, etag, _ = up["parts"][pnum]
                         parts.append(f"<Part><PartNumber>{pnum}</PartNumber><ETag>{etag}</ETag></Part>")
                     parts.append("</ListPartsResult>")
                     self._send(200, "".join(parts).encode(), {"Content-Type": "application/xml"})
@@ -848,7 +862,11 @@ class S3CompatRegressionsTest(unittest.TestCase):
             ("S3C-1414", "no_listbucket_returns_404"),
             ("S3C-1415", "double_slash_prefix_400"),
             ("S3C-1415", "zero_byte_prefix_loop"),
-            ("S3C-1415", "list_parts_emits_next_marker"),
+            ("S3C-1415", "list_parts_nonzero_empty_marker"),
+            ("S3C-1415", "list_parts_wrong_page_marker"),
+            ("S3C-1415", "list_parts_final_marker_is_count"),
+            ("S3C-1415", "list_parts_missing_final_marker"),
+            ("S3C-1415", "list_parts_premature_end"),
             ("S3C-1415", "list_uploads_unencoded"),
             ("S3C-1415", "post_location_space"),
             ("S3C-1416", "cors_missing_vary_origin"),
