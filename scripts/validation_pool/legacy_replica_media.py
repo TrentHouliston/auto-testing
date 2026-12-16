@@ -70,10 +70,20 @@ def snapshot(path, bucket, version):
                 tags=[{"key": key, "value": value} for key, value in parse_qsl(tag_header, keep_blank_values=True)])
 
 
-def bucket_generation(binary, roots, bucket, export, run):
-    args = [part for root in roots for part in ("--path", str(root))]
-    run(str(binary), "inspect", "bucket-meta", "--bucket", bucket, *args, "--raw", "--out", str(export))
-    metadata = msgpack.unpackb((export / ".metadata.bin").read_bytes()[4:], raw=False)
+def bucket_generation(binary, image, roots, bucket, export, run):
+    # The inspector is the candidate binary and needs the same pinned userspace as the server.
+    isolated_output = export.parent / "bucket-exports"
+    isolated_output.mkdir(exist_ok=True)
+    mounts = ["--mount", f"type=bind,source={binary.resolve()},target=/opt/rustfs,readonly",
+              "--mount", f"type=bind,source={isolated_output.resolve()},target=/out"]
+    paths = []
+    for index, root in enumerate(roots):
+        container_path = f"/drive{index}"
+        mounts.extend(("--mount", f"type=bind,source={root.resolve()},target={container_path},readonly"))
+        paths.extend(("--path", container_path))
+    run("docker", "run", "--rm", "--pull=never", "--network", "none", *mounts, "--entrypoint", "/opt/rustfs", image,
+        "inspect", "bucket-meta", "--bucket", bucket, *paths, "--raw", "--out", "/out/" + export.name)
+    metadata = msgpack.unpackb((isolated_output / export.name / ".metadata.bin").read_bytes()[4:], raw=False)
     value = UUID(bytes=metadata["BucketIncarnationID"])
     require(value.int, "A current bucket incarnation is required")
     return str(value)

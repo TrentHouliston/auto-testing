@@ -310,8 +310,8 @@ def exercise(args, image, scratch, beta, old, candidate, new, rc, output):
         verify_binaries(cluster, dict.fromkeys(NODES, new["binarySha256"]), "upgraded")
         with cluster.s3(1) as client:
             client.put_bucket_tagging(Bucket=SOURCE, Tagging={"TagSet": [{"Key": "fixture", "Value": "legacy"}]})
-        source_id = media.bucket_generation(candidate, drive_paths(cluster, 1), SOURCE, scratch / "source-generation", pool.run)
-        target_id = media.bucket_generation(candidate, drive_paths(cluster, 2), TARGET, scratch / "target-generation", pool.run)
+        source_id = media.bucket_generation(candidate, image, drive_paths(cluster, 1), SOURCE, scratch / "source-generation", pool.run)
+        target_id = media.bucket_generation(candidate, image, drive_paths(cluster, 2), TARGET, scratch / "target-generation", pool.run)
         stages["upgraded"] = readback(cluster, rows)
         pool.require(stages["legacy"]["inventories"] == stages["upgraded"]["inventories"], "Upgrade changed version inventory")
 
