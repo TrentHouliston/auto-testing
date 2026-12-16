@@ -7,7 +7,7 @@ from botocore.exceptions import ClientError
 
 from . import expansion_gate as pool
 from .upgrade_expansion import Plan, verify_binaries
-from .upgrade_integrity import Ledger, create_fixture_bucket, payload, put, wait_fixture_write_quorum
+from .upgrade_integrity import Ledger, create_fixture_bucket, payload, put, wait_fixture_object_reads, wait_fixture_write_quorum
 
 BUCKET = "legacy-usage-quota-check"
 SEED = 48 * 1024
@@ -103,6 +103,7 @@ def run_case(plan, source, target, digests, image, evidence, scratch, results, *
         cluster.replace_binary(nodes, source, "source-quota-restart")
         cluster.wait_ready(nodes)
         verify_binaries(cluster, dict.fromkeys(nodes, digests["source"]), "source-quota-restart")
+        wait_fixture_object_reads(cluster, nodes, "source-quota-restart", BUCKET, "legacy-body", ledger.plain[BUCKET]["legacy-body"])
         ledger.checkpoint(cluster, nodes, "source-quota-restart")
 
         def legacy_ready():
@@ -185,23 +186,26 @@ def main():
     parser.add_argument("--intermediate-plan", type=Path)
     parser.add_argument("--scratch", type=Path, required=True)
     parser.add_argument("--stats-first", action="store_true")
+    parser.add_argument("--artifact-cache", type=Path, help="Read verified packages and the cached Docker image")
     args = parser.parse_args()
     plan = Plan.load(args.config.resolve(strict=True), ("upgrade-only",))
     intermediate_plan = Plan.load(args.intermediate_plan.resolve(strict=True), ("upgrade-only",)) if args.intermediate_plan else None
     args.evidence_dir.mkdir(parents=True, exist_ok=False)
     report = {"pass": False, "fixture": "real beta.11 legacy usage before target scanner starts"}
     try:
-        pool.run("docker", "pull", plan.fixture_image, timeout=600)
+        cache = args.artifact_cache.resolve(strict=True) if args.artifact_cache else None
+        if cache is None:
+            pool.run("docker", "pull", plan.fixture_image, timeout=600)
         image = pool.run("docker", "image", "inspect", "--format", "{{.Id}}", plan.fixture_image)
         with TemporaryDirectory(prefix="rustfs-legacy-scanner-artifacts-", dir=args.scratch) as artifact_dir:
             root = Path(artifact_dir)
-            source, report["source"] = plan.source.prepare(root / "source", image)
-            target, report["target"] = plan.target.prepare(root / "target", image)
+            source, report["source"] = plan.source.prepare(root / "source", image, cache=cache)
+            target, report["target"] = plan.target.prepare(root / "target", image, cache=cache)
             digests = {item: report[item]["binarySha256"] for item in ("source", "target")}
             intermediate = None
             if intermediate_plan is not None:
                 pool.require(intermediate_plan.source.sha256 == plan.source.sha256, "Intermediate source differs")
-                intermediate, report["intermediate"] = intermediate_plan.target.prepare(root / "intermediate", image)
+                intermediate, report["intermediate"] = intermediate_plan.target.prepare(root / "intermediate", image, cache=cache)
                 digests["intermediate"] = report["intermediate"]["binarySha256"]
                 report["fixture"] = "on-disk half-migration produced by the intermediate official release"
             run_case(plan, source, target, digests, image, args.evidence_dir, args.scratch, report,

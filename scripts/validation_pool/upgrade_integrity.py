@@ -400,6 +400,45 @@ def expect_absent(s3, bucket, key):
             raise AssertionError(f"{bucket}/{key}: a deleted object is visible")
 
 
+def wait_fixture_object_reads(cluster, nodes, label, bucket, key, expected):
+    """Establish that an existing fixture is readable after a known topology change."""
+    observations = {}
+
+    def readable():
+        for node in nodes:
+            with cluster.s3(node) as s3:
+                try:
+                    listing = s3.list_objects_v2(Bucket=bucket, Prefix=key, MaxKeys=2)
+                    require(
+                        any(item["Key"] == key and item["Size"] == expected.size for item in listing.get("Contents", [])),
+                        f"{label}: node {node} did not list {bucket}/{key} with its expected size",
+                    )
+                    verify_object(s3, bucket, key, expected)
+                except ClientError as error:
+                    metadata = error.response["ResponseMetadata"]
+                    headers = metadata.get("HTTPHeaders", {})
+                    status = metadata["HTTPStatusCode"]
+                    observations.setdefault(node, []).append({
+                        "status": status,
+                        "operation": error.operation_name,
+                        "code": error.response["Error"].get("Code"),
+                        "requestId": metadata.get("RequestId") or headers.get("x-amz-request-id"),
+                        "readinessPending": headers.get("x-rustfs-readiness-pending"),
+                    })
+                    if status != 503:
+                        raise
+                else:
+                    observations.setdefault(node, []).append({"status": 200, "sha256": expected.sha256})
+        return all(observations[node][-1]["status"] == 200 for node in nodes)
+
+    try:
+        wait_for(f"{label} object reads on nodes {nodes}", readable, timeout=45, poll_interval=1)
+    finally:
+        write_json(cluster.evidence / f"{label}-read-readiness.json", {
+            "bucket": bucket, "key": key, "nodes": observations,
+        })
+
+
 def wait_fixture_write_quorum(cluster, nodes, label):
     path = "/minio/health/cluster"
     observations = {}

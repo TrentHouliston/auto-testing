@@ -1254,13 +1254,17 @@ def frozen_tier_add_failure(artifact, error):
         return None
     if "HTTP 500:" not in error or "<Code>TierAddFailed</Code>" not in error:
         return None
-    if ("Remote tier mutation prepare failed:" in error
-            and "Lock acquisition timeout for resource" in error
-            and ".rustfs.sys/tier/mutation-intents/records/" in error):
+    intent_lock_timeout = (
+        "Lock acquisition timeout for resource" in error
+        and ".rustfs.sys/tier/mutation-intents/records/" in error
+    )
+    if "Remote tier mutation prepare failed:" in error and intent_lock_timeout:
         return "prepare-lock-timeout"
-    if ("Remote tier mutation commit failed: Remote tier mutation committed replay failed:" in error
-            and "tier mutation peer store error: Precondition failed" in error):
-        return "commit-replay-precondition"
+    if "Remote tier mutation commit failed: Remote tier mutation committed replay failed:" in error:
+        if "tier mutation peer store error: Precondition failed" in error:
+            return "commit-replay-precondition"
+        if "tier mutation peer store error: Lock error:" in error and intent_lock_timeout:
+            return "commit-replay-lock-timeout"
     return None
 
 

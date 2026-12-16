@@ -12,7 +12,7 @@ from . import expansion_gate as pool
 from .upgrade_integrity import (
     Version, create_fixture_bucket, delete_noncurrent_version, delete_with_marker, expect_absent, list_pages, local_object_reads,
     overwrite_version, payload, put, seed_versions, stream_digest, verify_object, verify_version_inventory, verify_versions,
-    wait_fixture_write_quorum,
+    wait_fixture_object_reads, wait_fixture_write_quorum,
 )
 
 EXPIRY_BUCKET = "upgrade-expiry"
@@ -69,6 +69,7 @@ def missing_node_shards(cluster, node, ledger, active, label, phases):
     with cluster.s3(group[0]) as s3:
         _, ledger.plain[pool.BUCKET][key] = put(s3, pool.BUCKET, key, payload(key, 3 * 1024 * 1024))
     pool.require(not node_shards(cluster, node, key), f"{label}: target already contains shards")
+    wait_fixture_object_reads(cluster, group, label, pool.BUCKET, key, ledger.plain[pool.BUCKET][key])
     ledger.record_checkpoint(cluster, group, label, phases)
     return Fault("heal", node, key=key)
 
