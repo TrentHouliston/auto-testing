@@ -171,6 +171,7 @@ class Features:
         self.replica_pending_deletes = []
         self.replica_delete_receipts = []
         self.replica_purged_versions = []
+        self.source_replica_property_mismatches = {}
 
     def _cli(self, cluster, *args):
         config = cluster.sandbox / "rc-config"
@@ -370,7 +371,7 @@ class Features:
 
         def exact_replica():
             properties = []
-            with cluster.s3(self.replica) as remote, local_object_reads(remote):
+            with cluster.s3(self.replica) as remote, local_object_reads(remote, include_tagging=True):
                 try:
                     verify_versions(remote, REPL_BUCKET, versions, replica_properties=properties)
                 except (AssertionError, ClientError) as error:
@@ -393,7 +394,7 @@ class Features:
 
     def _record_unconverged_payloads(self, cluster, label, versions):
         checks = []
-        with cluster.s3(self.replica) as remote, local_object_reads(remote):
+        with cluster.s3(self.replica) as remote, local_object_reads(remote, include_tagging=True):
             for row in versions:
                 if row.data is None:
                     continue
@@ -464,12 +465,24 @@ class Features:
                                  self._check_source_marker_reads, cluster, nodes, ledger, label)
 
     def _record_replica(self, cluster, label, receipt):
-        if receipt["propertyMismatches"]:
+        mismatches = receipt["propertyMismatches"]
+        if label == "source":
+            self.source_replica_property_mismatches = {
+                (row["key"], row["versionId"], row["property"]): row.copy() for row in mismatches
+            }
+        if mismatches:
             failure = self.phases.setdefault("replication-object-properties", {
                 "pass": False, "error": "Replica metadata or tags differ after inventory and payload verification",
-                "mismatchCounts": {},
+                "mismatchCounts": {}, "observedAtSourceBeforeUpgradeOrExpansion": {},
             })
-            failure["mismatchCounts"][label] = len(receipt["propertyMismatches"])
+            failure["mismatchCounts"][label] = len(mismatches)
+            matching_source = 0
+            for row in mismatches:
+                identity = (row["key"], row["versionId"], row["property"])
+                observed = row == self.source_replica_property_mismatches.get(identity)
+                row["observedAtSourceBeforeUpgradeOrExpansion"] = observed
+                matching_source += observed
+            failure["observedAtSourceBeforeUpgradeOrExpansion"][label] = matching_source
         pool.write_json(cluster.evidence / f"{label}-replication.json", receipt)
 
     def checkpoint(self, cluster, nodes, ledger, label, timeout):
