@@ -121,8 +121,8 @@ def seed(cluster, fixture, body):
         pool.wait_for(f"beta.11 recorded replication for {fixture.key}", lambda: (
             source.head_object(Bucket=SOURCE, Key=fixture.key, VersionId=version).get("ReplicationStatus") in ("COMPLETE", "COMPLETED")
         ), 60)
-    return {"sourceVersion": version, "targetVersion": version, "checksum": checksum,
-            "sourceRequest": put["ResponseMetadata"].get("RequestId") or request_witness, "signedAt": authored[0][0],
+    return {"key": fixture.key, "sourceVersion": version, "targetVersion": version, "checksum": checksum,
+            "body": (len(body), sha256(body).hexdigest()), "sourceRequest": put["ResponseMetadata"].get("RequestId") or request_witness, "signedAt": authored[0][0],
             "source": stored_snapshot(cluster, 1, SOURCE, fixture.key, version),
             "target": stored_snapshot(cluster, 2, TARGET, fixture.key, version)}
 
@@ -136,22 +136,21 @@ def inventory(client, bucket):
     return sorted(entries)
 
 
-def readback(cluster, rows, body):
+def readback(cluster, rows):
     report = {"source": {}, "target": {}, "inventories": {}}
-    expected = (len(body), sha256(body).hexdigest())
     for node, bucket, side in ((1, SOURCE, "source"), (2, TARGET, "target")):
         with cluster.s3(node) as client, local_object_reads(client, include_tagging=True):
             report["inventories"][side] = inventory(client, bucket)
-            for key, row in rows.items():
-                version = row[side + "Version"]
+            for name, row in rows.items():
+                key, version = row["key"], row[side + "Version"]
                 args = dict(Bucket=bucket, Key=key, VersionId=version)
                 length, digest = stream_digest(client.get_object(**args))
-                pool.require((length, digest) == expected, f"{side} {key}@{version} changed full contents")
+                pool.require((length, digest) == row["body"], f"{side} {key}@{version} changed full contents")
                 head = client.head_object(**args, ChecksumMode="ENABLED")
                 tag_result = client.get_object_tagging(**args)
                 pool.require(head["VersionId"] == version and tag_result["VersionId"] == version,
                              f"{side} {key} returned a different version")
-                report[side][key] = {
+                report[side][name] = {
                     "version": version, "bytes": length, "sha256": digest,
                     "metadata": head.get("Metadata", {}), "crc32": head.get("ChecksumCRC32"), "sha256Protocol": head.get("ChecksumSHA256"),
                     "checksumType": head.get("ChecksumType"),
@@ -224,7 +223,7 @@ def tool_report(cluster, args, state, stage):
     with path.open("w") as stream:
         run_tool(cluster, args.tool, state, "report", stdout=stream)
     lines = [json.loads(line) for line in path.read_text().splitlines()]
-    return lines[0], {line["key"]: line for line in lines[1:] if line["type"] == "version"}
+    return lines[0], {(line["key"], line["version_id"]): line for line in lines[1:] if line["type"] == "version"}
 
 
 def check_outcomes(stages, diagnostics, rows):
@@ -283,7 +282,20 @@ def exercise(args, image, scratch, beta, old, candidate, new, rc, output):
         with capture(cluster, 2, capture_path) as peer:
             for case in CASES:
                 rows[case.key] = seed(cluster, case, body)
-        stages["legacy"] = readback(cluster, rows, body)
+            successor = payload("beta11-newer-version-of-first-fixture", len(body))
+            rows["first-key-successor"] = seed(cluster, FixtureCase("01-paired", tags=False), successor)
+        with cluster.s3(1) as client:
+            deleted = client.delete_object(Bucket=SOURCE, Key="09-marker-only")
+        pool.require(deleted.get("DeleteMarker") is True, "The original inventory fixture has no delete marker")
+        with cluster.s3(2) as peer:
+            pool.wait_for("the beta.11 delete marker arrives at the target", lambda: any(
+                marker["VersionId"] == deleted["VersionId"]
+                for marker in peer.list_object_versions(Bucket=TARGET, Prefix="09-marker-only").get("DeleteMarkers", [])
+            ), 45)
+        stages["legacy"] = readback(cluster, rows)
+        pool.require(any(category == "Versions" and key == "01-paired" and version == rows["01-paired"]["sourceVersion"]
+                         and not latest for category, key, version, latest, _ in stages["legacy"]["inventories"]["source"]),
+                     "The repaired fixture must be noncurrent")
         for case in CASES:
             key = case.key
             row = rows[key]
@@ -305,7 +317,7 @@ def exercise(args, image, scratch, beta, old, candidate, new, rc, output):
             client.put_bucket_tagging(Bucket=SOURCE, Tagging={"TagSet": [{"Key": "fixture", "Value": "legacy"}]})
         source_id = media.bucket_generation(candidate, drive_paths(cluster, 1), SOURCE, scratch / "source-generation", pool.run)
         target_id = media.bucket_generation(candidate, drive_paths(cluster, 2), TARGET, scratch / "target-generation", pool.run)
-        stages["upgraded"] = readback(cluster, rows, body)
+        stages["upgraded"] = readback(cluster, rows)
         pool.require(stages["legacy"]["inventories"] == stages["upgraded"]["inventories"], "Upgrade changed version inventory")
 
         # Start from a real legacy replica, then model a receiver-assigned UUID and its trusted ledger mapping.
@@ -319,7 +331,7 @@ def exercise(args, image, scratch, beta, old, candidate, new, rc, output):
         cluster.start(NODES)
         cluster.wait_ready(NODES)
         wait_fixture_write_quorum(cluster, NODES, "legacy-replica-mapped-baseline")
-        stages["mapped_baseline"] = readback(cluster, rows, body)
+        stages["mapped_baseline"] = readback(cluster, rows)
 
         receipts = scratch / "trusted.jsonl"
         receipts.write_text("".join(json.dumps(row) + "\n" for row in make_receipts(rows, source_id, target_id, body)))
@@ -328,39 +340,44 @@ def exercise(args, image, scratch, beta, old, candidate, new, rc, output):
         run_tool(cluster, args.tool, state, "preview", *common, "--receipts", str(receipts), "--max-pages", "1")
         summary, _ = tool_report(cluster, args, state, "inventory-interrupted")
         pool.require(not summary["scan_complete"] and summary["versions"] == 2, "Preview did not stop at one page")
-        stages["inventory_interrupted"] = readback(cluster, rows, body)
+        stages["inventory_interrupted"] = readback(cluster, rows)
         run_tool(cluster, args.tool, state, "preview", *common)
         summary, indexed = tool_report(cluster, args, state, "inventory-complete")
-        pool.require(summary["scan_complete"] and summary["versions"] == len(rows), "Inventory resumed with missing versions")
-        pool.require(indexed[key]["preview"]["version_identity"] == "recorded_target_version"
-                     and indexed[key]["preview"]["target_version_id"] == mapped, "Preview did not use the precise version mapping")
-        stages["preview"] = readback(cluster, rows, body)
+        pool.require(summary["scan_complete"] and summary["versions"] == len(rows) + 1, "Inventory resumed with missing versions")
+        marker = indexed[("09-marker-only", deleted["VersionId"])]
+        pool.require(marker["preview"]["reason"] == "delete_marker" and not marker["actions"],
+                     "Inventory must report delete markers without repair actions")
+        mapping = indexed[(key, rows[key]["sourceVersion"])]["preview"]
+        pool.require(mapping["version_identity"] == "recorded_target_version"
+                     and mapping["target_version_id"] == mapped, "Preview did not use the precise version mapping")
+        stages["preview"] = readback(cluster, rows)
         pool.require(stages["mapped_baseline"] == stages["inventory_interrupted"] == stages["preview"], "Read-only inventory changed data")
 
         first = "03-later-tags"
         with cluster.s3(2) as peer:
             peer.put_object_tagging(Bucket=TARGET, Key=first, VersionId=rows[first]["targetVersion"],
                                     Tagging={"TagSet": [{"Key": "fixture", "Value": "later-local-change"}]})
-        stages["before_apply"] = readback(cluster, rows, body)
+        stages["before_apply"] = readback(cluster, rows)
         run_tool(cluster, args.tool, state, "apply", "--limit", "1", "--rate", "30", interrupt=True)
         summary, _ = tool_report(cluster, args, state, "apply-interrupted")
         pool.require(summary["actions"].get("in_progress", {}).get("count") == 1
                      and summary["actions"].get("ready", {}).get("count", 0) > 0,
                      f"Process interruption did not preserve the pending acknowledgement: {summary}")
-        stages["apply_interrupted"] = readback(cluster, rows, body)
+        stages["apply_interrupted"] = readback(cluster, rows)
         pool.require(stages["apply_interrupted"]["target"]["01-paired"]["tagging"] == {"fixture": "original"},
                      "The acknowledged repair had not reached the target before interruption")
         run_tool(cluster, args.tool, state, "apply", "--limit", "100", "--rate", "30")
-        _, diagnostics = tool_report(cluster, args, state, "apply-resumed")
-        stages["resumed"] = readback(cluster, rows, body)
+        _, indexed = tool_report(cluster, args, state, "apply-resumed")
+        diagnostics = {name: indexed[(row["key"], row["sourceVersion"])] for name, row in rows.items()}
+        stages["resumed"] = readback(cluster, rows)
         run_tool(cluster, args.tool, state, "apply", "--limit", "100", "--rate", "30")
-        stages["replayed"] = readback(cluster, rows, body)
+        stages["replayed"] = readback(cluster, rows)
         cluster.stop(NODES)
         cluster.start(NODES)
         cluster.wait_ready(NODES)
         wait_fixture_write_quorum(cluster, NODES, "legacy-replica-batch-restart")
         verify_binaries(cluster, dict.fromkeys(NODES, new["binarySha256"]), "post-restart")
-        stages["restarted"] = readback(cluster, rows, body)
+        stages["restarted"] = readback(cluster, rows)
         output["outcomes"] = {name: item["actions"] for name, item in diagnostics.items()}
         output["mapped_fixture"] = {"source_version": rows[key]["sourceVersion"], "target_version": mapped}
         check_outcomes(stages, diagnostics, rows)
