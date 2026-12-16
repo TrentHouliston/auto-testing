@@ -772,6 +772,7 @@ run_all_bucket_tests() {
   run_test REP-113 "ExistingObjectResyncReportsRefusedVersion" test_rep113
   run_test REP-115 "RejectedDeleteMarkerResync"         test_rep115
   run_test REP-116 "ExpiredRetentionStopsAutomaticRetry" test_rep116
+  run_test REP-124 "DeletedTargetStatusStopsPinning"   test_rep124
   run_test REP-114 "ReplicaDeleteMarkerRedelivery"      test_rep114
 }
 
@@ -1364,6 +1365,47 @@ test_rep113() (
   jq -e '([.Versions[]?.Key] == ["allowed.bin"])' <<< "${AWS_OUT}" >/dev/null \
     || { echo "destination has unexpected versions: ${AWS_OUT}"; return 1; }
 
+)
+
+# A version keeps one replication status per target. After its target is
+# deleted, that target's last FAILED must stop deciding the version's status
+# once the version is on the current target; otherwise HEAD reports FAILED
+# forever and the scanner requeues the version every cycle (rustfs#10476).
+test_rep124() (
+  local src="rep124-src-$$" old_dst="rep124-old-$$" new_dst="rep124-new-$$" old_arn new_arn body
+  trap 'rm_bucket_force main "${src}"; rm_bucket_force site2 "${old_dst}"; rm_bucket_force site2 "${new_dst}"' EXIT
+
+  new_versioned_bucket main "${src}" || return 1
+  new_versioned_bucket site2 "${old_dst}" || return 1
+  new_versioned_bucket site2 "${new_dst}" || return 1
+  old_arn="$(register_replication_target "${src}" "${old_dst}")" || return 1
+  put_replication_rule "${src}" "${old_arn}" || return 1
+  # Without its bucket the old target refuses the write.
+  rm_bucket_force site2 "${old_dst}"
+  if bucket_exists site2 "${old_dst}"; then echo "could not delete ${old_dst} on site2"; return 1; fi
+  printf 'rep124\n' > "${TEST_TMP}/rep124-v"
+  aws_run s3api put-object --bucket "${src}" --key pinned.bin --body "${TEST_TMP}/rep124-v"
+  assert_aws_ok "put pinned.bin" || return 1
+  aws_wait_ep "${API_ENDPOINT}" "pinned.bin FAILED against the old target" --expect-true \
+    s3api head-object --bucket "${src}" --key pinned.bin --query 'ReplicationStatus == `"FAILED"`' --output text \
+    || return 1
+
+  # Move the rule to a new target, delete the old target, and copy the
+  # existing version to the new one.
+  new_arn="$(register_replication_target "${src}" "${new_dst}")" || return 1
+  put_replication_rule "${src}" "${new_arn}" || return 1
+  node1_admin_api DELETE "/rustfs/admin/v3/remove-remote-target" "bucket=${src}&arn=${old_arn}" >/dev/null
+  case "$(signed_code)" in
+    200|204) ;;
+    *) echo "remove-remote-target HTTP $(signed_code)"; return 1 ;;
+  esac
+  body="$(node1_admin_api PUT "/${src}" "replication-reset")"
+  [ "$(signed_code)" = "200" ] || { echo "replication-reset HTTP $(signed_code): ${body}"; return 1; }
+  aws_wait_ep "${SITE2_ENDPOINT}" "pinned.bin replicated to the new target" \
+    s3api head-object --bucket "${new_dst}" --key pinned.bin || return 1
+
+  aws_wait_ep "${API_ENDPOINT}" "pinned.bin reports COMPLETED once the deleted target no longer counts" --expect-true \
+    s3api head-object --bucket "${src}" --key pinned.bin --query 'ReplicationStatus == `"COMPLETED"`' --output text
 )
 
 test_rep114() {
