@@ -52,6 +52,17 @@ if [[ "$ready" != true ]]; then
   exit 1
 fi
 
+completion_counts() {
+  s3 --fail "$endpoint/rustfs/admin/v3/realtime?types=512&by-host=true&n=1" |
+    jq -e '
+      if .errors != [] or (.aggregated.http.requests | type) != "array" then
+        error("missing HTTP request counters")
+      else
+        [.aggregated.http.requests[] | select(.method == "POST" and .outcome == "2xx")] |
+        [([.[] | select(.operation == "s3:CompleteMultipartUpload") | .total] | add // 0),
+         ([.[] | select(.operation == "unknown") | .total] | add // 0)]
+      end'
+}
 bucket="$endpoint/multipart-etag-case"
 status=$(s3 --request PUT --output "$scratch/response" --write-out '%{http_code}' "$bucket")
 [[ "$status" == 200 ]] || { echo "CreateBucket: expected HTTP 200, got $status" >&2; exit 1; }
@@ -118,10 +129,22 @@ for version in 1.0 1.1; do
   status=$(s3 --head --output /dev/null --write-out '%{http_code}' "$object")
   [[ "$status" == 404 ]] || { echo "Rejected completion published an object (HTTP $status)" >&2; exit 1; }
 
+  if [[ ${RUSTFS_EXPECT_COMPLETION_METRICS:-false} == true ]]; then
+    before=$(completion_counts)
+  fi
   status=$(complete_multipart "$upload_url" "$first_etag" "$last_etag")
   if [[ "$status" != 200 ]] || ! grep -Fq '<CompleteMultipartUploadResult' "$scratch/response"; then
     echo "CompleteMultipartUpload: expected a successful HTTP 200 result with both wire ETags, got $status" >&2
     exit 1
+  fi
+  if [[ ${RUSTFS_EXPECT_COMPLETION_METRICS:-false} == true ]]; then
+    after=$(completion_counts)
+    if ! jq -en --argjson before "$before" --argjson after "$after" \
+      '$after[0] == $before[0] + 1 and $after[1] == $before[1]' >/dev/null; then
+      echo "CompleteMultipartUpload: unexpected HTTP counter change: $before -> $after" >&2
+      exit 1
+    fi
+    printf 'PASS s3.multipart-completion-http-metrics (HTTP/%s)\n' "$version"
   fi
   s3 --fail --output "$scratch/object" "$object"
   cmp "$scratch/expected" "$scratch/object"
