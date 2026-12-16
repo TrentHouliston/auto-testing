@@ -78,6 +78,7 @@ on:
       - rustfs-replication-test.sh
       - rustfs-storage-test.sh
       - rustfs-tier-test.sh
+      - scripts/tier_remove_long_proof.py
       - test_rustfs_tier.sh
       - test_validation_scanner_usage.sh
       - test_validation_scanner_usage.py
@@ -182,6 +183,7 @@ on:
       - rustfs-replication-test.sh
       - rustfs-storage-test.sh
       - rustfs-tier-test.sh
+      - scripts/tier_remove_long_proof.py
       - test_rustfs_tier.sh
       - test_validation_scanner_usage.sh
       - test_validation_scanner_usage.py

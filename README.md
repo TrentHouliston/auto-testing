@@ -648,6 +648,26 @@ python3 -m unittest -v test_rustfs_tier_report.py
 
 The case then deletes both remaining versions and the marker in one batch, checks per-object results, waits for natural remote cleanup, and removes the tier. Remote cleanup and tier removal each have a 180-second deadline.
 
+### TIER-116..118 · Tier removal during a long reference scan
+
+[Issue #10514](https://github.com/rustfs/rustfs/issues/10514) covers an empty remote tier whose reference scan outlives the original 900-second Prepared deadline. Each standalone case runs two disposable RustFS processes on an isolated Linux host. Use Python 3.11+, a local filesystem with file leases (such as tmpfs), and a private IPv4 address assigned to the host. Replace the example address below. The release binary rejects loopback tier destinations. The source listens on loopback and the target binds to the selected address on an ephemeral port.
+
+```bash
+python3 -B scripts/tier_remove_long_proof.py --case TIER-116 --rustfs-binary /path/to/rustfs --target-host 10.105.14.2
+python3 -B scripts/tier_remove_long_proof.py --case TIER-117 --rustfs-binary /path/to/test-rustfs --target-host 10.105.14.2
+python3 -B scripts/tier_remove_long_proof.py --case TIER-118 --rustfs-binary /path/to/rustfs --target-host 10.105.14.2
+```
+
+- **TIER-116 · TierRemoveLongProof** is the default. Allow 25 minutes and at least 512 open files. Linux file leases briefly delay individual metadata reads. The case observes a blocked concurrent update and a fresh read and conflict after 900 seconds. A single ordinary DELETE must succeed without retries.
+- **TIER-117 · TierRemoveIdleTimeout** needs a debug build with the proposed `e2e-test-hooks` proof barrier. Allow 20 minutes. Hold the first completed bucket for 15 seconds, then require new progress on the second and a reset idle clock. The same removal must remain active past the original deadline, then return 504 `TierProofStalled` after 900 seconds without progress. A late cancel must return 409 `TierMutationNotCancelable`.
+- **TIER-118 · TierRemoveCancel** briefly holds a read using a Linux file lease. An unknown ID must leave the active removal unchanged. Cancelling its actual ID must return 202 and the original DELETE must return 409 `TierMutationCancelled`. Replaying that cancellation during a new removal must return the old terminal state and leave the new ID active. Cancelling after commit must fail with 409 `TierMutationNotCancelable`.
+
+TIER-117 and TIER-118 require the proposed tier mutation status and cancellation API. Both verify that the aborted attempt leaves no active mutation, preserves the tier and all hot controls, and keeps the remote bucket empty. A fresh ordinary removal must succeed before restart. All three cases verify tier absence immediately and after restart, unchanged control bytes and an empty remote bucket.
+
+For TIER-117 the runner sets `RUSTFS_E2E_TIER_PROOF_BARRIER_DIR` only on the initial source. The test build consumes `arm.json` containing a random nonce, tier and two bucket names. After each specified bucket advances the proof, the scanner publishes `reached.<nonce>.<index>.json` with `nonce`, `bucket`, `mutationId` and `progressSeq` and waits for `release.<nonce>.<index>` or cancellation. Indices start at 1. The supervisor and clock keep running. The runner releases the second barrier only during cleanup.
+
+Missing endpoints or hooks, incomplete evidence, client timeouts and incorrect business error codes fail the run. These standalone cases are outside the two-topology report. Run the fast contract tests with `python3 -B -m unittest -v test_validation_tier_remove_long_proof.py`.
+
 ## Standalone regression and probe runners
 
 In addition to the shell cluster harnesses, zero-dependency Python 3.12 standalone runners live under `scripts/` (backed by `scripts/lib/s3_sigv4.py`) with matching local stub/mutation `unittest` suites:
