@@ -42,7 +42,7 @@ class FixtureCase:
 
 CASES = (
     FixtureCase("01-paired", receipts=("tags", "crc32")),
-    FixtureCase("02-mapped", receipts=("tags", "crc32")),
+    FixtureCase("02-mapped", receipts=("crc32", "tags")),
     FixtureCase("03-later-tags", receipts=("tags",)),
     FixtureCase("04-mismatched-mapping", receipts=("tags",)),
     FixtureCase("05-no-receipt"),
