@@ -9,6 +9,7 @@ import select
 from signal import SIGINT
 from socket import inet_ntoa
 import subprocess
+import time
 from urllib.parse import parse_qs, urlsplit
 
 import dpkt
@@ -18,24 +19,36 @@ from scripts.validation_pool import expansion_gate as pool
 
 @contextmanager
 def capture(cluster, peer, path):
-    network_id = pool.run("docker", "network", "inspect", "--format", "{{.Id}}", cluster.network)
-    network_ip = json.loads(pool.run("docker", "inspect", "--format", "{{json .NetworkSettings.Networks}}", cluster.name(peer)))
-    address = network_ip[cluster.network]["IPAddress"]
-    with subprocess.Popen([
-        "tcpdump", "-n", "-U", "-Z", "root", "-B", "4096", "-i", f"br-{network_id[:12]}", "-w", str(path),
-        "tcp", "and", "host", address, "and", "port", "9000",
-    ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
+    peer_name = cluster.name(peer)
+    pod_pid = pool.run("docker", "inspect", "--format", "{{.State.Pid}}", peer_name)
+    networks = json.loads(pool.run("docker", "inspect", "--format", "{{json .NetworkSettings.Networks}}", peer_name))
+    address = networks[cluster.network]["IPAddress"]
+    with path.open("xb") as output, subprocess.Popen([
+        "nsenter", "--target", pod_pid, "--net", "tcpdump", "-n", "-U", "-Z", "root", "-B", "4096",
+        "-i", "eth0", "-w", "-", "tcp", "and", "host", address, "and", "port", "9000",
+    ], stdout=output, stderr=subprocess.PIPE) as proc:
+        started = False
+        diagnostics = bytearray()
         try:
-            ready, _, _ = select.select([proc.stderr], [], [], 8)
-            pool.require(ready and b"listening on" in proc.stderr.readline(), "Capture did not bind the fixture bridge")
+            deadline = time.monotonic() + 8
+            while not started and time.monotonic() < deadline:
+                ready, _, _ = select.select([proc.stderr], [], [], max(0, deadline - time.monotonic()))
+                line = proc.stderr.readline() if ready else b""
+                if not line:
+                    break
+                diagnostics.extend(line)
+                started = b"listening on" in line
+            pool.require(started, f"Capture did not bind the fixture receiver: {diagnostics.decode(errors='replace')}")
             yield address
         finally:
             if proc.poll() is None:
                 proc.send_signal(SIGINT)
-            _, diagnostics = proc.communicate(timeout=10)
-            pool.require(proc.returncode == 0, "The isolated capture did not stop cleanly")
-            pool.require(re.search(rb"(?m)^0 packets dropped by kernel$", diagnostics) is not None,
-                         "The isolated capture lost packets")
+            _, remainder = proc.communicate(timeout=10)
+            diagnostics.extend(remainder)
+            if started:
+                pool.require(proc.returncode == 0, f"The isolated capture did not stop cleanly: {diagnostics.decode(errors='replace')}")
+                pool.require(re.search(rb"(?m)^0 packets dropped by kernel$", diagnostics) is not None,
+                             "The isolated capture lost packets")
 
 
 def fragments(path):
