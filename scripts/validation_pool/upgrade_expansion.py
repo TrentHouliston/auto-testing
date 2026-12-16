@@ -585,7 +585,13 @@ def move(cluster, nodes, joining, mode, ledger, timeout, phases):
 
     def start():
         code, initial = cluster.admin(coordinator, "POST", "/rebalance/start")
-        pool.require(code in (200, 202) and isinstance(initial, dict), f"Rebalance start failed: HTTP {code}")
+        accepted = code in (200, 202) and isinstance(initial, dict)
+        if not accepted:
+            raw = initial if isinstance(initial, str) else json.dumps(initial)
+            pool.write_json(cluster.evidence / "rebalance-start-refusal.json", {
+                "coordinator": coordinator, "status": code, "response": raw.replace(cluster.secret, "[REDACTED]")[:8192],
+            })
+        pool.require(accepted, f"Rebalance start failed: HTTP {code}")
         pool.write_json(cluster.evidence / "rebalance-start.json", initial)
         return initial["id"]
 
