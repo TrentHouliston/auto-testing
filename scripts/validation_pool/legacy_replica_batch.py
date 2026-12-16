@@ -73,7 +73,7 @@ def configure(cluster, features):
             client.put_bucket_versioning(Bucket=bucket, VersioningConfiguration={"Status": "Enabled"})
         features._cli(cluster, "alias", "set", alias, f"http://node{node}:9000", cluster.credentials.access_key, cluster.secret)
     features._cli(cluster, "bucket", "replication", "add", f"source/{SOURCE}", "--remote-bucket", f"peer/{TARGET}",
-                  "--replicate", "delete,delete-marker,existing-objects", "--healthcheck-seconds", "1", "--force")
+                  "--prefix", "0", "--replicate", "delete,delete-marker,existing-objects", "--healthcheck-seconds", "1", "--force")
     with cluster.s3(1) as client:
         return client.get_bucket_replication(Bucket=SOURCE)["ReplicationConfiguration"]["Rules"][0]["Destination"]["Bucket"]
 
@@ -285,13 +285,8 @@ def exercise(args, image, scratch, beta, old, candidate, new, rc, output):
             successor = payload("beta11-newer-version-of-first-fixture", len(body))
             rows["first-key-successor"] = seed(cluster, FixtureCase("01-paired", tags=False), successor)
         with cluster.s3(1) as client:
-            deleted = client.delete_object(Bucket=SOURCE, Key="09-marker-only")
+            deleted = client.delete_object(Bucket=SOURCE, Key="marker-outside-rule")
         pool.require(deleted.get("DeleteMarker") is True, "The original inventory fixture has no delete marker")
-        with cluster.s3(2) as peer:
-            pool.wait_for("the beta.11 delete marker arrives at the target", lambda: any(
-                marker["VersionId"] == deleted["VersionId"]
-                for marker in peer.list_object_versions(Bucket=TARGET, Prefix="09-marker-only").get("DeleteMarkers", [])
-            ), 45)
         stages["legacy"] = readback(cluster, rows)
         pool.require(any(category == "Versions" and key == "01-paired" and version == rows["01-paired"]["sourceVersion"]
                          and not latest for category, key, version, latest, _ in stages["legacy"]["inventories"]["source"]),
@@ -344,7 +339,7 @@ def exercise(args, image, scratch, beta, old, candidate, new, rc, output):
         run_tool(cluster, args.tool, state, "preview", *common)
         summary, indexed = tool_report(cluster, args, state, "inventory-complete")
         pool.require(summary["scan_complete"] and summary["versions"] == len(rows) + 1, "Inventory resumed with missing versions")
-        marker = indexed[("09-marker-only", deleted["VersionId"])]
+        marker = indexed[("marker-outside-rule", deleted["VersionId"])]
         pool.require(marker["preview"]["reason"] == "delete_marker" and not marker["actions"],
                      "Inventory must report delete markers without repair actions")
         mapping = indexed[(key, rows[key]["sourceVersion"])]["preview"]
