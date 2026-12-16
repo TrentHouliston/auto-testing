@@ -761,7 +761,7 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
             "error,rustfs::admin::handlers::rebalance=info,"
             "rustfs::storage::rpc::node_service=debug,"
             "rustfs_ecstore::services::rebalance::control=debug,"
-            "rustfs_ecstore::bucket::lifecycle::bucket_lifecycle_ops=debug,rustfs::scanner=info"
+            "rustfs_ecstore::bucket::lifecycle::bucket_lifecycle_ops=debug,rustfs::scanner=debug"
         )
     if expansion == "cold":
         # Joining containers can start before the stopped peers regain their DNS aliases.
@@ -1400,7 +1400,8 @@ def main(argv=None):
                 row = {"pass": False, "continuations": {}}
                 report["cases"][name] = row
                 for context in ("original", *follow_up_contexts(name)):
-                    if context not in plan.contexts or (context != "original" and row["pass"]):
+                    diagnostic_fresh = name == "ilm-hot-rebalance" and context == "fresh-target"
+                    if context not in plan.contexts or (context != "original" and row["pass"] and not diagnostic_fresh):
                         continue
                     if (context == "bucket-metadata-after-upgrade" and "original" in plan.contexts
                             and "bucket incarnation metadata is not authoritative" not in row.get("error", "")):

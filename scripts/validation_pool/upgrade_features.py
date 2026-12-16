@@ -659,10 +659,35 @@ class Features:
                     receipt["presentPolls"] += 1
                 return False
 
+            def scanner_node_status(node):
+                try:
+                    status, data = cluster.admin(node, "GET", "/scanner/status")
+                except Exception as error:
+                    return {"errorType": type(error).__name__}
+                observation = {"http": status}
+                if status == 200 and isinstance(data, dict):
+                    for field in (
+                        "enabled", "freshness", "cycle_schedule", "cycle_recovery", "data_movement_pause", "pause_backlog",
+                    ):
+                        observation[field] = data.get(field)
+                    metrics = data.get("metrics")
+                    if isinstance(metrics, dict):
+                        for field in ("lifecycle_expiry", "leader_lock_state", "leader_lock_held_by_this_process", "leader_lock_last_error"):
+                            observation[field] = metrics.get(field)
+                return observation
+
             try:
                 pool.wait_for("ILM expiry while the control survives", expired, timeout, poll_interval=2)
-            finally:
+            except Exception:
+                from concurrent.futures import ThreadPoolExecutor
+
                 receipt["after"] = scanner_state()
+                with ThreadPoolExecutor(max_workers=len(nodes)) as executor:
+                    receipt["nodeStatusAfterFailure"] = dict(zip(nodes, executor.map(scanner_node_status, nodes)))
+                raise
+            finally:
+                if "after" not in receipt:
+                    receipt["after"] = scanner_state()
                 pool.write_json(cluster.evidence / "expiry-settle-scanner.json", receipt)
             ledger.expiry_pending.pop(EXPIRY_BUCKET)
             for node in nodes:
