@@ -440,7 +440,7 @@ class IntegrityTests(unittest.TestCase):
             cluster = Mock(evidence=Path(directory), secret="fixture-secret")
             cluster.admin.return_value = (500, "Timeout from fixture-secret " + "x" * 9000)
             with self.assertRaisesRegex(AssertionError, "Rebalance start failed: HTTP 500"):
-                move(cluster, (1,), (), "complete", Ledger(), 60, {})
+                move(cluster, (1,), (), "restart", Ledger(), 60, {})
             cluster.admin.assert_called_once_with(1, "POST", "/rebalance/start")
             refusal = json.loads((cluster.evidence / "rebalance-start-refusal.json").read_text())
             self.assertEqual(refusal["coordinator"], 1)
