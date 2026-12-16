@@ -959,7 +959,7 @@ class Fixture:
     def endpoint(self, node: int, port: int = 9000) -> str:
         return "http://" + run("docker", "port", self.name(node), f"{port}/tcp")
 
-    def request(self, endpoint: str, method: str, path: str, payload=None):
+    def request(self, endpoint: str, method: str, path: str, payload=None, *, timeout=None):
         url = endpoint + path
         data = None if payload is None else json.dumps(payload).encode()
         headers = {"Content-Type": "application/json"} if data is not None else {}
@@ -969,7 +969,7 @@ class Fixture:
         try:
             reply = self.http.open(
                 urllib.request.Request(url, data, dict(request.headers), method=method),
-                timeout=90 if path.startswith(ADMIN) else 2,
+                timeout=timeout if timeout is not None else (90 if path.startswith(ADMIN) else 2),
             )
         except urllib.error.HTTPError as error:
             reply = error
@@ -999,8 +999,8 @@ class Fixture:
 
         wait_for(f"S3 readiness on nodes {nodes}", all_ready)
 
-    def admin(self, node: int, method: str, path: str, body=None):
-        code, raw = self.request(self.endpoint(node), method, ADMIN + path, body)
+    def admin(self, node: int, method: str, path: str, body=None, *, timeout=None):
+        code, raw = self.request(self.endpoint(node), method, ADMIN + path, body, timeout=timeout)
         try:
             document = json.loads(raw)
         except ValueError:

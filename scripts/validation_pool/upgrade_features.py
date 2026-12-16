@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import os
 import subprocess
+import time
 
 from botocore.exceptions import ClientError
 
@@ -22,6 +23,34 @@ REPL_BUCKET = "upgrade-replication"
 REPL_HISTORY_KEY = "history/2"
 REPL_OUTAGE_KEY = "queued/during-peer-outage"
 TIER_CLASS = "UPGRADEWARM"
+SCANNER_CATCH_UP_SETTLE_GRACE = 20
+
+
+def expiry_catch_up_wait(scanner, now, maximum):
+    """Allow one documented Scanner catch-up slot within the test's extra wait budget."""
+    if not isinstance(scanner, dict) or not isinstance(scanner.get("data_movement_pause"), dict):
+        return None
+    if scanner["data_movement_pause"].get("paused") is not False:
+        return None
+    backlog = scanner.get("pause_backlog")
+    if not isinstance(backlog, dict) or backlog.get("phase") != "catching_up":
+        return None
+    if backlog.get("durable") is not True or backlog.get("rate_limited") is not True or backlog.get("retry_exhausted"):
+        return None
+    thresholds = backlog.get("thresholds")
+    if not isinstance(thresholds, dict):
+        return None
+    interval = thresholds.get("catch_up_min_interval_seconds")
+    attempts = backlog.get("attempts_in_current_window")
+    attempt_limit = thresholds.get("catch_up_max_attempts_per_window")
+    last_attempt = backlog.get("last_attempt_at_unix_secs")
+    next_attempt = backlog.get("next_attempt_at_unix_secs")
+    if any(type(value) is not int or value <= 0 for value in (interval, attempts, attempt_limit, last_attempt, next_attempt)):
+        return None
+    if attempts >= attempt_limit or not last_attempt <= now < next_attempt <= last_attempt + interval:
+        return None
+    wait = next_attempt - now + SCANNER_CATCH_UP_SETTLE_GRACE
+    return wait if wait <= maximum else None
 
 
 def replication_read_receipt(s3, operation, key, version=None):
@@ -659,8 +688,33 @@ class Features:
                     receipt["presentPolls"] += 1
                 return False
 
+            deadline = time.monotonic() + timeout
+
+            def initial_observation():
+                if expired():
+                    return "expired"
+                if time.monotonic() >= deadline:
+                    return "initial_deadline"
+                return None
+
             try:
-                pool.wait_for("ILM expiry while the control survives", expired, timeout, poll_interval=2)
+                receipt["initialResult"] = pool.wait_for(
+                    "ILM expiry while the control survives", initial_observation, timeout, poll_interval=2,
+                )
+                if receipt["initialResult"] == "initial_deadline":
+                    try:
+                        status, data = cluster.admin(nodes[0], "GET", "/scanner/status", timeout=5)
+                    except (OSError, ValueError) as error:
+                        receipt["scannerStatusError"] = type(error).__name__
+                        status, data = None, None
+                    receipt["scannerStatusHttp"] = status
+                    if isinstance(data, dict):
+                        receipt["scannerPauseBacklog"] = data.get("pause_backlog")
+                        receipt["scannerDataMovementPause"] = data.get("data_movement_pause")
+                    deferred = expiry_catch_up_wait(data, time.time(), timeout) if status == 200 else None
+                    pool.require(deferred is not None, "Timed out waiting for ILM expiry while the control survives")
+                    receipt["catchUpWaitSeconds"] = round(deferred, 3)
+                    pool.wait_for("ILM expiry after the scheduled Scanner catch-up", expired, deferred, poll_interval=2)
             finally:
                 receipt["after"] = scanner_state()
                 pool.write_json(cluster.evidence / "expiry-settle-scanner.json", receipt)

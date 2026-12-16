@@ -25,7 +25,7 @@ from scripts.validation_pool.upgrade_expansion import (
     attempt_rebalance_delete, candidate_qualification, exercise_multipart_fence, frozen_tier_add_failure, move,
     retry_rebalance_delete, rolling_delete, run_attempt, tier_candidate_compatibility, verify_aborted_upload,
 )
-from scripts.validation_pool.upgrade_features import Features, REPL_BUCKET, TIER_BUCKET, inject_before_expansion
+from scripts.validation_pool.upgrade_features import Features, REPL_BUCKET, TIER_BUCKET, expiry_catch_up_wait, inject_before_expansion
 from scripts.validation_pool.upgrade_integrity import (
     Ledger, METADATA, MPU_ABORT_KEY, MPU_KEY, NIL_UUID, Object, PendingUpload, TAGS, VERSIONED, Version,
     create_fixture_bucket, delete_noncurrent_version, delete_with_marker, local_object_reads, overwrite_version,
@@ -435,6 +435,25 @@ class FrozenTierTests(unittest.TestCase):
 
 
 class IntegrityTests(unittest.TestCase):
+    def test_ilm_wait_follows_only_one_healthy_scanner_catch_up_slot(self):
+        backlog = {
+            "phase": "catching_up", "durable": True, "rate_limited": True, "retry_exhausted": False,
+            "last_attempt_at_unix_secs": 100, "next_attempt_at_unix_secs": 400, "attempts_in_current_window": 1,
+            "thresholds": {"catch_up_min_interval_seconds": 300, "catch_up_max_attempts_per_window": 4},
+        }
+        scanner = {"data_movement_pause": {"paused": False}, "pause_backlog": backlog}
+        self.assertEqual(expiry_catch_up_wait(scanner, 350, 240), 70)
+        self.assertIsNone(expiry_catch_up_wait(scanner, 350, 60))
+        self.assertIsNone(expiry_catch_up_wait(scanner, 400, 240))
+        self.assertIsNone(expiry_catch_up_wait({}, 350, 240))
+        self.assertIsNone(expiry_catch_up_wait({**scanner, "data_movement_pause": {"paused": True}}, 350, 240))
+        for change in (
+            {"durable": False}, {"rate_limited": False}, {"retry_exhausted": True}, {"attempts_in_current_window": 4},
+            {"phase": "idle"}, {"next_attempt_at_unix_secs": 401},
+        ):
+            with self.subTest(change=change):
+                self.assertIsNone(expiry_catch_up_wait({**scanner, "pause_backlog": {**backlog, **change}}, 350, 240))
+
     def test_rebalance_start_refusal_is_recorded_and_never_replayed(self):
         with TemporaryDirectory() as directory:
             cluster = Mock(evidence=Path(directory), secret="fixture-secret")
