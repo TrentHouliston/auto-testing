@@ -482,7 +482,7 @@ class IntegrityTests(unittest.TestCase):
             {"Body": BytesIO(self.data[1:64]), "ContentRange": "bytes 1-63/100",
              "ResponseMetadata": {"HTTPStatusCode": 206}},
         ]
-        cluster = Mock()
+        cluster = Mock(evidence=Path("/evidence"))
         cluster.s3.side_effect = lambda _node: nullcontext(self.s3)
 
         def poll(_label, ready, **_kwargs):
@@ -501,7 +501,7 @@ class IntegrityTests(unittest.TestCase):
     def test_restart_readiness_never_retries_non_503(self):
         error = ClientError({"ResponseMetadata": {"HTTPStatusCode": 404}, "Error": {"Code": "NoSuchBucket"}}, "ListObjectsV2")
         self.s3.list_objects_v2.side_effect = error
-        cluster = Mock()
+        cluster = Mock(evidence=Path("/evidence"))
         cluster.s3.side_effect = lambda _node: nullcontext(self.s3)
         with patch("scripts.validation_pool.upgrade_integrity.write_json"), self.assertRaises(ClientError):
             wait_fixture_object_reads(cluster, (1,), "restart", "bucket", "key", self.item)
