@@ -163,7 +163,8 @@ jobs:
         run: |
           set -euo pipefail
           command -v tcpdump || sudo apt-get install -y tcpdump
-          docker pull ubuntu:24.04
+          sudo "$RUNNER_TEMP/historical-replica/bin/python" -B -m scripts.validation_pool.upgrade_expansion \
+            --config resolved-upgrade/plan.json --prefetch --artifact-cache "$RUNNER_TEMP/replica-cache"
           sudo "$RUNNER_TEMP/historical-replica/bin/python" -B -m scripts.validation_pool.legacy_replica_batch \
             --plan resolved-upgrade/plan.json --packages "$RUNNER_TEMP/replica-cache" \
             --tool rustfs-operator/scripts/legacy_replica_batch.py --evidence replica-evidence
