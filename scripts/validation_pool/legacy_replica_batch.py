@@ -3,6 +3,7 @@
 import argparse
 from base64 import b64encode
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from hashlib import md5, sha256
 import json
 import os
@@ -80,7 +81,8 @@ def configure(cluster, features):
 def seed(cluster, fixture, body):
     digest = crc32(body).to_bytes(4, "big") if fixture.algorithm == "CRC32" else sha256(body).digest()
     checksum = b64encode(digest).decode()
-    metadata = {"fixture": fixture.key}
+    request_witness = str(uuid4())
+    metadata = {"fixture": fixture.key, "fixture-request-id": request_witness}
     if fixture.legitimate_crc32:
         metadata["crc32"] = checksum
     options = {"Checksum" + fixture.algorithm: checksum}
@@ -88,10 +90,22 @@ def seed(cluster, fixture, body):
         options["Tagging"] = urlencode({"fixture": "original"})
     if fixture.hold:
         options["ObjectLockLegalHoldStatus"] = "ON"
+    authored = []
+
+    def note_authored_request(request, **_):
+        def header(name):
+            value = request.headers.get(name)
+            return value.decode("ascii") if isinstance(value, bytes) else value
+
+        authored.append((header("X-Amz-Date"), header("X-Amz-Meta-Fixture-Request-Id")))
+
     with cluster.s3(1) as client:
+        client.meta.events.register("before-send.s3.PutObject", note_authored_request)
         put = client.put_object(Bucket=SOURCE, Key=fixture.key, Body=body, Metadata=metadata,
                                 ContentMD5=b64encode(md5(body, usedforsecurity=False).digest()).decode(),
                                 ContentType="application/octet-stream", **options)
+    pool.require(len(authored) == 1 and authored[0][0] and authored[0][1] == request_witness,
+                 "The source PUT witness was not bound to one signed request")
     version = put["VersionId"]
     with cluster.s3(2) as target, local_object_reads(target):
         def replicated():
@@ -108,7 +122,7 @@ def seed(cluster, fixture, body):
             source.head_object(Bucket=SOURCE, Key=fixture.key, VersionId=version).get("ReplicationStatus") in ("COMPLETE", "COMPLETED")
         ), 60)
     return {"sourceVersion": version, "targetVersion": version, "checksum": checksum,
-            "sourceRequest": put["ResponseMetadata"]["RequestId"],
+            "sourceRequest": put["ResponseMetadata"].get("RequestId") or request_witness, "signedAt": authored[0][0],
             "source": stored_snapshot(cluster, 1, SOURCE, fixture.key, version),
             "target": stored_snapshot(cluster, 2, TARGET, fixture.key, version)}
 
@@ -157,8 +171,11 @@ def make_receipts(rows, source_generation, target_generation, body):
             if case.key == "04-mismatched-mapping":
                 target["version_id"] = str(uuid4())
             if kind == "tags":
-                repair = {"kind": "tags", "source_tag_request_id": row["sourceRequest"],
-                          "source_tagging_timestamp": row["source"]["object_mtime"]}
+                stamp = row["source"]["object_mtime"]
+                authored = datetime.strptime(row["signedAt"], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+                pool.require(abs((datetime.fromisoformat(stamp) - authored).total_seconds()) < 30,
+                             "Stored tag timestamp does not match the authored request")
+                repair = {"kind": "tags", "source_tag_request_id": row["sourceRequest"], "source_tagging_timestamp": stamp}
             else:
                 has_protocol = row["observedProtocolCrc"] == row["checksum"]
                 repair = {"kind": "crc32", "value": row["checksum"], "target_receipt": (
