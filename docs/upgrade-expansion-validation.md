@@ -10,6 +10,8 @@ For a staged package that requires a newer Linux userspace, select `fixture_runt
 
 The GitHub-hosted auto-testing job provisions independent loop-backed ext4 drives. For an Aliyun run, the existing controller provisions a separate ECS Spot machine and runs the same multi-node fixture there. Each run exercises distributed RustFS processes and independent drive filesystems on a single Linux host. Cross-machine failure domains need separate fleet coverage.
 
+For multi-node fleet results, see the [native NixOS 24.11 upgrade and expansion acceptance report](upgrade-expansion-acceptance-0cd4b2ad.md) for RustFS `1.0.0-beta.11` to `0cd4b2ad`.
+
 ## Case coverage
 
 | Cases | Exercise |
