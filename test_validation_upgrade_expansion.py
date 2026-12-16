@@ -22,7 +22,7 @@ from scripts.validation_pool.upgrade_admin_admission import (
 )
 from scripts.validation_pool.upgrade_expansion import (
     CASES, DEFAULT_CASES, FROZEN_TIER_ADD_SOURCE, FULL_CASES, RC_CASES, UBUNTU_26_04_FIXTURE, Artifact, Plan,
-    attempt_rebalance_delete, candidate_qualification, exercise_multipart_fence, frozen_tier_add_failure,
+    attempt_rebalance_delete, candidate_qualification, exercise_multipart_fence, frozen_tier_add_failure, move,
     retry_rebalance_delete, rolling_delete, run_attempt, tier_candidate_compatibility, verify_aborted_upload,
 )
 from scripts.validation_pool.upgrade_features import Features, REPL_BUCKET, TIER_BUCKET, inject_before_expansion
@@ -435,6 +435,19 @@ class FrozenTierTests(unittest.TestCase):
 
 
 class IntegrityTests(unittest.TestCase):
+    def test_rebalance_start_refusal_is_recorded_and_never_replayed(self):
+        with TemporaryDirectory() as directory:
+            cluster = Mock(evidence=Path(directory), secret="fixture-secret")
+            cluster.admin.return_value = (500, "Timeout from fixture-secret " + "x" * 9000)
+            with self.assertRaisesRegex(AssertionError, "Rebalance start failed: HTTP 500"):
+                move(cluster, (1,), (), "complete", Ledger(), 60, {})
+            cluster.admin.assert_called_once_with(1, "POST", "/rebalance/start")
+            refusal = json.loads((cluster.evidence / "rebalance-start-refusal.json").read_text())
+            self.assertEqual(refusal["coordinator"], 1)
+            self.assertEqual(refusal["status"], 500)
+            self.assertEqual(len(refusal["response"]), 8192)
+            self.assertTrue(refusal["response"].startswith("Timeout from [REDACTED] "))
+
     def setUp(self):
         self.data = b"data-" * 20
         self.item = Object.from_bytes(self.data)
