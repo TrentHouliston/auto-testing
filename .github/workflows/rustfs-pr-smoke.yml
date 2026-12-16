@@ -35,6 +35,11 @@ on:
         type: boolean
         required: false
         default: false
+      multipart_completion_metrics:
+        description: Verify completion metrics on a Gateway candidate
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -117,9 +122,10 @@ jobs:
           persist-credentials: false
 
       - name: Verify multipart ETag spelling over HTTP/1
-        if: ${{ inputs.http1_etag_case }}
+        if: ${{ inputs.http1_etag_case || inputs.multipart_completion_metrics }}
         env:
           RUSTFS_SMOKE_IMAGE: ${{ inputs.smoke_image }}
+          RUSTFS_EXPECT_COMPLETION_METRICS: ${{ inputs.multipart_completion_metrics }}
         run: scripts/validation_transport/upload_part_etag_case.sh "$RUSTFS_SMOKE_IMAGE"
 
       - name: Verify LIST admission while a slow GET holds its slot
