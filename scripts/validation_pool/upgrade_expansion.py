@@ -756,6 +756,13 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         {"RUSTFS_SCANNER_CYCLE": "10", "RUSTFS_SCANNER_START_DELAY_SECS": "2"}
         if name.startswith("scanner") or features.expiry or features.tier else {}
     )
+    if name in ("ilm-hot-rebalance", "tier-hot-rebalance"):
+        server_env["RUST_LOG"] = (
+            "error,rustfs::admin::handlers::rebalance=info,"
+            "rustfs::storage::rpc::node_service=debug,"
+            "rustfs_ecstore::services::rebalance::control=debug,"
+            "rustfs_ecstore::bucket::lifecycle::bucket_lifecycle_ops=debug,rustfs::scanner=info"
+        )
     if expansion == "cold":
         # Joining containers can start before the stopped peers regain their DNS aliases.
         server_env["RUSTFS_STARTUP_TOPOLOGY_WAIT_MODE"] = "orchestrated"
