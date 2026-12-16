@@ -41,7 +41,7 @@ PAYLOAD = b"untiered control for rustfs/rustfs#10514"
 
 
 @contextmanager
-def server(binary, directory, credentials, target=None, host="127.0.0.1", barrier_dir=None):
+def server(binary, directory, credentials, target=None, host="127.0.0.1", barrier_dir=None, lock_acquire_timeout=None):
     directory.mkdir(exist_ok=True)
     data = directory / "data"
     data.mkdir(exist_ok=True)
@@ -56,6 +56,8 @@ def server(binary, directory, credentials, target=None, host="127.0.0.1", barrie
                NO_PROXY="*", no_proxy="*")
     if target:
         env["RUSTFS_OUTBOUND_ALLOW_ORIGINS"] = target.endpoint
+    if lock_acquire_timeout is not None:
+        env["RUSTFS_OBJECT_LOCK_ACQUIRE_TIMEOUT"] = str(lock_acquire_timeout)
     if barrier_dir is not None:
         env["RUSTFS_E2E_TIER_PROOF_BARRIER_DIR"] = str(barrier_dir)
     with (directory / "server.log").open("ab") as log:
@@ -79,14 +81,18 @@ def server(binary, directory, credentials, target=None, host="127.0.0.1", barrie
 
 def check_tiers(source, present):
     response = source.request("GET", TIER)
-    require_status(response, 200, "list tiers")
-    tiers = response.json()
+    if response.status != 200:
+        raise CaseFailed(f"list tiers returned HTTP {response.status}")
+    try:
+        tiers = json.loads(response.body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise CaseFailed("invalid tier list JSON") from error
     if not present and tiers == []:
-        return
+        return tiers
     if present and isinstance(tiers, list) and len(tiers) == 1 and isinstance(tiers[0], dict):
         provider = tiers[0].get("rustfs")
         if tiers[0].get("type") == "rustfs" and isinstance(provider, dict) and provider.get("name") == "COLD":
-            return
+            return tiers
     raise CaseFailed(f"unexpected tier list, expected COLD present={present}")
 
 
@@ -209,8 +215,8 @@ def wait_for_progress(source, removal, directory, nonce, index, bucket):
         event = json.loads(marker.read_bytes())
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise CaseFailed("invalid proof barrier JSON") from error
-    observed = time.monotonic()
     active = mutation(source, "scanning")
+    observed = time.monotonic()
     if (not isinstance(event, dict) or event.get("nonce") != nonce or event.get("bucket") != bucket
             or event.get("mutationId") != active["mutationId"] or type(event.get("progressSeq")) is not int
             or event["progressSeq"] != active["progressSeq"] or not active["progressSeq"]):
@@ -256,14 +262,14 @@ def stall_proof(source, buckets, directory, executor):
         expect_scanning(source, removal, started, 15, first)
         released = time.monotonic()
         release_first.touch()
-        second, observed = wait_for_progress(source, removal, directory, nonce, 2, buckets[1])
-        paused = time.monotonic()
+        second, paused = wait_for_progress(source, removal, directory, nonce, 2, buckets[1])
         if (second["mutationId"] != first["mutationId"] or second["progressSeq"] <= first["progressSeq"]
                 or second["idleMillis"] >= 5000):
             raise CaseFailed("second bucket did not advance the same proof and reset its idle clock")
-        # The second bucket may take time to scan. Bound its last progress
-        # using the start of the status request and millisecond truncation.
-        last_progress = max(released, observed - (second["idleMillis"] + 1) / 1000)
+        # The server sampled idleMillis before the client received the complete response.
+        # Subtract its whole milliseconds from response completion to bound
+        # the latest possible progress time and avoid accepting an early exit.
+        last_progress = max(released, paused - second["idleMillis"] / 1000)
         print("TIER-117: progress advanced, waiting for 900 seconds of inactivity", flush=True)
         # Sample past the original absolute deadline but before the idle deadline.
         expect_scanning(source, removal, paused, IDLE_TIMEOUT - 10, second)
@@ -327,10 +333,11 @@ def replay_cancel(source, paths, executor, previous):
                   ["TierMutationNotCancelable"], "cancel after commit")
 
 
-def check_aborted(source, target, buckets):
+def check_aborted(source, target, buckets, original_tiers):
     require_error(source.request("GET", TIER + "/COLD/mutation", timeout=2), 404,
                   ["TierMutationNotFound"], "active mutation after cleanup")
-    check_tiers(source, True)
+    if check_tiers(source, True) != original_tiers:
+        raise CaseFailed("tier configuration changed after aborted removal")
     check_controls(source, buckets)
     check_empty(target)
 
@@ -348,13 +355,16 @@ def run(binary, root, target_host, case_id="TIER-116"):
         }}).encode()
         bucket_count = BUCKETS if case_id == "TIER-116" else 3
         buckets = [f"proof-{i:04d}" for i in range(bucket_count)]
+        # Give the server time to return an admission conflict before either
+        # TIER-116 probe hits the two-second client deadline.
+        source_options = {"lock_acquire_timeout": 1} if case_id == "TIER-116" else {}
         hooks = {}
         if case_id == "TIER-117":
             hooks["barrier_dir"] = root / "proof-barrier"
             hooks["barrier_dir"].mkdir()
-        with server(binary, source_dir, source_keys, target, **hooks) as source:
+        with server(binary, source_dir, source_keys, target, **source_options, **hooks) as source:
             require_status(source.request("PUT", TIER, body=config), 200, "add COLD")
-            check_tiers(source, True)
+            original_tiers = check_tiers(source, True)
             check_empty(target)
             for bucket in buckets:
                 require_status(source.request("PUT", f"/{bucket}"), 200, "create source bucket")
@@ -365,19 +375,40 @@ def run(binary, root, target_host, case_id="TIER-116"):
                 remove_once(source, paths, config, executor)
             elif case_id == "TIER-117":
                 stall_proof(source, buckets, hooks["barrier_dir"], executor)
-                check_aborted(source, target, buckets)
+                check_aborted(source, target, buckets, original_tiers)
                 require_status(source.request("DELETE", TIER + "/COLD"), 200, "retry after idle timeout")
             elif case_id == "TIER-118":
                 previous = cancel_proof(source, paths, executor)
-                check_aborted(source, target, buckets)
+                check_aborted(source, target, buckets, original_tiers)
                 replay_cancel(source, paths, executor, previous)
             else:
                 raise CaseFailed(f"unknown tier removal case {case_id}")
             check_tiers(source, False)
-        with server(binary, source_dir, source_keys, target) as source:
+        with server(binary, source_dir, source_keys, target, **source_options) as source:
             check_tiers(source, False)
             check_controls(source, buckets)
         check_empty(target)
+
+
+def preserve_failure_logs(root, case_id):
+    logs = {}
+    for role in ("source", "target"):
+        path = root / role / "server.log"
+        if path.is_file() and not path.is_symlink():
+            logs[role] = path
+    if not logs:
+        return
+    destination = Path(tempfile.mkdtemp(prefix=f"{case_id.lower()}-failure-logs-"))
+    print(f"{case_id}: private server diagnostics directory {destination}", file=sys.stderr)
+    for role, path in logs.items():
+        try:
+            with (
+                path.open("rb") as source,
+                open(destination / f"{role}.log", "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as target,
+            ):
+                shutil.copyfileobj(source, target)
+        except OSError:
+            print(f"{case_id}: could not save the {role} server log", file=sys.stderr)
 
 
 def main():
@@ -395,7 +426,15 @@ def main():
         parser.error("requires Linux file leases and an executable RustFS binary")
     try:
         with tempfile.TemporaryDirectory(prefix=args.case.lower() + "-") as temp:
-            run(str(Path(binary).resolve()), Path(temp), str(args.target_host), args.case)
+            root = Path(temp)
+            try:
+                run(str(Path(binary).resolve()), root, str(args.target_host), args.case)
+            except Exception:
+                try:
+                    preserve_failure_logs(root, args.case)
+                except OSError:
+                    print(f"{args.case}: could not create the private diagnostics directory", file=sys.stderr)
+                raise
     except (CaseFailed, OSError, subprocess.TimeoutExpired) as error:
         print(f"FAIL {args.case}: {error}", file=sys.stderr)
         return 1

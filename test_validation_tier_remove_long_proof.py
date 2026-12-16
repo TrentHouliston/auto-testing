@@ -21,7 +21,11 @@ def response(status=200, body=b""):
 
 
 BLOCKED = response(409, b"<Error><Code>XMinioAdminTierBackendInUse</Code></Error>")
-COLD = response(body=b'[{"type":"rustfs","rustfs":{"name":"COLD"}}]')
+COLD_CONFIG = {"type": "rustfs", "rustfs": {
+    "name": "COLD", "endpoint": "http://10.105.14.2:8123", "bucket": "cold-bucket",
+    "prefix": "archive/", "region": "us-east-1", "storageClass": "", "secretKey": "REDACTED",
+}}
+COLD = response(body=json.dumps([COLD_CONFIG]).encode())
 EMPTY = response(body=b"[]")
 REMOTE = response(body=b"<ListBucketResult><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>")
 
@@ -167,6 +171,7 @@ class IdleTimeoutTests(unittest.TestCase):
         self.clock = 0
         self.finish = 915.05
         self.second_ready = 15
+        self.response_delays = {}
         self.result = error_response(504, "TierProofStalled")
         self.source = Mock()
         self.executor = Mock()
@@ -213,7 +218,12 @@ class IdleTimeoutTests(unittest.TestCase):
         return self.result, self.finish
 
     def exercise(self):
-        self.source.request.side_effect = self.statuses
+        def responses():
+            for index, result in enumerate(self.statuses):
+                self.clock += self.response_delays.get(index, 0)
+                yield result
+
+        self.source.request.side_effect = responses()
         case.stall_proof(self.source, self.buckets, self.directory, self.executor)
 
     def test_reset_then_full_idle_interval_and_exact_terminal_id(self):
@@ -244,6 +254,21 @@ class IdleTimeoutTests(unittest.TestCase):
         self.finish = 925
         with self.assertRaisesRegex(CaseFailed, "900 seconds"):
             self.exercise()
+
+    def test_delayed_status_cannot_make_premature_timeout_pass(self):
+        self.second_ready = 16
+        self.statuses[2] = status_response("scanning", seq=2, idle=1000)
+        self.response_delays[2] = 1.5
+        self.finish = 915.5
+        with self.assertRaisesRegex(CaseFailed, "900 seconds"):
+            self.exercise()
+
+    def test_delayed_status_allows_an_observed_full_idle_interval(self):
+        self.second_ready = 16
+        self.statuses[2] = status_response("scanning", seq=2, idle=1000)
+        self.response_delays[2] = 1.5
+        self.finish = 916.6
+        self.exercise()
 
     def test_missing_timeout_has_a_bounded_wait(self):
         self.finish = 960
@@ -429,6 +454,20 @@ class ExitFixtureTests(unittest.TestCase):
             with self.subTest(fault=fault), self.assertRaises(CaseFailed):
                 self.exercise("TIER-117", **fault)
 
+    def test_both_abort_cases_require_the_same_redacted_configuration(self):
+        for case_id in ("TIER-117", "TIER-118"):
+            for key, value in {
+                "endpoint": "http://10.105.14.2:8124",
+                "bucket": "other-bucket",
+                "prefix": "different/",
+                "region": "us-west-2",
+                "storageClass": "STANDARD",
+            }.items():
+                changed = {**COLD_CONFIG, "rustfs": {**COLD_CONFIG["rustfs"], key: value}}
+                retained = response(body=json.dumps([changed]).encode())
+                with self.subTest(case_id=case_id, key=key), self.assertRaisesRegex(CaseFailed, "configuration changed"):
+                    self.exercise(case_id, retained=retained)
+
 
 class FixtureTests(unittest.TestCase):
     def exercise(self, *, after=EMPTY, payload=case.PAYLOAD, final_remote=REMOTE):
@@ -444,6 +483,8 @@ class FixtureTests(unittest.TestCase):
             case.run("rustfs", Path("fixture"), "10.105.14.2")
         remove.assert_called_once()
         self.assertEqual(start.call_args_list[1], start.call_args_list[2])
+        self.assertEqual(start.call_args_list[1].kwargs["lock_acquire_timeout"], 1)
+        self.assertNotIn("lock_acquire_timeout", start.call_args_list[0].kwargs)
         self.assertEqual(json.loads(remove.call_args.args[2])["rustfs"]["name"], "COLD")
         self.assertEqual(restarted.request.call_args_list, [
             call("GET", case.TIER), call("GET", "/proof-0000/control")
@@ -468,6 +509,51 @@ class FixtureTests(unittest.TestCase):
     def test_unexpected_remote_object_fails(self):
         with self.assertRaisesRegex(CaseFailed, "empty remote"):
             self.exercise(final_remote=response(body=b"<ListBucketResult><KeyCount>1</KeyCount></ListBucketResult>"))
+
+
+class FailureLogTests(unittest.TestCase):
+    def exercise(self, failure):
+        temporary_parent = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        diagnostics = io.StringIO()
+        stdout = io.StringIO()
+
+        def run_with_logs(binary, directory, target_host, case_id):
+            for role in ("source", "target"):
+                log_dir = directory / role
+                log_dir.mkdir()
+                (log_dir / "server.log").write_text(f"test secret from {role}")
+                (log_dir / "private-config").write_text("test configuration")
+            if failure:
+                raise CaseFailed("missing proof progress")
+
+        argv = ["tier_remove_long_proof.py", "--case", "TIER-117", "--target-host", "10.105.14.2"]
+        with (patch.object(case.tempfile, "tempdir", str(temporary_parent)),
+              patch.object(case.sys, "argv", argv),
+              patch.object(case.sys, "platform", "linux"),
+              patch.object(case.fcntl, "F_SETLEASE", 1024, create=True),
+              patch.object(case.shutil, "which", return_value="/bin/rustfs"),
+              patch.object(case, "run", side_effect=run_with_logs),
+              contextlib.redirect_stderr(diagnostics),
+              contextlib.redirect_stdout(stdout)):
+            self.assertEqual(case.main(), int(failure))
+        return temporary_parent, diagnostics.getvalue() + stdout.getvalue()
+
+    def test_failed_case_keeps_only_private_logs_and_prints_their_location(self):
+        parent, diagnostics = self.exercise(failure=True)
+        private_dir, = parent.iterdir()
+        self.assertIn(str(private_dir), diagnostics)
+        self.assertIn("missing proof progress", diagnostics)
+        self.assertNotIn("test secret", diagnostics)
+        self.assertEqual(private_dir.stat().st_mode & 0o777, 0o700)
+        self.assertEqual({path.name for path in private_dir.iterdir()}, {"source.log", "target.log"})
+        for role in ("source", "target"):
+            path = private_dir / f"{role}.log"
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(path.read_text(), f"test secret from {role}")
+
+    def test_success_removes_fixture_without_retaining_logs(self):
+        parent, _ = self.exercise(failure=False)
+        self.assertFalse(list(parent.iterdir()))
 
 
 if __name__ == "__main__":
