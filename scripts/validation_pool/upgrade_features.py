@@ -635,6 +635,18 @@ class Features:
             self._run_feature_phases("peer-recovered", {"replication-target-convergence": True},
                                      self._checkpoint, cluster, ledger, "replication-recovered", timeout)
         elif feature == "expiry":
+            def scanner_state():
+                try:
+                    status, data = cluster.admin(nodes[0], "GET", "/datausageinfo")
+                except (OSError, ValueError) as error:
+                    return {"errorType": type(error).__name__}
+                observation = {"http": status}
+                if status == 200 and isinstance(data, dict):
+                    observation.update(pool.extract_scanner_progress(data))
+                return observation
+
+            receipt = {"sourceNode": nodes[0], "before": scanner_state(), "presentPolls": 0}
+
             def expired():
                 with cluster.s3(nodes[0]) as s3:
                     try:
@@ -644,9 +656,14 @@ class Features:
                             return True
                         raise
                     verify_object(s3, EXPIRY_BUCKET, "expire", ledger.expiry_pending[EXPIRY_BUCKET]["expire"])
+                    receipt["presentPolls"] += 1
                 return False
 
-            pool.wait_for("ILM expiry while the control survives", expired, timeout, poll_interval=2)
+            try:
+                pool.wait_for("ILM expiry while the control survives", expired, timeout, poll_interval=2)
+            finally:
+                receipt["after"] = scanner_state()
+                pool.write_json(cluster.evidence / "expiry-settle-scanner.json", receipt)
             ledger.expiry_pending.pop(EXPIRY_BUCKET)
             for node in nodes:
                 with cluster.s3(node) as s3:
