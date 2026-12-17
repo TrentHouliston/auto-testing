@@ -1026,24 +1026,89 @@ check_rejected_marker_resync() {
   return 1
 }
 
-test_rep106() {
-  new_versioned_bucket main rep106-src || return 1
-  new_versioned_bucket site2 rep106-dst || return 1
-  local arn body
-  arn="$(register_replication_target rep106-src rep106-dst)" \
-    || { rm_bucket_force main rep106-src; rm_bucket_force site2 rep106-dst; return 1; }
-  put_replication_rule rep106-src "${arn}" \
-    || { rm_bucket_force main rep106-src; rm_bucket_force site2 rep106-dst; return 1; }
+# rep106_marker_state <src> <key> — prints "unreplicated" while the source
+# still reports the key's delete marker as PENDING or FAILED, "settled" once
+# it does not. Fails only when the report itself cannot be read.
+rep106_marker_state() {
+  local src="$1" key="$2" body
+  body="$(node1_admin_api POST "/rustfs/admin/v3/replication/diff" "bucket=${src}&prefix=${key}")"
+  [ "$(signed_code)" = "200" ] || { echo "replication diff HTTP $(signed_code): ${body}" >&2; return 1; }
+  if jq -es --arg key "${key}" 'any(.[]; .object == $key and .deletemarker == true)' <<<"${body}" >/dev/null; then
+    printf 'unreplicated\n'
+  else
+    printf 'settled\n'
+  fi
+}
+
+test_rep106() (
+  local src="rep106-src" old_dst="rep106-dst" new_dst="rep106-new" key="replaced.bin"
+  local old_arn new_arn body marker state deadline
+  trap 'rm_bucket_force main "${src}"; rm_bucket_force site2 "${old_dst}"; rm_bucket_force site2 "${new_dst}"' EXIT
+
+  new_versioned_bucket main "${src}" || return 1
+  new_versioned_bucket site2 "${old_dst}" || return 1
+  new_versioned_bucket site2 "${new_dst}" || return 1
+  old_arn="$(register_replication_target "${src}" "${old_dst}")" || return 1
+  put_replication_rule "${src}" "${old_arn}" Enabled || return 1
   # Removing a target still referenced by a replication rule must be rejected
   # with 400 "removal disallowed".
-  body="$(node1_admin_api DELETE "/rustfs/admin/v3/remove-remote-target" "bucket=rep106-src&arn=${arn}")"
+  body="$(node1_admin_api DELETE "/rustfs/admin/v3/remove-remote-target" "bucket=${src}&arn=${old_arn}")"
   [ "$(signed_code)" = "400" ] \
-    || { echo "expected 400 removing an in-use target, got $(signed_code): ${body}"; rm_bucket_force main rep106-src; rm_bucket_force site2 rep106-dst; return 1; }
+    || { echo "expected 400 removing an in-use target, got $(signed_code): ${body}"; return 1; }
   printf '%s' "${body}" | grep -qi "disallowed" \
-    || { echo "error missing 'disallowed': ${body}"; rm_bucket_force main rep106-src; rm_bucket_force site2 rep106-dst; return 1; }
-  rm_bucket_force main rep106-src
-  rm_bucket_force site2 rep106-dst
-}
+    || { echo "error missing 'disallowed': ${body}"; return 1; }
+
+  # The supported way to retire that target is to move the rule to another one
+  # first. A delete marker the old target never accepted must then reach the
+  # replacement: its recorded status names only the old target, and a source
+  # that limits the retry to recorded targets sends it nowhere, reports it
+  # FAILED forever and requeues it every scanner cycle.
+  #
+  # Without its bucket the old target refuses the marker.
+  rm_bucket_force site2 "${old_dst}"
+  if bucket_exists site2 "${old_dst}"; then echo "could not delete ${old_dst} on site2"; return 1; fi
+  aws_run_node1 s3api delete-object --bucket "${src}" --key "${key}"
+  assert_aws_ok "create source delete marker" || return 1
+  marker="$(jq -er 'select(.DeleteMarker == true) | .VersionId | select(. and . != "null")' <<<"${AWS_OUT}")" \
+    || { echo "delete did not return a marker version: ${AWS_OUT}"; return 1; }
+  state="$(rep106_marker_state "${src}" "${key}")" || return 1
+  [ "${state}" = "unreplicated" ] \
+    || { echo "the marker must be unreplicated while only the old target is configured"; return 1; }
+
+  new_arn="$(register_replication_target "${src}" "${new_dst}")" || return 1
+  put_replication_rule "${src}" "${new_arn}" Enabled || return 1
+  node1_admin_api DELETE "/rustfs/admin/v3/remove-remote-target" "bucket=${src}&arn=${old_arn}" >/dev/null
+  case "$(signed_code)" in
+    200|204) ;;
+    *) echo "remove-remote-target HTTP $(signed_code) after the rule moved"; return 1 ;;
+  esac
+
+  # No replication-reset here: a resync names its target itself and would
+  # deliver the marker whether or not the scanner's retry can.
+  wait_for_delete_marker "${SITE2_ENDPOINT}" "delete marker on the replacement target" "${new_dst}" "${key}" || return 1
+  aws_run_site2 s3api list-object-versions --bucket "${new_dst}" --prefix "${key}"
+  assert_aws_ok "list replacement target versions" || return 1
+  jq -e --arg key "${key}" --arg id "${marker}" \
+    '[.DeleteMarkers[]? | select(.Key == $key and .IsLatest)] | map(.VersionId) == [$id]' <<<"${AWS_OUT}" >/dev/null \
+    || { echo "unexpected marker on the replacement target: ${AWS_OUT}"; return 1; }
+
+  deadline=$((SECONDS + CONVERGE_TIMEOUT))
+  while :; do
+    state="$(rep106_marker_state "${src}" "${key}")" || return 1
+    [ "${state}" = "settled" ] && break
+    if [ "${SECONDS}" -ge "${deadline}" ]; then
+      echo "timeout (${CONVERGE_TIMEOUT}s): the source still reports the delivered marker as unreplicated"
+      return 1
+    fi
+    sleep "${CONVERGE_INTERVAL}"
+  done
+  # Settling the marker must not remove it from the source.
+  aws_run_node1 s3api list-object-versions --bucket "${src}" --prefix "${key}"
+  assert_aws_ok "list source versions" || return 1
+  jq -e --arg key "${key}" --arg id "${marker}" \
+    '[.DeleteMarkers[]? | select(.Key == $key and .IsLatest)] | map(.VersionId) == [$id]' <<<"${AWS_OUT}" >/dev/null \
+    || { echo "the source delete marker did not survive: ${AWS_OUT}"; return 1; }
+)
 
 # REP-107 cleanup: buckets, restricted target identity and its policy.
 rep107_cleanup() {
