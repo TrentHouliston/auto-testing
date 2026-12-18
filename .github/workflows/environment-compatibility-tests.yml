@@ -17,6 +17,7 @@ on:
       - scripts/musl_cpu_affinity.py
       - scripts/check_shell_syntax.py
       - scripts/prepare_table_smoke.py
+      - scripts/table_enable_inflight_write.py
       - test_check_shell_syntax.py
       - .github/workflows/rustfs-table-test.yml
       - scripts/lib/**
@@ -43,6 +44,7 @@ on:
       - scripts/musl_cpu_affinity.py
       - scripts/check_shell_syntax.py
       - scripts/prepare_table_smoke.py
+      - scripts/table_enable_inflight_write.py
       - test_check_shell_syntax.py
       - .github/workflows/rustfs-table-test.yml
       - scripts/lib/**

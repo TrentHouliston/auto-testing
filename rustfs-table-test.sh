@@ -8,6 +8,7 @@
 #   - optimistic-concurrency commit conflicts (version-token CAS)
 #   - /_iceberg compat prefix and /v1/config discovery
 #   - end-to-end write/read through PyIceberg (product smoke script, in a venv)
+#   - enablement waits for ordinary writes in flight on any serving node
 #
 # Case rows are emitted as "[PASS|FAIL|UNSUPPORTED] TBL-1xx <name>" so the
 # standard functional report generator and the backlog issue manager can
@@ -21,6 +22,7 @@ ACCESS_KEY="${RUSTFS_ACCESS_KEY:-rustfs@test}"
 SECRET_KEY="${RUSTFS_SECRET_KEY:-rustfs@test}"
 REGION="${RUSTFS_REGION:-us-east-1}"
 API_ENDPOINT="${RUSTFS_API_ENDPOINT:-http://rustfs-node1:9000}"
+PEER_ENDPOINT="${RUSTFS_TABLE_PEER_ENDPOINT:-http://rustfs-node2:9000}"
 SSH_USER="${RUSTFS_SSH_USER:-azureuser}"
 SSH_PORT="${RUSTFS_SSH_PORT:-22}"
 NODES=()
@@ -67,6 +69,7 @@ while [ $# -gt 0 ]; do
     --skip-smoke) SKIP_SMOKE=1; shift ;;
     --package-url) PACKAGE_URL="$2"; shift 2 ;;
     --endpoint) API_ENDPOINT="$2"; shift 2 ;;
+    --peer-endpoint) PEER_ENDPOINT="$2"; shift 2 ;;
     --rest-path) REST_PATH="$2"; shift 2 ;;
     --bucket-prefix) TEST_BUCKET_PREFIX="$2"; shift 2 ;;
     --smoke-script) SMOKE_SCRIPT="$2"; shift 2 ;;
@@ -614,6 +617,16 @@ test_tbl107() {
   return 0
 }
 
+# ==================== TBL-114: enablement waits for in-flight ordinary writes ====================
+test_tbl114() {
+  # A single-server validation deployment has no peer; it checks the local drain only.
+  local peer=""
+  [ -n "${VALIDATION_CASE}" ] || peer="${PEER_ENDPOINT}"
+  RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" \
+    python3 "${SCRIPT_DIR}/scripts/table_enable_inflight_write.py" --endpoint "${API_ENDPOINT}" \
+    --peer-endpoint "${peer}" --region "${REGION}" --rest-path "${REST_PATH}" --bucket-prefix "tblinfl${RUN_ID}"
+}
+
 # ==================== Main ====================
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   TEST_TMP="$(mktemp -d /tmp/rustfs-table-test.XXXXXX)"
@@ -650,6 +663,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   run_test TBL-106 "CompatPrefixAndConfig"        test_tbl106
   run_test TBL-107 "TableBucketListIsolation"     test_tbl107
   run_test TBL-105 "CommitCasConflict"            test_tbl105
+  run_test TBL-114 "EnableWaitsForInFlightWrites" test_tbl114
 
   if [ "${DRY_RUN}" -eq 0 ]; then cleanup_all; fi
   log "table suite: ${PASS} passed, ${FAIL} failed, ${UNSUPPORTED} unsupported"

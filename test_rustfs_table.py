@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Check that table-suite privileged commands are decided on the remote host."""
 
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -321,6 +322,127 @@ test_tbl105
                     self.assertEqual(rejected["new-metadata-location"], initial_location)
                 else:
                     self.assertFalse(bogus.exists())
+
+
+class TableEnableInflightWriteTests(unittest.TestCase):
+    """TBL-114 against two fake serving endpoints that share one bucket namespace."""
+
+    def run_case(self, **mode):
+        state = {"done": threading.Event(), "objects": {}, "enables": 0}
+        mode = {"enable_waits": True, "enable_status": 200, "put_status": 200, "accepts_reserved": (), **mode}
+
+        def handler(name):
+            class Handler(BaseHTTPRequestHandler):
+                def reply(self, status, body=b"", length=None):
+                    self.send_response(status)
+                    self.send_header("Content-Length", str(len(body) if length is None else length))
+                    self.end_headers()
+                    if body:
+                        self.wfile.write(body)
+
+                def do_PUT(self):
+                    data = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                    parts = self.path.strip("/").split("/", 1)
+                    if self.path.startswith("/iceberg/v1/buckets/"):
+                        state["enables"] += 1
+                        if mode["enable_waits"]:
+                            state["done"].wait(5)
+                        self.reply(mode["enable_status"], b"{}")
+                    elif len(parts) == 1:
+                        state["done"].clear()
+                        self.reply(200)
+                    elif parts[1] == "tbl114/inflight":
+                        state["objects"][self.path] = len(data)
+                        state["done"].set()
+                        self.reply(mode["put_status"])
+                    elif name in mode["accepts_reserved"]:
+                        state["objects"][self.path] = len(data)
+                        self.reply(200)
+                    else:
+                        self.reply(403, b"<Error><Code>AccessDenied</Code></Error>")
+
+                def do_HEAD(self):
+                    size = state["objects"].get(self.path)
+                    if size is None:
+                        self.reply(404)
+                    else:
+                        self.reply(200, length=size)
+
+                def do_DELETE(self):
+                    state["objects"].pop(self.path, None)
+                    self.reply(204)
+
+                def log_message(self, *args):
+                    pass
+            return Handler
+
+        servers = [ThreadingHTTPServer(("127.0.0.1", 0), handler(name)) for name in ("primary", "peer")]
+        for server in servers:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            endpoint, peer = (f"http://127.0.0.1:{server.server_port}" for server in servers)
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "scripts/table_enable_inflight_write.py"), "--endpoint", endpoint,
+                 "--peer-endpoint", peer, "--region", "us-east-1", "--rest-path", "/iceberg",
+                 "--bucket-prefix", "tblinfl", "--enable-delay", "0.2", "--hold-seconds", "0.6"],
+                capture_output=True, text=True, timeout=60,
+                env={**os.environ, "RUSTFS_ACCESS_KEY": "k", "RUSTFS_SECRET_KEY": "s",
+                     "no_proxy": "127.0.0.1", "NO_PROXY": "127.0.0.1"})
+        finally:
+            for server in servers:
+                server.shutdown()
+                server.server_close()
+        return result, state
+
+    def test_enablement_after_the_inflight_write_passes_on_both_endpoints(self):
+        result, state = self.run_case()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("write via primary", result.stdout)
+        self.assertIn("write via peer", result.stdout)
+        self.assertEqual(state["enables"], 2)
+        self.assertEqual(state["objects"], {})
+
+    def test_regressions_fail(self):
+        scenarios = (
+            ("enablement does not wait", {"enable_waits": False}, "before the in-flight ordinary write"),
+            ("enablement fails", {"enable_status": 503}, "enable table bucket while an ordinary write is in flight"),
+            ("in-flight write fails", {"put_status": 503}, "ordinary PutObject admitted before enablement"),
+            ("peer admits a reserved write", {"accepts_reserved": ("peer",)}, "reserved-prefix write through peer"),
+            ("primary admits a reserved write", {"accepts_reserved": ("primary",)}, "reserved-prefix write through primary"),
+        )
+        for label, mode, expected in scenarios:
+            with self.subTest(scenario=label):
+                result, state = self.run_case(**mode)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(expected, result.stderr)
+                self.assertEqual(state["objects"], {}, "the case must clean up after a failure")
+
+    def test_rejects_timing_that_cannot_drain_within_the_lock_timeout(self):
+        for delay, hold in (("1", "1"), ("0", "2"), ("1", "4.5")):
+            with self.subTest(delay=delay, hold=hold):
+                result = subprocess.run(
+                    [sys.executable, str(ROOT / "scripts/table_enable_inflight_write.py"),
+                     "--endpoint", "http://127.0.0.1:9", "--region", "us-east-1", "--rest-path", "/iceberg",
+                     "--bucket-prefix", "b", "--enable-delay", delay, "--hold-seconds", hold],
+                    capture_output=True, text=True, timeout=10,
+                    env={**os.environ, "RUSTFS_ACCESS_KEY": "k", "RUSTFS_SECRET_KEY": "s"})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("5s lock timeout", result.stderr)
+
+    def test_shell_case_passes_the_peer_only_outside_single_server_validation(self):
+        for validation, expected_peer in (("", "http://peer:9000"), ("source-procedure.table.tbl-114", "")):
+            with self.subTest(validation=validation):
+                script = (f'source "{ROOT / "rustfs-table-test.sh"}"\n'
+                          "python3() { printf '%s\\n' \"$@\"; }\n"
+                          f'VALIDATION_CASE="{validation}" PEER_ENDPOINT=http://peer:9000 API_ENDPOINT=http://primary:9000\n'
+                          "test_tbl114\n")
+                result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                args = result.stdout.splitlines()
+                self.assertTrue(args[0].endswith("scripts/table_enable_inflight_write.py"))
+                self.assertEqual(args[args.index("--endpoint") + 1], "http://primary:9000")
+                self.assertEqual(args[args.index("--peer-endpoint") + 1], expected_peer)
+
 
 if __name__ == "__main__":
     unittest.main()
