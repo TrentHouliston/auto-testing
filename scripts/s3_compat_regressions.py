@@ -37,6 +37,7 @@ if str(_ROOT) not in sys.path:
 
 from scripts.lib.s3_sigv4 import (
     CaseFailed,
+    EndpointUnavailable,
     Response,
     SigV4Client,
     crc32_ieee_b64,
@@ -704,6 +705,36 @@ def case_s3c_1415(ctx: S3CompatContext) -> dict[str, Any]:
         _cleanup_bucket(client, bucket)
 
 
+def _check_cors_preflights(client: SigV4Client, bucket: str) -> None:
+    for label, fields, expected in [
+        ("wildcard", ["X-Amz-Acl, x-amz-meta-a"], 200),
+        ("mixed", ["X-Amz-Acl, x-other"], 403),
+        ("repeated", ["X-Amz-Acl", "x-amz-meta-a"], 403),
+    ]:
+        # A mapping would collapse two field lines into one and miss the repeated-field case.
+        conn = client._connection()
+        try:
+            conn.putrequest("OPTIONS", f"/{bucket}/cors.txt")
+            conn.putheader("Origin", "https://app.example.com")
+            conn.putheader("Access-Control-Request-Method", "PUT")
+            for value in fields:
+                conn.putheader("Access-Control-Request-Headers", value)
+            conn.endheaders()
+            response = conn.getresponse()
+            response.read()
+            if response.status != expected:
+                raise CaseFailed(f"{label} preflight: expected HTTP {expected}, got {response.status}")
+            echo = response.headers.get_all("Access-Control-Allow-Headers", [])
+            if expected == 200 and echo != fields:
+                raise CaseFailed(f"preflight echo: expected {fields!r}, got {echo!r}")
+            if expected == 403 and echo:
+                raise CaseFailed(f"{label} denied preflight returned Access-Control-Allow-Headers")
+        except (OSError, http.client.HTTPException) as exc:
+            raise EndpointUnavailable(f"{label} preflight failed: {exc}") from exc
+        finally:
+            conn.close()
+
+
 def case_s3c_1416(ctx: S3CompatContext) -> dict[str, Any]:
     """CORS emits Vary: Origin even without Origin header; x-amz-date format compatibility (#9195, #9336)."""
     client = ctx.client
@@ -714,7 +745,9 @@ def case_s3c_1416(ctx: S3CompatContext) -> dict[str, Any]:
             b'<CORSConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
             b"<CORSRule><AllowedOrigin>https://app.example.com</AllowedOrigin>"
             b"<AllowedMethod>GET</AllowedMethod><AllowedMethod>HEAD</AllowedMethod>"
-            b"<AllowedHeader>*</AllowedHeader></CORSRule></CORSConfiguration>"
+            b"<AllowedHeader>*</AllowedHeader></CORSRule>"
+            b"<CORSRule><AllowedOrigin>https://app.example.com</AllowedOrigin>"
+            b"<AllowedMethod>PUT</AllowedMethod><AllowedHeader>x-amz-*</AllowedHeader></CORSRule></CORSConfiguration>"
         )
         md5_b64 = base64.b64encode(hashlib.md5(cors_xml).digest()).decode("ascii")
         put_cors = client.request(
@@ -740,6 +773,8 @@ def case_s3c_1416(ctx: S3CompatContext) -> dict[str, Any]:
         require_status(with_origin, 200, "GET with matching Origin")
         if with_origin.header("access-control-allow-origin") != "https://app.example.com":
             raise CaseFailed(f"unexpected ACAO header: {with_origin.header('access-control-allow-origin')!r}")
+
+        _check_cors_preflights(client, bucket)
 
         # x-amz-date format compatibility (#9336): standard ISO8601 basic format succeeds,
         # and malformed date returns 403/400 (never 500).

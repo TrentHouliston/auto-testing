@@ -106,6 +106,30 @@ def _make_handler(state: _MockS3State):
                 return False
             return True
 
+        def do_OPTIONS(self):
+            bucket, key, _, _ = self._parse()
+            if (
+                key != "cors.txt"
+                or not state.buckets.get(bucket, {}).get("cors_put_wildcard")
+                or self.headers.get("Origin") != "https://app.example.com"
+                or self.headers.get("Access-Control-Request-Method") != "PUT"
+            ):
+                self._send(400)
+                return
+            fields = self.headers.get_all("Access-Control-Request-Headers", [])
+            if fields == ["X-Amz-Acl", "x-amz-meta-a"]:
+                allowed = state.defect == "cors_allow_repeated"
+            elif fields == ["X-Amz-Acl, x-other"]:
+                allowed = state.defect == "cors_allow_mixed"
+            elif fields == ["X-Amz-Acl, x-amz-meta-a"]:
+                allowed = state.defect != "cors_reject_wildcard"
+            else:
+                self._send(400)
+                return
+            echo = fields[0].lower() if state.defect == "cors_lowercase_echo" else fields[0]
+            headers = {"Access-Control-Allow-Headers": echo} if allowed or state.defect == "cors_echo_denied" else {}
+            self._send(200 if allowed else 403, headers=headers)
+
         def do_PUT(self):
             if not self._check_amz_date():
                 return
@@ -119,6 +143,10 @@ def _make_handler(state: _MockS3State):
                         self._send(200)
                         return
                     if "cors" in q:
+                        state.buckets[bucket]["cors_put_wildcard"] = any(
+                            rule.findtext("{*}AllowedMethod") == "PUT" and rule.findtext("{*}AllowedHeader") == "x-amz-*"
+                            for rule in ET.fromstring(body).findall("{*}CORSRule")
+                        )
                         state.buckets[bucket]["cors"] = True
                         state.buckets[bucket]["cors_origins"] = {"https://app.example.com"}
                         self._send(200)
@@ -874,6 +902,17 @@ class S3CompatRegressionsTest(unittest.TestCase):
             with self.subTest(case=cid):
                 detail = self._run_with_stub(cid)
                 self.assertIsInstance(detail, dict)
+
+    def test_s3c_1416_preflight_failures(self):
+        for defect, expected in [
+            ("cors_reject_wildcard", "wildcard preflight"),
+            ("cors_lowercase_echo", "preflight echo"),
+            ("cors_allow_mixed", "mixed preflight"),
+            ("cors_allow_repeated", "repeated preflight"),
+            ("cors_echo_denied", "denied preflight"),
+        ]:
+            with self.subTest(defect=defect), self.assertRaisesRegex(CaseFailed, expected):
+                self._run_with_stub("S3C-1416", defect=defect)
 
     def test_s3c_1426_passes_single_page_plain_listing(self):
         detail = self._run_with_stub("S3C-1426", defect="v1_plain_single_page")
