@@ -1139,7 +1139,7 @@ test_rep107() {
     Version: "2012-10-17",
     Statement: [{
       Effect: "Allow",
-      Action: ["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject", "s3:ListBucket", "s3:ReplicateObject", "s3:ReplicateDelete"],
+      Action: ["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject", "s3:ListBucket", "s3:GetBucketVersioning", "s3:ReplicateObject"],
       Resource: ["arn:aws:s3:::" + $b, "arn:aws:s3:::" + $b + "/*"]
     }]
   }')"

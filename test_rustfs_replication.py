@@ -19,6 +19,30 @@ class ReplicationSetupTests(unittest.TestCase):
         path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
         path.chmod(0o755)
 
+    def test_rep107_can_probe_versioning_without_deleting_objects(self):
+        script = r"""
+source "$1/rustfs-replication-test.sh"
+new_versioned_bucket() { :; }
+signed_code() { echo 200; }
+site2_admin_api() {
+    if [[ "$2" == */add-canned-policy ]]; then
+        printf '%s' "$4" > "$RECEIPT"
+    fi
+}
+make_test_file() { exit 0; }
+test_rep107
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            receipt = Path(temporary) / "policy.json"
+            subprocess.run(["bash", "-c", script, "_", str(ROOT)], check=True, timeout=10,
+                           env={**os.environ, "RECEIPT": str(receipt), "TEST_TMP": temporary})
+            statement = json.loads(receipt.read_text())["Statement"][0]
+            self.assertIn("arn:aws:s3:::rep107-dst", statement["Resource"])
+            self.assertIn("s3:GetBucketVersioning", statement["Action"])
+            self.assertNotIn("s3:DeleteObject", statement["Action"])
+            self.assertNotIn("s3:DeleteObjectVersion", statement["Action"])
+            self.assertNotIn("s3:ReplicateDelete", statement["Action"])
+
     def test_install_passes_noninteractive_to_dpkg_as_root_and_with_sudo(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
