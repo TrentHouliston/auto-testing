@@ -2309,23 +2309,43 @@ class PoolHarness:
                 if observed_parts != expected_parts:
                     raise AssertionError("pending MPU part number, ETag or length changed")
 
-    def wait_multipart_drain_blocked(self, case_id: str, bucket: str, since: str) -> None:
+    def wait_multipart_drain_blocked(self, case_id: str, bucket: str, since: str) -> bool:
         attempt = 0
+        retrying = False
 
         def probe() -> tuple[bool, Any]:
-            nonlocal attempt
+            nonlocal attempt, retrying
             attempt += 1
             status, _, body = self.signed_request(self.args.endpoint, "GET", f"{ADMIN_PREFIX}/decommission/status")
             if status != 200:
                 raise PoolStatusError(f"MPU drain status returned HTTP {status}")
             document = json.loads(body)
             try:
-                return decommission_multipart_blocked(document, 0), document
+                retrying = not decommission_multipart_blocked(document, 0)
+                if retrying and not decommission_active(document, 0, require_progress=True):
+                    return False, document
+                reference = self.hook(
+                    case_id, f"mpu-drain-journal-{attempt}", self.args.diagnostic_hook,
+                    ("--phase", "mpu-drain-failure", "--since", since), timeout=60, separate_stderr=True,
+                )
+                journal = json.loads((self.evidence_dir / reference).read_text(encoding="utf-8"))
+                records = multipart_drain_failure_records(
+                    journal, bucket=bucket, since=since, node_count=len(self.args.node_endpoint), retrying=retrying,
+                )
+                if not records:
+                    return False, document
+                self.save_json(case_id, "mpu-drain-reason.json", records)
+                return True, document
             finally:
                 self.save_json(case_id, f"mpu-drain-status-{attempt}.json", document)
         result = self.wait_until(case_id, "owned MPU to block final decommission", probe)
         self.save_json(case_id, "mpu-drain-blocked.json", result)
         node_attempt = 0
+
+        def blocked(document: Any, pool_id: int) -> bool:
+            if retrying:
+                return decommission_active(document, pool_id, require_progress=True)
+            return decommission_multipart_blocked(document, pool_id)
 
         def nodes_probe() -> tuple[bool, Any]:
             nonlocal node_attempt
@@ -2334,21 +2354,12 @@ class PoolHarness:
                 self.admin_json(case_id, f"mpu-drain-blocked-{node_attempt}-node-{index}", "decommission/status", endpoint=endpoint)
                 for index, endpoint in enumerate(self.args.node_endpoint)
             ]
-            matched = [decommission_multipart_blocked(document, 0) for document in documents]
+            matched = [blocked(document, 0) for document in documents]
             return all(matched), documents
 
-        self.wait_until(case_id, "MPU drain failure on every node", nodes_probe, timeout=min(self.args.active_timeout, 10))
-        parity = self.decommission_status(case_id, 0, "mpu-drain-blocked-parity", predicate=decommission_multipart_blocked)
-        if not decommission_multipart_blocked(parity, 0):
-            raise PoolStatusError("MPU drain failure disagrees with rc/Admin parity")
-        reference = self.hook(
-            case_id, "mpu-drain-journal", self.args.diagnostic_hook,
-            ("--phase", "mpu-drain-failure", "--since", since), timeout=60,
-            separate_stderr=True,
-        )
-        journal = json.loads((self.evidence_dir / reference).read_text(encoding="utf-8"))
-        records = multipart_drain_failure_records(journal, bucket=bucket, since=since, node_count=len(self.args.node_endpoint))
-        self.save_json(case_id, "mpu-drain-reason.json", records)
+        self.wait_until(case_id, "MPU drain protection on every node", nodes_probe, timeout=min(self.args.active_timeout, 10))
+        self.decommission_status(case_id, 0, "mpu-drain-blocked-parity", predicate=blocked)
+        return retrying
 
     def case_decommission_multipart_integrity(self, case_id: str) -> None:
         if not self.args.diagnostic_hook:
@@ -2422,13 +2433,17 @@ class PoolHarness:
         self.save_json(case_id, "multipart-after-active-io.json", {"bucket": bucket, "uploads": uploads})
 
         # Retain owned uploads to exercise the gate and both recovery paths.
-        self.wait_multipart_drain_blocked(case_id, bucket, since)
+        retrying = self.wait_multipart_drain_blocked(case_id, bucket, since)
         self.assert_multipart_uploads(case_id, bucket, [abort_failed, resume_cleared], "blocked")
         self.multipart_request(
             case_id, "abort-failed", client, "abort_multipart_upload",
             Bucket=bucket, Key=abort_failed["key"], UploadId=abort_failed["uploadId"],
         )
         self.assert_multipart_uploads(case_id, bucket, [resume_cleared], "before-clear")
+        if retrying:
+            # A running post-check retries automatically. Cancel before exercising clear and restart.
+            self.cancel_decommission(case_id)
+            self.wait_decommission(case_id, 0, "canceled", label="mpu-drain-canceled")
         self.clear_decommission(case_id)
         self.wait_decommission(case_id, 0, "cleared", label="mpu-drained-clear")
         self.assert_multipart_uploads(case_id, bucket, [resume_cleared], "after-clear")

@@ -413,9 +413,9 @@ def decommission_multipart_blocked(document: Any, pool_id: int) -> bool:
 
 
 def multipart_drain_failure_records(
-    document: Any, *, bucket: str, since: str, node_count: int,
+    document: Any, *, bucket: str, since: str, node_count: int, retrying: bool = False,
 ) -> list[dict[str, Any]]:
-    """Require fresh, scoped journal evidence before accepting an expected failure."""
+    """Accept a running drain only after a post-check names the owned bucket."""
     if not isinstance(document, dict) or document.get("mode") != "decommission-journal" or document.get("since") != since:
         raise PoolStatusError("MPU drain journal has the wrong collection identity")
     nodes = document.get("nodes")
@@ -434,21 +434,25 @@ def multipart_drain_failure_records(
                 record = json.loads(line)
             except json.JSONDecodeError as exc:
                 raise PoolStatusError("MPU drain journal contains malformed JSON") from exc
-            if not isinstance(record, dict) or record.get("event") != "decommission_state" or record.get("state") != "routine_failed":
+            if not isinstance(record, dict) or record.get("event") != "decommission_state":
+                continue
+            if record.get("state") != ("routine_transient_retry" if retrying else "routine_failed"):
                 continue
             _timestamp(record.get("timestamp"), "MPU failure.timestamp")
             if datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00")) < lower_bound:
                 continue
             error = record.get("error")
+            if retrying and (not isinstance(error, str) or "still contains multipart upload" not in error):
+                continue
             if not (
                 type(record.get("pool_index")) is int and record["pool_index"] == 0
-                and isinstance(error, str) and "post-check failed:" in error
+                and isinstance(error, str) and (retrying or "post-check failed:" in error)
                 and "pool 0 still contains multipart upload `" in error
                 and f"` for bucket `{bucket}`; resolve it before retrying decommission" in error
             ):
                 raise PoolStatusError("unexpected failure instead of the owned MPU drain protection")
             matches.append({**record, "node": node})
-    if not matches:
+    if not matches and not retrying:
         raise PoolStatusError("missing fresh MPU drain failure evidence for the owned bucket")
     return matches
 

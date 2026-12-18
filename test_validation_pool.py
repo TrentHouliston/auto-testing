@@ -22,11 +22,70 @@ from pool_status import (
     PoolStatusError,
     decommission_active,
     gate_contention_journal_records,
+    multipart_drain_failure_records,
     rebalance_complete,
 )
 
 
 class PoolContractTest(unittest.TestCase):
+    def test_multipart_drain_requires_fresh_bucket_specific_evidence(self):
+        since = "2026-12-18T10:00:00Z"
+        error = "pool 0 still contains multipart upload `pending` for bucket `owned`; resolve it before retrying decommission"
+        record = {"event": "decommission_state", "state": "routine_transient_retry",
+                  "timestamp": since, "pool_index": 0, "error": error}
+
+        def records(retrying=True, **changes):
+            nodes = {"node1": json.dumps({**record, **changes}), "node2": ""}
+            return multipart_drain_failure_records(
+                {"mode": "decommission-journal", "since": since, "nodes": nodes},
+                bucket="owned", since=since, node_count=2, retrying=retrying,
+            )
+
+        self.assertEqual(records()[0]["node"], "node1")
+        self.assertEqual(records(error="read quorum unavailable"), [])
+        self.assertEqual(records(timestamp="2026-12-18T09:59:59Z"), [])
+        with self.assertRaises(PoolStatusError):
+            records(error=error.replace("owned", "other"))
+        with self.assertRaises(PoolStatusError):
+            records(retrying=False)
+        self.assertEqual(len(records(retrying=False, state="routine_failed", error="post-check failed: " + error)), 1)
+
+    def test_running_mpu_drain_waits_for_the_post_check(self):
+        harness = Mock()
+        since = "2026-12-18T10:00:00Z"
+        info = dict(complete=False, canceled=False, failed=False, queued=False,
+                    objectsDecommissioned=80, bytesDecommissioned=2059423045,
+                    objectsDecommissionedFailed=0, bytesDecommissionedFailed=0, stage="entry_finished")
+        doc = {"pools": [dict(id=0, cmdline="source", status="running", poolStatus="decommissioning",
+                              decommissionInfo=info)]}
+        harness.args = SimpleNamespace(endpoint="a", node_endpoint=["a", "b"], diagnostic_hook="logs", active_timeout=90)
+        harness.signed_request.return_value = (200, {}, json.dumps(doc))
+        harness.admin_json.return_value = doc
+        harness.hook.return_value = "journal.json"
+        record = {"event": "decommission_state", "state": "routine_transient_retry", "timestamp": since,
+                  "pool_index": 0, "error": "pool 0 still contains multipart upload `pending` for bucket `owned`; resolve it before retrying decommission"}
+
+        def wait(case_id, label, probe, **kwargs):
+            if "owned MPU" in label:
+                journal = {"mode": "decommission-journal", "since": since, "nodes": {"a": "", "b": ""}}
+                path = harness.evidence_dir / "journal.json"
+                path.write_text(json.dumps(journal))
+                self.assertFalse(probe()[0])
+                journal["nodes"]["a"] = json.dumps(record)
+                path.write_text(json.dumps(journal))
+            matched, result = probe()
+            self.assertTrue(matched)
+            return result
+
+        with tempfile.TemporaryDirectory() as directory:
+            harness.evidence_dir = Path(directory)
+            harness.wait_until.side_effect = wait
+            self.assertTrue(PoolHarness.wait_multipart_drain_blocked(harness, "case", "owned", since))
+            info["complete"] = True
+            harness.signed_request.return_value = (200, {}, json.dumps(doc))
+            with self.assertRaises(PoolStatusError):
+                PoolHarness.wait_multipart_drain_blocked(harness, "case", "owned", since)
+
     def test_expansion_hook_seeds_checks_and_removes_its_own_probe(self) -> None:
         script = (Path(__file__).parent / "scripts/validation_pool/run_case.sh").read_text()
         hook = script[script.index("check_marker() {"):script.index("\nhook_json() {")]
