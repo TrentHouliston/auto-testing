@@ -105,6 +105,9 @@ package SHA-256 report metrics only.
 
 `rustfs-upgrade-test.sh` records sampled baseline reads and write/readbacks
 during package installation and service restart in `upgrade-observations.tsv`.
+
+On a single node, the service restart interrupts reads and writes on every local drive. For a data integrity check, run without `--require-upgrade-availability` and inspect the recorded samples separately. With the flag enabled, even an expected restart counts as a failure if a sample misses.
+
 Use `--require-upgrade-availability --sha256-to <digest>` to require successful
 samples and compare the binary of each running service with its verified
 candidate package. The strict check requires at least two complete samples. Set
