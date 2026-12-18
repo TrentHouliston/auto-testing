@@ -81,7 +81,13 @@ def _enable_versioning(client: SigV4Client, bucket: str) -> None:
         b'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
         b"<Status>Enabled</Status></VersioningConfiguration>"
     )
-    resp = client.request("PUT", f"/{bucket}", query={"versioning": ""}, body=body, headers={"Content-Type": "application/xml"})
+    resp = client.request(
+        "PUT",
+        f"/{bucket}",
+        query={"versioning": ""},
+        body=body,
+        headers={"Content-Type": "application/xml", "Content-MD5": base64.b64encode(hashlib.md5(body).digest()).decode("ascii")},
+    )
     require_status(resp, (200, 204), f"PutBucketVersioning {bucket}")
 
 
@@ -499,6 +505,28 @@ def case_s3c_1415(ctx: S3CompatContext) -> dict[str, Any]:
         ds_list_v1 = client.request("GET", f"/{bucket}", query={"prefix": "pg//dir/"})
         require_status(ds_list_v1, 200, "ListObjects V1 pg//dir/ prefix")
         _ = ds_list_v1.xml()
+
+        # SDKs decode these echoes once. A raw '+' becomes a space and a literal '%2B' becomes '+'.
+        echoes = {"Prefix": "echo+%2B", "Delimiter": "+", "StartAfter": "echo+%2Bé"}
+        listed = client.request(
+            "GET",
+            f"/{bucket}",
+            query={
+                "list-type": "2",
+                "encoding-type": "url",
+                "prefix": echoes["Prefix"],
+                "delimiter": echoes["Delimiter"],
+                "start-after": echoes["StartAfter"],
+            },
+        )
+        require_status(listed, 200, "ListObjectsV2 encoding-type=url")
+        listing = listed.xml()
+        if listing.findtext("{*}EncodingType") != "url":
+            raise CaseFailed("ListObjectsV2 EncodingType must be url")
+        for field, original in echoes.items():
+            value = listing.findtext(f"{{*}}{field}")
+            if not value or not value.isascii() or urllib.parse.unquote_plus(value) != original:
+                raise CaseFailed(f"ListObjectsV2 {field} must be URL-encoded exactly once, got {value!r}")
 
         # (b) Zero-byte 'prefix/' with MaxKeys=1 (#8175)
         require_status(client.request("PUT", f"/{bucket}/pfx/", body=b""), 200, "PUT zero-byte pfx/")

@@ -142,6 +142,9 @@ def _make_handler(state: _MockS3State):
                 # Bucket-level operations
                 if not key:
                     if "versioning" in q:
+                        if self.headers.get("Content-MD5") != base64.b64encode(hashlib.md5(body).digest()).decode("ascii"):
+                            self._xml_err(400, "BadDigest")
+                            return
                         state.buckets[bucket]["versioning"] = True
                         self._send(200)
                         return
@@ -656,6 +659,17 @@ def _make_handler(state: _MockS3State):
                         "<ListBucketResult>",
                         f"<IsTruncated>{'true' if truncated else 'false'}</IsTruncated>",
                     ]
+                    if is_v2 and q.get("encoding-type") == "url":
+                        if state.defect != "v2_missing_encoding":
+                            parts.append("<EncodingType>url</EncodingType>")
+                        for tag, value in (("Prefix", prefix), ("Delimiter", delimiter), ("StartAfter", start_after)):
+                            if tag == "StartAfter" and state.defect == "v2_missing_echo":
+                                continue
+                            if state.defect != f"v2_raw_{tag}":
+                                value = urllib.parse.quote(value, safe="/")
+                            if state.defect == "v2_twice_encoded":
+                                value = urllib.parse.quote(value, safe="/")
+                            parts.append(f"<{tag}>{xml_escape(value)}</{tag}>")
                     if truncated and page:
                         next_tok = page[-1][0]
                         if state.defect == "zero_byte_prefix_loop" and is_v2:
@@ -978,6 +992,18 @@ class S3CompatRegressionsTest(unittest.TestCase):
             with self.subTest(case=cid):
                 detail = self._run_with_stub(cid)
                 self.assertIsInstance(detail, dict)
+
+    def test_s3c_1415_requires_url_encoded_v2_echoes(self):
+        for defect, field in [
+            ("v2_raw_Prefix", "Prefix"),
+            ("v2_raw_Delimiter", "Delimiter"),
+            ("v2_raw_StartAfter", "StartAfter"),
+            ("v2_twice_encoded", "Prefix"),
+            ("v2_missing_echo", "StartAfter"),
+            ("v2_missing_encoding", "EncodingType"),
+        ]:
+            with self.subTest(defect=defect), self.assertRaisesRegex(CaseFailed, f"ListObjectsV2 {field}"):
+                self._run_with_stub("S3C-1415", defect=defect)
 
     def test_s3c_1416_preflight_failures(self):
         for defect, expected in [
