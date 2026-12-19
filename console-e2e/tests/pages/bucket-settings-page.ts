@@ -8,6 +8,30 @@ export class BucketSettingsPage {
     return this.page.getByRole("switch", { name: /versioning/i });
   }
 
+  get editAccessPolicyButton(): Locator {
+    return this.page.getByRole("button", { name: /edit access policy/i });
+  }
+
+  get editCorsButton(): Locator {
+    return this.page.getByRole("button", { name: /edit bucket cors/i });
+  }
+
+  get editEncryptionButton(): Locator {
+    return this.page.getByRole("button", { name: /edit encryption/i });
+  }
+
+  get editRetentionButton(): Locator {
+    return this.page.getByRole("button", { name: /edit retention/i });
+  }
+
+  get editQuotaButton(): Locator {
+    return this.page.getByRole("button", { name: /edit bucket quota/i });
+  }
+
+  get addTagButton(): Locator {
+    return this.page.getByRole("button", { name: /add tag/i });
+  }
+
   async open(bucketName: string): Promise<void> {
     await this.page.goto(consolePath(`buckets/?bucket=${encodeURIComponent(bucketName)}`), {
       waitUntil: "domcontentloaded",

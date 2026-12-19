@@ -9,6 +9,7 @@ Black-box browser E2E tests against a live RustFS Console instance (port `9001`)
 | `CONSOLE-BKT-001` | Create a bucket and upload an object |
 | `CONSOLE-BKT-002` | Reject a bucket name shorter than three characters |
 | `CONSOLE-BKT-003` | Create a bucket with versioning enabled and verify the setting |
+| `CONSOLE-BKT-004` | Render all Bucket Settings edit controls for root without `/v4/account/permissions` 400 errors (`#10673`) |
 | `P0-BKT-001` | Preserve bucket policy input after a failed save |
 | `CONSOLE-IAM-001` | Create an IAM user |
 | `P0-IAM-001` | Keep the user form open and report a policy-binding failure |
