@@ -22,6 +22,16 @@ if [[ $# != 1 ]]; then
 fi
 
 image=$(docker image inspect "$1" --format '{{.Id}}')
+# The internode client loads trust roots even for the initial HTTP format
+# probe. Detect stripped-down images before waiting for three unready peers.
+docker run --rm --pull never --network none --entrypoint sh "$image" -ec '
+  command -v rustfs >/dev/null
+  for bundle in "${SSL_CERT_FILE:-}" /etc/ssl/certs/ca-certificates.crt /etc/ssl/cert.pem /etc/pki/tls/certs/ca-bundle.crt; do
+    if test -s "$bundle"; then exit 0; fi
+  done
+  echo "HEAL-10671 requires an image with ca-certificates or SSL_CERT_FILE" >&2
+  exit 1
+'
 evidence=$(mktemp -d "${TMPDIR:-/tmp}/heal-10671.XXXXXXXX")
 echo "Evidence directory: $evidence"
 echo "$image" > "$evidence/image"
@@ -73,7 +83,8 @@ wait_for() {
 ready() {
   local url
   for url in "${urls[@]}"; do
-    curl --noproxy '*' -fs --max-time 3 "$url/health/ready" >/dev/null || return 1
+    curl --noproxy '*' --fail-with-body -s --max-time 3 "$url/health/ready" \
+      -o "$evidence/ready-${url##*:}.json" || return 1
   done
 }
 
@@ -117,7 +128,7 @@ for slot in 1 2 3; do
     -e 'NO_PROXY=*' -e 'no_proxy=*' -e RUSTFS_ADDRESS=0.0.0.0:9000 -e RUSTFS_CONSOLE_ENABLE=false \
     -e RUSTFS_ACCESS_KEY="$access" -e RUSTFS_SECRET_KEY="$secret" -e RUSTFS_STORAGE_CLASS_STANDARD=EC:1 \
     -e RUSTFS_HEAL_ENABLED=true -e RUSTFS_HEAL_INTERVAL_SECS=5 -e RUSTFS_SCANNER_ENABLED=false \
-    -e RUSTFS_UNSAFE_BYPASS_DISK_CHECK=false -e MINIO_CI=false \
+    -e RUSTFS_HEAL_REPLACEMENT_MOUNT_ROOTS=/disk -e RUSTFS_UNSAFE_BYPASS_DISK_CHECK=false -e MINIO_CI=false \
     --entrypoint sh "$image" -ec 'test ! -e /disk/.rustfs.sys && exec rustfs "http://node{1...3}:9000/disk"')
   nodes+=("$id")
   echo "$id" >> "$evidence/resources"
