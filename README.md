@@ -529,6 +529,15 @@ a control run has its own result and evidence directory.
 
 Use `--drives-per-node 1 --zero-heal-task-timeout` or the corresponding workflow inputs to run `node-replacement-xfs-admin-deadline` on a candidate that includes the fix for rustfs/rustfs#10282. This case uses exact XFS endpoint mountpoints so RustFS can admit the automatic replacement. A manually requested heal must hit its generic deadline, and the automatic replacement must reach a verified completion for that exact slot. The existing physical and S3 checks then prove that the replacement rebuilt the acknowledged content.
 
+For the remount case in rustfs/rustfs#10282, prepare the candidate image as above using a release containing the handoff fix in place of 1.0.5. Prepare a separate 1.0.7 build for the same platform. Run `node-replacement-xfs-remounted-timeout` on a disposable Linux Docker host with XFS support.
+
+```bash
+python3 -B scripts/prepare_node_replacement.py --release 1.0.7 --out /tmp/nr-legacy --tag rustfs-node-replacement-xfs:legacy
+python3 -B scripts/node_replacement.py --image rustfs-node-replacement-xfs:local --drives-per-node 1 --legacy-timeout-dir /tmp/nr-legacy --artifacts-dir /tmp/nr-remount
+```
+
+The 4×1 fixture runs 1.0.7 with a one-second task deadline and single-object concurrency. It requires an exhausted `rebuilding` intent with the exact timeout reason, a matching marker and missing data. If the timeout misses that phase, the case fails before the upgrade. With all processes stopped, it replaces the target bind mount while keeping its device and inode. The candidate must transfer ownership to a distinct generation and verify that generation on the new mount. The case checks the durable lineage, absence of a predecessor proof, physical reconstruction before recovered reads, and the existing forced-read and cold-start controls. This models mount ID churn without running Kubernetes.
+
 Artifacts include PUT acknowledgments, health responses, independent system
 metadata and object-shard results, stopped physical archives, service logs,
 filesystem identities and `result.json`. An unrepaired replacement retains a

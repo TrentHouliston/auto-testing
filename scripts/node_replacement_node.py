@@ -69,11 +69,13 @@ def stop():
     return process()
 
 
-def start(repair=True):
+def start(repair=True, legacy=False):
     if process()['running']:
         raise RuntimeError('owned RustFS process is already running')
-    candidate = json.loads(Path('/opt/node_replacement_candidate.json').read_text())
-    actual = hashlib.sha256(Path('/usr/bin/rustfs').read_bytes()).hexdigest()
+    binary = '/opt/legacy-rustfs' if legacy else '/usr/bin/rustfs'
+    manifest = '/opt/legacy.json' if legacy else '/opt/node_replacement_candidate.json'
+    candidate = json.loads(Path(manifest).read_text())
+    actual = hashlib.sha256(Path(binary).read_bytes()).hexdigest()
     if actual != candidate['binarySha256']:
         raise RuntimeError('runtime binary differs from the verified official release archive')
     environment = {**os.environ, 'RUSTFS_HEAL_ENABLED': str(repair).lower(),
@@ -81,13 +83,17 @@ def start(repair=True):
                    'RUSTFS_HEAL_MRF_ENABLE': str(repair).lower(),
                    'RUSTFS_SCANNER_ENABLED': str(repair).lower(),
                    'RUSTFS_UNSAFE_BYPASS_DISK_CHECK': 'false', 'MINIO_CI': 'false'}
+    if legacy:
+        if candidate['release'].removeprefix('v') != '1.0.7':
+            raise RuntimeError('expected the original 1.0.7 timeout behavior')
+        environment.update(RUSTFS_HEAL_TASK_TIMEOUT_SECS='1', RUSTFS_HEAL_PAGE_OBJECT_CONCURRENCY='1')
     volumes = [f'http://node{node}:9000/data/rustfs{drive}/mnmd'
                for node in range(1, 5) for drive in range(1, len(roots()) + 1)]
     with (BACKING / 'stdout.log').open('ab') as output:
-        child = subprocess.Popen(['/usr/bin/rustfs', *volumes], env=environment,
+        child = subprocess.Popen([binary, *volumes], env=environment,
             stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
     fields = Path(f'/proc/{child.pid}/stat').read_text().rsplit(')', 1)[1].split()
-    value = {'pid': child.pid, 'startTicks': fields[19], 'repairEnabled': repair,
+    value = {'pid': child.pid, 'startTicks': fields[19], 'repairEnabled': repair, 'binarySha256': actual,
              'unsafeBypassDiskCheck': False, 'minioCI': False}
     temporary = STATE.with_suffix('.tmp')
     temporary.write_text(json.dumps(value))
@@ -125,6 +131,29 @@ def reset():
         if os.environ['NR_LAYOUT'] == 'mountpoint':
             command('mount', '--bind', str(data), str(data))
     return {'empty': all(not list(path.iterdir()) for path in data_roots()), 'mounts': mounts()}
+
+
+def remount():
+    if process()['running'] or os.environ['NR_LAYOUT'] != 'mountpoint' or len(roots()) != 1:
+        raise RuntimeError('remount requires a stopped single-drive mountpoint')
+    data, = data_roots()
+
+    def identity():
+        mount_id = int(command('findmnt', '-n', '--mountpoint', str(data), '-o', 'ID'))
+        info = data.stat()
+        return f'{mount_id}:{info.st_dev}:{info.st_ino}'
+
+    before = identity()
+    # Allocate the new mount before dropping the old one to prevent ID reuse.
+    staging = BACKING / 'remount'
+    staging.mkdir()
+    command('mount', '--bind', str(data), str(staging))
+    command('umount', str(data))
+    command('mount', '--move', str(staging), str(data))
+    after = identity()
+    if before == after or before.split(':')[1:] != after.split(':')[1:]:
+        raise RuntimeError('expected only the Linux mount ID to change')
+    return {'before': before, 'after': after}
 
 
 def quarantine(keys):
@@ -189,7 +218,7 @@ def serve():
             if os.environ['NR_LAYOUT'] == 'mountpoint':
                 command('mount', '--bind', str(mount / 'mnmd'), str(mount / 'mnmd'))
         print(json.dumps({'mounts': mounts()}), flush=True)
-        start()
+        start(legacy=Path('/opt/legacy.json').exists())
         while True:
             try:
                 while os.waitpid(-1, os.WNOHANG)[0]:
@@ -215,7 +244,8 @@ def main():
     request = json.load(sys.stdin)
     if action == 'state': value = process()
     elif action == 'stop': value = stop()
-    elif action == 'start': value = start(request.get('repair', True))
+    elif action == 'start': value = start(request.get('repair', True), request.get('legacy', False))
+    elif action == 'remount': value = remount()
     elif action == 'mounts': value = mounts()
     elif action == 'reset': value = reset()
     elif action == 'quarantine': value = quarantine(request['paths'])

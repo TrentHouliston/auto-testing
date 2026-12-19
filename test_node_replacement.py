@@ -22,6 +22,7 @@ from scripts.node_replacement import (
     system_metadata_manifest,
     topology,
     verify_concurrent_delete_recovery,
+    verify_remounted_proof,
 )
 from scripts import node_replacement_node as node
 from scripts.validation_heal.replacement import generation
@@ -152,6 +153,92 @@ class ReplacementEvidenceTests(unittest.TestCase):
                     else:
                         case.wait_verified_generation('survivor', target, earliest=100)
                         self.assertTrue(case.assertions['replacementGenerationVerifiedWithZeroAdminTimeout'])
+
+    def test_legacy_timeout_requires_an_exhausted_rebuilding_intent_before_remount(self):
+        endpoint = 'http://node2:9000/data/rustfs1/mnmd'
+        old = str(uuid.uuid4())
+        record = {'taskId': old, 'generation': old, 'setDiskId': 'pool_0_set_0', 'targetSlots': [endpoint],
+                  'state': 'unrecoverable', 'verifiedAt': None, 'reason': 'Heal task timeout'}
+        intent = {'task_id': old, 'replacement_generation': old, 'set_disk_id': 'pool_0_set_0',
+                  'task_type': 'erasure_set', 'replacement_phase': 'rebuilding', 'completed': False,
+                  'error_message': 'Heal task timeout', 'retry_count': 3, 'max_retries': 3,
+                  'replacement_targets': [endpoint]}
+        path = f'.rustfs.sys/buckets/ahm-replacement/{old}_ahm_replacement_intent.json'
+        owner = f'pool_0_set_0:{old}'.encode()
+        for change, marker in (({'replacement_phase': 'intent'}, owner), ({'retry_count': 2}, owner),
+                               ({'error_message': 'other'}, owner), ({}, b'foreign')):
+            with self.subTest(change=change, marker=marker), tempfile.TemporaryDirectory() as root:
+                case = self.case(root)
+                with (patch.object(case, 'generation_observations', return_value=[[record]]),
+                      patch.object(case, 'stop'), patch.object(case, 'node') as operation,
+                      patch.object(case, 'scenes', return_value=[{path: json.dumps({**intent, **change}).encode()}]),
+                      patch.object(case, 'snapshot', return_value=[{'.rustfs.sys/healing.bin': marker}])):
+                    with self.assertRaisesRegex(ValueError, 'exhausted rebuilding intent'):
+                        case.upgrade_after_timeout(['a', 'b'], ['a'], 'b', endpoint)
+                    operation.assert_not_called()
+
+    def test_remounted_timeout_requires_a_fresh_verified_successor(self):
+        endpoint = 'http://node2:9000/data/rustfs1/mnmd'
+        old, new = str(uuid.uuid4()), str(uuid.uuid4())
+        prior = {'taskId': old, 'generation': old, 'setDiskId': 'pool_0_set_0', 'targetSlots': [endpoint],
+                 'state': 'unrecoverable', 'verifiedAt': None, 'reason': 'Heal task timeout'}
+        retired = {**prior, 'state': 'transferred', 'successorTaskId': new}
+        completed = {**prior, 'taskId': new, 'generation': new, 'state': 'completed', 'verifiedAt': 101, 'reason': None}
+        for record, error in ((retired, None), ({**retired, 'verifiedAt': 100}, 'predecessor'),
+                              ({**prior, 'state': 'completed'}, 'predecessor'),
+                              ({**retired, 'successorTaskId': old}, 'wrong replacement successor')):
+            with self.subTest(record=record), tempfile.TemporaryDirectory() as root:
+                case = self.case(root)
+                with patch.object(case, 'generation_observations', return_value=[[prior], [completed, record]]):
+                    if error:
+                        with self.assertRaisesRegex(ValueError, error):
+                            case.wait_verified_generation('survivor', endpoint, 100, predecessor=prior)
+                    else:
+                        self.assertEqual(case.wait_verified_generation('survivor', endpoint, 100, predecessor=prior), completed)
+
+    def test_remounted_proof_requires_original_owner_and_new_mount(self):
+        old, new = str(uuid.uuid4()), str(uuid.uuid4())
+        endpoint = 'http://node2:9000/data/rustfs1/mnmd'
+        original, completed = {'taskId': old, 'targetSlots': [endpoint]}, {'taskId': new, 'verifiedAt': 101}
+        mount = {'before': '1:2:3', 'after': '4:2:3'}
+        targets = [{'endpoint': endpoint, 'filesystem_identity': mount['after']}]
+        link = {'set_disk_id': 'pool_0_set_0', 'predecessor': old, 'successor': new,
+                'expected_markers': [f'pool_0_set_0:{old}'], 'targets': targets}
+        proof = {'task_id': new, 'replacement_generation': new, 'verified_at': 101,
+                 'set_disk_id': 'pool_0_set_0', 'replacement_targets': [endpoint],
+                 'replacement_target_identities': targets, 'replacement_lineage': [link]}
+        path = f'.rustfs.sys/buckets/ahm-replacement/{new}_ahm_replacement_completion_proof.json'
+        disk = {path: json.dumps(proof).encode()}
+        verify_remounted_proof([disk], original, completed, mount)
+        with self.assertRaisesRegex(ValueError, 'predecessor'):
+            verify_remounted_proof([disk, {path.replace(new, old): b'proof'}], original, completed, mount)
+        with self.assertRaisesRegex(ValueError, 'original marker'):
+            verify_remounted_proof([disk], original, completed, {**mount, 'after': mount['before']})
+        for change in ({'predecessor': new}, {'expected_markers': [None]}):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'original marker'):
+                bad = {**proof, 'replacement_lineage': [{**link, **change}]}
+                verify_remounted_proof([{path: json.dumps(bad).encode()}], original, completed, mount)
+
+    def test_remount_refuses_running_target_or_reused_mount_id(self):
+        with patch.object(node, 'process', return_value={'running': True}):
+            with self.assertRaisesRegex(RuntimeError, 'stopped'):
+                node.remount()
+        for after in ('11', '22'):
+            with self.subTest(after=after), tempfile.TemporaryDirectory() as root:
+                with (patch.object(node, 'process', return_value={'running': False}),
+                      patch.dict('os.environ', {'NR_LAYOUT': 'mountpoint', 'NR_DRIVES': '1'}),
+                      patch.object(node, 'BACKING', Path(root)),
+                      patch.object(node, 'data_roots', return_value=[Path(root)]),
+                      patch.object(node, 'command', side_effect=['11', '', '', '', after]) as command):
+                    if after == '11':
+                        with self.assertRaisesRegex(RuntimeError, 'mount ID'):
+                            node.remount()
+                    else:
+                        result = node.remount()
+                        self.assertTrue(result['before'].startswith('11:'))
+                        self.assertTrue(result['after'].startswith('22:'))
+                    self.assertEqual([call.args[0] for call in command.call_args_list],
+                                     ['findmnt', 'mount', 'umount', 'mount', 'findmnt'])
 
     def test_incomplete_replacement_cannot_pass_without_a_verified_receipt(self):
         target = 'http://node2:9000/data/rustfs1/mnmd'
