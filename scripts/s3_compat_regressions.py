@@ -507,26 +507,29 @@ def case_s3c_1415(ctx: S3CompatContext) -> dict[str, Any]:
         _ = ds_list_v1.xml()
 
         # SDKs decode these echoes once. A raw '+' becomes a space and a literal '%2B' becomes '+'.
-        echoes = {"Prefix": "echo+%2B", "Delimiter": "+", "StartAfter": "echo+%2Bé"}
-        listed = client.request(
-            "GET",
-            f"/{bucket}",
-            query={
-                "list-type": "2",
-                "encoding-type": "url",
-                "prefix": echoes["Prefix"],
-                "delimiter": echoes["Delimiter"],
-                "start-after": echoes["StartAfter"],
-            },
-        )
-        require_status(listed, 200, "ListObjectsV2 encoding-type=url")
-        listing = listed.xml()
-        if listing.findtext("{*}EncodingType") != "url":
-            raise CaseFailed("ListObjectsV2 EncodingType must be url")
-        for field, original in echoes.items():
-            value = listing.findtext(f"{{*}}{field}")
-            if not value or not value.isascii() or urllib.parse.unquote_plus(value) != original:
-                raise CaseFailed(f"ListObjectsV2 {field} must be URL-encoded exactly once, got {value!r}")
+        prefix = "echo+%2B"
+        cursor = "echo+%2Bé"
+        for operation, params, echoes in (
+            ("ListObjects", {"marker": cursor}, {"Marker": cursor, "Delimiter": "+"}),
+            (
+                "ListObjectsV2",
+                {"list-type": "2", "start-after": cursor},
+                {"Prefix": prefix, "Delimiter": "+", "StartAfter": cursor},
+            ),
+        ):
+            listed = client.request(
+                "GET",
+                f"/{bucket}",
+                query={"encoding-type": "url", "prefix": prefix, "delimiter": "+", **params},
+            )
+            require_status(listed, 200, f"{operation} encoding-type=url")
+            listing = listed.xml()
+            if listing.findtext("{*}EncodingType") != "url":
+                raise CaseFailed(f"{operation} EncodingType must be url")
+            for field, original in echoes.items():
+                value = listing.findtext(f"{{*}}{field}")
+                if not value or not value.isascii() or urllib.parse.unquote_plus(value) != original:
+                    raise CaseFailed(f"{operation} {field} must be URL-encoded exactly once, got {value!r}")
 
         # (b) Zero-byte 'prefix/' with MaxKeys=1 (#8175)
         require_status(client.request("PUT", f"/{bucket}/pfx/", body=b""), 200, "PUT zero-byte pfx/")
