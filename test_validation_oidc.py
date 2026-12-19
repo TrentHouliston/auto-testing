@@ -13,6 +13,73 @@ from scripts.validation_oidc import aws, sts
 
 
 class OidcBoundaryTest(unittest.TestCase):
+    def test_only_validation_client_can_redirect_to_the_registered_callback(self):
+        from scripts.validation_oidc import realm_fixture
+
+        state = {"subject": "user", "password": "fixture", "client_secret": "test", "wrong_client_secret": "wrong",
+                 "callback": "http://rustfs-node1:9000/rustfs/admin/v3/oidc/callback/default"}
+        clients = {client["clientId"]: client for client in realm_fixture(state)["clients"]}
+        self.assertTrue(clients["rustfs-validation"]["standardFlowEnabled"])
+        self.assertEqual(clients["rustfs-validation"]["redirectUris"], [state["callback"]])
+        self.assertFalse(clients["wrong-audience"]["standardFlowEnabled"])
+
+    def test_browser_redirects_require_both_state_cookie_headers(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from threading import Thread
+        from urllib.parse import urlencode
+        from scripts.validation_oidc import browser_login, CALLBACK
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def redirect(self, location, cookie=None):
+                self.send_response(302)
+                self.send_header("Location", location)
+                if cookie:
+                    self.send_header("Set-Cookie", cookie + "; Path=" + CALLBACK + "; HttpOnly; SameSite=Lax")
+                self.end_headers()
+
+            def do_GET(self):
+                if self.path == "/rustfs/admin/v3/oidc/authorize/default":
+                    query = urlencode({"state": "abc", "redirect_uri": origin + CALLBACK})
+                    self.redirect(issuer + "/protocol/openid-connect/auth?" + query, set_cookie)
+                elif self.path.startswith("/realm/protocol/openid-connect/auth?"):
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(f'<form id="kc-form-login" action="{issuer}/login-actions/authenticate?a=1&amp;b=2">'.encode())
+                elif self.path == CALLBACK + "?state=abc&code=fixture" and self.headers.get("Cookie") == "rustfs_oidc_state=abc":
+                    self.redirect("/console/auth/oidc-callback/#fixture", clear_cookie)
+                else:
+                    self.send_error(400)
+
+            def do_POST(self):
+                if self.path != "/realm/login-actions/authenticate?a=1&b=2":
+                    self.send_error(400)
+                    return
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.redirect(origin + CALLBACK + "?state=abc&code=fixture")
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            origin = f"http://127.0.0.1:{server.server_port}"
+            issuer = origin + "/realm"
+            state = {"issuer": issuer, "password": "fixture"}
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                valid = "rustfs_oidc_state=abc; Max-Age=300"
+                clear = "rustfs_oidc_state=; Max-Age=0"
+                set_cookie, clear_cookie = valid, clear
+                browser_login(state, origin)
+                for set_cookie, clear_cookie in [(None, clear), (valid, None), (valid.replace("abc", "other"), clear),
+                                                 (valid, valid)]:
+                    with self.subTest(set_cookie=set_cookie, clear_cookie=clear_cookie):
+                        with self.assertRaisesRegex(RuntimeError, "OIDC state cookie"):
+                            browser_login(state, origin)
+            finally:
+                server.shutdown()
+                thread.join()
+
     def test_allowlist_fixture_users_and_claim_mapper(self):
         import base64
         from scripts.validation_oidc import (

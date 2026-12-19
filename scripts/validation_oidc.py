@@ -7,6 +7,9 @@ import argparse
 import base64
 from datetime import datetime, timezone
 import hashlib
+from html.parser import HTMLParser
+from http.cookiejar import CookieJar
+from http.cookies import SimpleCookie
 import json
 import os
 from pathlib import Path
@@ -98,11 +101,95 @@ def realm_fixture(state: dict) -> dict:
                   "standardFlowEnabled": False, "directAccessGrantsEnabled": True}
         if client_id == "rustfs-validation":
             client["protocolMappers"] = [mapper]
+            if "callback" in state:
+                client.update(standardFlowEnabled=True, redirectUris=[state["callback"]])
         fixture["clients"].append(client)
     return fixture
 
 
-def setup(directory: Path) -> None:
+CALLBACK = "/rustfs/admin/v3/oidc/callback/default"
+STATE_COOKIE = "rustfs_oidc_state"
+
+
+class RedirectResponse(request.HTTPErrorProcessor):
+    """Observe each redirect after HTTPCookieProcessor has handled its cookies."""
+
+    def http_response(self, req, response):
+        return response
+
+    https_response = http_response
+
+
+class LoginForm(HTMLParser):
+    action = ""
+
+    def handle_starttag(self, tag, attrs):
+        fields = dict(attrs)
+        if tag == "form" and fields.get("id") == "kc-form-login":
+            self.action = fields.get("action") or ""
+
+
+def check_cookie(headers, expected: str, max_age: int, secure: bool) -> None:
+    values = []
+    for header in headers.get_all("Set-Cookie", []):
+        cookie = SimpleCookie()
+        cookie.load(header)
+        if STATE_COOKIE in cookie:
+            values.append(cookie[STATE_COOKIE])
+    if len(values) != 1:
+        raise RuntimeError("expected exactly one OIDC state cookie")
+    value = values[0]
+    if (value.value != expected or value["path"] != CALLBACK or value["domain"]
+            or value["max-age"] != str(max_age) or not value["httponly"]
+            or value["samesite"].lower() != "lax" or bool(value["secure"]) != secure):
+        raise RuntimeError("invalid OIDC state cookie value or attributes")
+
+
+def browser_login(state: dict, endpoint: str) -> None:
+    origin = endpoint.rstrip("/")
+    callback = origin + CALLBACK
+    secure = parse.urlsplit(origin).scheme == "https"
+    issuer = state["issuer"]
+    jar = CookieJar()
+    browser = request.build_opener(request.ProxyHandler({}), request.HTTPCookieProcessor(jar), RedirectResponse())
+
+    def visit(url, status, fields=None):
+        data = parse.urlencode(fields).encode() if fields else None
+        with browser.open(url, data=data, timeout=15) as response:
+            if response.status != status:
+                raise RuntimeError(f"expected HTTP {status}, received {response.status}")
+            return response.headers, response.read(2 * 1024 * 1024)
+
+    headers, _ = visit(origin + "/rustfs/admin/v3/oidc/authorize/default", 302)
+    authorize = headers.get("Location", "")
+    query = parse.parse_qs(parse.urlsplit(authorize).query)
+    states = query.get("state", [])
+    if (authorize.partition("?")[0] != issuer + "/protocol/openid-connect/auth"
+            or query.get("redirect_uri") != [callback] or len(states) != 1):
+        raise RuntimeError("unexpected OIDC authorization redirect")
+    check_cookie(headers, states[0], 300, secure)
+
+    _, page = visit(authorize, 200)
+    form = LoginForm()
+    form.feed(page.decode())
+    if form.action.partition("?")[0] != issuer + "/login-actions/authenticate":
+        raise RuntimeError("unexpected Keycloak login form action")
+    headers, _ = visit(form.action, 302, {"username": "validation-user", "password": state["password"]})
+    target = headers.get("Location", "")
+    result = parse.parse_qs(parse.urlsplit(target).query)
+    if target.partition("?")[0] != callback or result.get("state") != states or not result.get("code"):
+        raise RuntimeError("unexpected Keycloak callback redirect")
+
+    headers, _ = visit(target, 302)
+    check_cookie(headers, "", 0, secure)
+    if any(cookie.name == STATE_COOKIE for cookie in jar):
+        raise RuntimeError("OIDC state cookie survived the callback")
+    location = parse.urlsplit(headers.get("Location", ""))
+    if not location.path.endswith("/auth/oidc-callback/") or not location.fragment:
+        raise RuntimeError("missing Console login redirect")
+
+
+def setup(directory: Path, endpoint: str) -> None:
     with socket.socket() as sock:
         sock.bind(("0.0.0.0", 0))
         port = sock.getsockname()[1]
@@ -112,6 +199,7 @@ def setup(directory: Path) -> None:
              "issuer": issuer, "config_url": issuer + "/.well-known/openid-configuration",
              "client_secret": secrets.token_hex(24), "wrong_client_secret": secrets.token_hex(24),
              "password": secrets.token_hex(24), "subject": str(uuid.uuid4())}
+    state["callback"] = endpoint.rstrip("/") + CALLBACK
     state["network"] = state["container"] + "-net"
     state_path = directory / "oidc-state.json"
     save(state_path, state)
@@ -234,6 +322,8 @@ def test(directory: Path, endpoint: str) -> None:
             aws(endpoint, root, "create-bucket", "--bucket", bucket)
             created.append(bucket)
             aws(endpoint, root, "put-object", "--bucket", bucket, "--key", "object.bin", "--body", str(source))
+        browser_login(state, endpoint)
+        observations["checks"]["browser_state_cookie_set_and_cleared"] = True
         encoded, claims = token(state, "rustfs-validation", "client_secret")
         observations["identity"] = claims
         claimed_groups = claims.get(VALIDATION_ALLOWED_GROUPS_CLAIM)
@@ -342,7 +432,9 @@ def main() -> None:
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--endpoint")
     args = parser.parse_args()
-    {"setup": lambda: setup(args.directory), "test": lambda: test(args.directory, args.endpoint),
+    if args.mode in ("setup", "test") and not args.endpoint:
+        parser.error("--endpoint is required for setup and test")
+    {"setup": lambda: setup(args.directory, args.endpoint), "test": lambda: test(args.directory, args.endpoint),
      "teardown": lambda: teardown(args.directory)}[args.mode]()
 
 
