@@ -32,8 +32,12 @@ class _MockFtCluster:
         self.parity_upgrade_enabled = False
         self.double_outage = False
         self.ec1_degraded = False
-        self.uploads: dict[tuple[str, str], dict[int, str]] = {}
+        self.uploads: dict[tuple[str, str], dict[int, tuple[str, int]]] = {}
         self.upload_seq = 0
+        self.list_parts_xml_ns = False
+        self.restore_healthy_raises = False
+        self.restore_healthy_fail_on_call: int | None = None
+        self.restore_healthy_calls = 0
 
 
 def _make_handler(cluster: _MockFtCluster):
@@ -77,9 +81,45 @@ def _make_handler(cluster: _MockFtCluster):
             with cluster.lock:
                 if "uploadId" in query:
                     upload_id = query["uploadId"][0]
+                    trimmed = clean_path.lstrip("/")
+                    bucket_name, _, key_name = trimmed.partition("/")
+                    ns_attr = ' xmlns="http://s3.amazonaws.com/doc/2006-03-01/"' if cluster.list_parts_xml_ns else ""
+
+                    def render_list_parts(part_rows: list[tuple[int, str, int]]) -> bytes:
+                        resp_bucket = "wrong-bucket" if cluster.defect == "list_parts_wrong_bucket" else bucket_name
+                        resp_key = "wrong-key.bin" if cluster.defect == "list_parts_wrong_key" else key_name
+                        resp_uid = "wrong-upload-id" if cluster.defect == "list_parts_wrong_upload_id" else upload_id
+                        next_marker = part_rows[-1][0] if part_rows else 0
+                        chunks = [
+                            f"<ListPartsResult{ns_attr}>",
+                            f"<Bucket>{resp_bucket}</Bucket>",
+                            f"<Key>{resp_key}</Key>",
+                            f"<UploadId>{resp_uid}</UploadId>",
+                        ]
+                        if cluster.defect != "list_parts_missing_is_truncated":
+                            trunc_val = "true" if cluster.defect == "list_parts_truncated_true" else "false"
+                            chunks.append(f"<IsTruncated>{trunc_val}</IsTruncated>")
+                        chunks.append(f"<NextPartNumberMarker>{next_marker}</NextPartNumberMarker>")
+                        for part_num, part_etag, part_size in part_rows:
+                            chunks.append(
+                                f"<Part><PartNumber>{part_num}</PartNumber>"
+                                f"<ETag>{part_etag}</ETag><Size>{part_size}</Size></Part>"
+                            )
+                        chunks.append("</ListPartsResult>")
+                        return "".join(chunks).encode()
+
                     parts = cluster.uploads.get((clean_path, upload_id))
                     if parts is None:
+                        if cluster.defect == "aborted_list_parts_200":
+                            self._send(200, render_list_parts([]), {"Content-Type": "application/xml"})
+                            return
                         self._send(404, b"<Error><Code>NoSuchUpload</Code></Error>")
+                        return
+                    if cluster.state == "quorum_lost":
+                        if cluster.defect == "subquorum_empty_list_parts_200":
+                            self._send(200, render_list_parts([]), {"Content-Type": "application/xml"})
+                            return
+                        self._send(503, b"<Error><Code>ServiceUnavailable</Code></Error>")
                         return
                     if cluster.state == "one_peer_down_quorum_ok":
                         if not parts and clean_path.endswith("/pre-offline.bin") and cluster.defect == "degraded_pre_empty_list_parts_503":
@@ -91,24 +131,35 @@ def _make_handler(cluster: _MockFtCluster):
                         if parts and cluster.defect == "degraded_nonempty_list_parts_503":
                             self._send(503, b"<Error><Code>ServiceUnavailable</Code></Error>")
                             return
-                    if not parts and cluster.defect == "empty_list_parts_phantom_part":
-                        body = b"<ListPartsResult><IsTruncated>false</IsTruncated><Part><PartNumber>1</PartNumber></Part></ListPartsResult>"
+                    if cluster.defect == "list_parts_malformed_xml":
+                        self._send(200, b"<ListPartsResult><IsTruncated>false", {"Content-Type": "application/xml"})
+                        return
+                    if cluster.defect == "list_parts_wrong_root_tag":
+                        body = (
+                            f"<ListBucketResult><Bucket>{bucket_name}</Bucket><Key>{key_name}</Key>"
+                            f"<UploadId>{upload_id}</UploadId><IsTruncated>false</IsTruncated></ListBucketResult>"
+                        ).encode()
                         self._send(200, body, {"Content-Type": "application/xml"})
+                        return
+                    if not parts and cluster.defect == "empty_list_parts_phantom_part":
+                        self._send(
+                            200,
+                            render_list_parts([(1, '"deadbeef"', 123)]),
+                            {"Content-Type": "application/xml"},
+                        )
                         return
                     if parts and cluster.defect == "nonempty_list_parts_missing_part":
-                        body = b"<ListPartsResult><IsTruncated>false</IsTruncated><NextPartNumberMarker>0</NextPartNumberMarker></ListPartsResult>"
-                        self._send(200, body, {"Content-Type": "application/xml"})
+                        self._send(200, render_list_parts([]), {"Content-Type": "application/xml"})
                         return
-                    sorted_nums = sorted(parts)
-                    next_marker = sorted_nums[-1] if sorted_nums else 0
-                    chunks = [
-                        "<ListPartsResult><IsTruncated>false</IsTruncated>",
-                        f"<NextPartNumberMarker>{next_marker}</NextPartNumberMarker>",
-                    ]
-                    for part_num in sorted_nums:
-                        chunks.append(f"<Part><PartNumber>{part_num}</PartNumber><ETag>{parts[part_num]}</ETag></Part>")
-                    chunks.append("</ListPartsResult>")
-                    self._send(200, "".join(chunks).encode(), {"Content-Type": "application/xml"})
+                    rows: list[tuple[int, str, int]] = []
+                    for part_num in sorted(parts):
+                        etag, size = parts[part_num]
+                        if cluster.defect == "list_parts_wrong_etag":
+                            etag = '"00000000000000000000000000000000"'
+                        if cluster.defect == "list_parts_wrong_size":
+                            size += 1
+                        rows.append((part_num, etag, size))
+                    self._send(200, render_list_parts(rows), {"Content-Type": "application/xml"})
                     return
                 if clean_path == "/health/ready":
                     if cluster.state == "pre_init":
@@ -157,7 +208,7 @@ def _make_handler(cluster: _MockFtCluster):
                         self._send(404, b"<Error><Code>NoSuchUpload</Code></Error>")
                         return
                     etag = f'"{hashlib.md5(body).hexdigest()}"'
-                    parts[part_num] = etag
+                    parts[part_num] = (etag, len(body))
                     self._send(200, headers={"ETag": etag})
                     return
                 if "/" not in clean_path.lstrip("/"):
@@ -226,7 +277,17 @@ class _MockFaultController:
         p = dict(params or {})
         with self.cluster.lock:
             if action == "set_state":
-                self.cluster.state = str(p["state"])
+                requested = str(p["state"])
+                if requested == "healthy":
+                    self.cluster.restore_healthy_calls += 1
+                    fail_on = self.cluster.restore_healthy_fail_on_call
+                    if self.cluster.restore_healthy_raises or (
+                        fail_on is not None and self.cluster.restore_healthy_calls == fail_on
+                    ):
+                        raise RuntimeError("simulated set_state(healthy) failure")
+                if self.cluster.defect == "noop_fault_injection":
+                    return {"state": self.cluster.state}
+                self.cluster.state = requested
                 if self.cluster.state == "healthy":
                     self.cluster.double_outage = False
                     self.cluster.ec1_degraded = False
@@ -259,8 +320,14 @@ class _MockFaultController:
 
 
 class FtDegradedProbesTests(unittest.TestCase):
-    def _run(self, case_id: str, defect: str | None = None):
-        cluster = _MockFtCluster(defect=defect)
+    def _run(
+        self,
+        case_id: str,
+        defect: str | None = None,
+        *,
+        cluster: _MockFtCluster | None = None,
+    ):
+        cluster = cluster or _MockFtCluster(defect=defect)
         srv = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(cluster))
         thread = threading.Thread(target=srv.serve_forever, daemon=True)
         thread.start()
@@ -310,11 +377,46 @@ class FtDegradedProbesTests(unittest.TestCase):
             ("FT-LISTPARTS-DEGRADED-01", "degraded_nonempty_list_parts_503"),
             ("FT-LISTPARTS-DEGRADED-01", "nonempty_list_parts_missing_part"),
             ("FT-LISTPARTS-DEGRADED-01", "degraded_abort_mpu_503"),
+            ("FT-LISTPARTS-DEGRADED-01", "noop_fault_injection"),
+            ("FT-LISTPARTS-DEGRADED-01", "list_parts_malformed_xml"),
+            ("FT-LISTPARTS-DEGRADED-01", "list_parts_wrong_root_tag"),
+            ("FT-LISTPARTS-DEGRADED-01", "list_parts_wrong_bucket"),
+            ("FT-LISTPARTS-DEGRADED-01", "list_parts_wrong_key"),
+            ("FT-LISTPARTS-DEGRADED-01", "list_parts_wrong_upload_id"),
+            ("FT-LISTPARTS-DEGRADED-01", "list_parts_missing_is_truncated"),
+            ("FT-LISTPARTS-DEGRADED-01", "list_parts_truncated_true"),
+            ("FT-LISTPARTS-DEGRADED-01", "list_parts_wrong_etag"),
+            ("FT-LISTPARTS-DEGRADED-01", "list_parts_wrong_size"),
+            ("FT-LISTPARTS-DEGRADED-01", "aborted_list_parts_200"),
+            ("FT-LISTPARTS-DEGRADED-01", "subquorum_empty_list_parts_200"),
         ]
         for cid, defect in mutations:
             with self.subTest(case=cid, defect=defect):
                 with self.assertRaises(CaseFailed):
                     self._run(cid, defect=defect)
+
+    def test_list_parts_accepts_s3_xml_namespace(self):
+        cluster = _MockFtCluster()
+        cluster.list_parts_xml_ns = True
+        res = self._run("FT-LISTPARTS-DEGRADED-01", cluster=cluster)
+        self.assertIsInstance(res, dict)
+        self.assertEqual(cluster.uploads, {})
+
+    def test_list_parts_preserves_primary_case_failed_when_restore_healthy_raises(self):
+        cluster = _MockFtCluster(defect="subquorum_empty_list_parts_200")
+        cluster.restore_healthy_raises = True
+        with self.assertRaises(CaseFailed):
+            self._run("FT-LISTPARTS-DEGRADED-01", cluster=cluster)
+        self.assertGreaterEqual(cluster.restore_healthy_calls, 1)
+        self.assertEqual(cluster.uploads, {})
+
+    def test_list_parts_surfaces_restore_failure_when_no_primary_error(self):
+        cluster = _MockFtCluster()
+        cluster.restore_healthy_fail_on_call = 2
+        with self.assertRaises(RuntimeError):
+            self._run("FT-LISTPARTS-DEGRADED-01", cluster=cluster)
+        self.assertEqual(cluster.restore_healthy_calls, 2)
+        self.assertEqual(cluster.uploads, {})
 
 
 if __name__ == "__main__":
