@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit & mutation tests for scripts/ft_degraded_probes.py (FT-HEALTH-01..FT-COPY-DEGRADED-01)."""
+"""Unit & mutation tests for scripts/ft_degraded_probes.py (FT-HEALTH-01..FT-LISTPARTS-DEGRADED-01)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import sys
 import threading
 import unittest
 from typing import Any, Mapping
+import urllib.parse
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
@@ -31,6 +32,8 @@ class _MockFtCluster:
         self.parity_upgrade_enabled = False
         self.double_outage = False
         self.ec1_degraded = False
+        self.uploads: dict[tuple[str, str], dict[int, str]] = {}
+        self.upload_seq = 0
 
 
 def _make_handler(cluster: _MockFtCluster):
@@ -50,9 +53,64 @@ def _make_handler(cluster: _MockFtCluster):
             if body:
                 self.wfile.write(body)
 
-        def do_GET(self):
+        def _parse_target(self) -> tuple[str, dict[str, list[str]]]:
+            parsed = urllib.parse.urlsplit(self.path)
+            return parsed.path, urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+
+        def do_POST(self):
+            clean_path, query = self._parse_target()
             with cluster.lock:
-                if self.path == "/health/ready":
+                if "uploads" in query:
+                    if cluster.state == "one_peer_down_quorum_ok" and cluster.defect == "degraded_create_mpu_503":
+                        self._send(503, b"<Error><Code>ServiceUnavailable</Code></Error>")
+                        return
+                    cluster.upload_seq += 1
+                    upload_id = f"upload-{cluster.upload_seq}"
+                    cluster.uploads[(clean_path, upload_id)] = {}
+                    body = f"<InitiateMultipartUploadResult><UploadId>{upload_id}</UploadId></InitiateMultipartUploadResult>".encode()
+                    self._send(200, body, {"Content-Type": "application/xml"})
+                    return
+                self._send(404)
+
+        def do_GET(self):
+            clean_path, query = self._parse_target()
+            with cluster.lock:
+                if "uploadId" in query:
+                    upload_id = query["uploadId"][0]
+                    parts = cluster.uploads.get((clean_path, upload_id))
+                    if parts is None:
+                        self._send(404, b"<Error><Code>NoSuchUpload</Code></Error>")
+                        return
+                    if cluster.state == "one_peer_down_quorum_ok":
+                        if not parts and clean_path.endswith("/pre-offline.bin") and cluster.defect == "degraded_pre_empty_list_parts_503":
+                            self._send(503, b"<Error><Code>ServiceUnavailable</Code></Error>")
+                            return
+                        if not parts and clean_path.endswith("/degraded-new.bin") and cluster.defect == "degraded_new_empty_list_parts_503":
+                            self._send(503, b"<Error><Code>ServiceUnavailable</Code></Error>")
+                            return
+                        if parts and cluster.defect == "degraded_nonempty_list_parts_503":
+                            self._send(503, b"<Error><Code>ServiceUnavailable</Code></Error>")
+                            return
+                    if not parts and cluster.defect == "empty_list_parts_phantom_part":
+                        body = b"<ListPartsResult><IsTruncated>false</IsTruncated><Part><PartNumber>1</PartNumber></Part></ListPartsResult>"
+                        self._send(200, body, {"Content-Type": "application/xml"})
+                        return
+                    if parts and cluster.defect == "nonempty_list_parts_missing_part":
+                        body = b"<ListPartsResult><IsTruncated>false</IsTruncated><NextPartNumberMarker>0</NextPartNumberMarker></ListPartsResult>"
+                        self._send(200, body, {"Content-Type": "application/xml"})
+                        return
+                    sorted_nums = sorted(parts)
+                    next_marker = sorted_nums[-1] if sorted_nums else 0
+                    chunks = [
+                        "<ListPartsResult><IsTruncated>false</IsTruncated>",
+                        f"<NextPartNumberMarker>{next_marker}</NextPartNumberMarker>",
+                    ]
+                    for part_num in sorted_nums:
+                        chunks.append(f"<Part><PartNumber>{part_num}</PartNumber><ETag>{parts[part_num]}</ETag></Part>")
+                    chunks.append("</ListPartsResult>")
+                    self._send(200, "".join(chunks).encode(), {"Content-Type": "application/xml"})
+                    return
+                if clean_path == "/health/ready":
                     if cluster.state == "pre_init":
                         self._send(200 if cluster.defect == "pre_init_200" else 503)
                         return
@@ -61,39 +119,54 @@ def _make_handler(cluster: _MockFtCluster):
                         return
                     self._send(200)
                     return
-                if self.path in ("/minio/health/cluster", "/minio/health/cluster/read"):
+                if clean_path in ("/minio/health/cluster", "/minio/health/cluster/read"):
                     if cluster.state == "one_peer_down_quorum_ok":
                         self._send(503 if cluster.defect == "cluster_health_503" else 200)
                         return
                     self._send(200)
                     return
-                if self.path not in cluster.objects:
+                if clean_path not in cluster.objects:
                     self._send(404, b"<Error><Code>NoSuchKey</Code></Error>")
                     return
                 if cluster.double_outage:
-                    upgraded = self.path in cluster.parity_upgraded_keys
+                    upgraded = clean_path in cluster.parity_upgraded_keys
                     if upgraded and cluster.defect == "parity_upgrade_fails_double_outage":
                         self._send(503)
                         return
                     if not upgraded and cluster.defect != "control_survives_double_outage":
                         self._send(503)
                         return
-                data = cluster.objects[self.path]
-                if cluster.defect == "corrupt_copy" and self.path.endswith("/dst.bin"):
+                data = cluster.objects[clean_path]
+                if cluster.defect == "corrupt_copy" and clean_path.endswith("/dst.bin"):
                     data = b"wrong-copy-bytes"
                 self._send(200, data)
 
         def do_PUT(self):
+            clean_path, query = self._parse_target()
             length = int(self.headers.get("Content-Length", "0") or "0")
             body = self.rfile.read(length) if length > 0 else b""
             with cluster.lock:
-                if "/" not in self.path.lstrip("/"):
+                if "uploadId" in query and "partNumber" in query:
+                    if cluster.state == "one_peer_down_quorum_ok" and cluster.defect == "degraded_upload_part_503":
+                        self._send(503, b"<Error><Code>ServiceUnavailable</Code></Error>")
+                        return
+                    upload_id = query["uploadId"][0]
+                    part_num = int(query["partNumber"][0])
+                    parts = cluster.uploads.get((clean_path, upload_id))
+                    if parts is None:
+                        self._send(404, b"<Error><Code>NoSuchUpload</Code></Error>")
+                        return
+                    etag = f'"{hashlib.md5(body).hexdigest()}"'
+                    parts[part_num] = etag
+                    self._send(200, headers={"ETag": etag})
+                    return
+                if "/" not in clean_path.lstrip("/"):
                     self._send(200)
                     return
                 if cluster.state == "enospc_full":
                     self._send(200 if cluster.defect == "enospc_put_200" else 507)
                     return
-                if self.path.startswith("/degraded-1x2/"):
+                if clean_path.startswith("/degraded-1x2/"):
                     self._send(200 if cluster.defect == "1x2_accepts_put" else 503)
                     return
                 copy_src = self.headers.get("x-amz-copy-source")
@@ -106,27 +179,39 @@ def _make_handler(cluster: _MockFtCluster):
                     if src_data is None:
                         self._send(404)
                         return
-                    cluster.objects[self.path] = src_data
+                    cluster.objects[clean_path] = src_data
                     etag = f'"{hashlib.md5(src_data).hexdigest()}"'
                     self._send(200, f"<CopyObjectResult><ETag>{etag}</ETag></CopyObjectResult>".encode())
                     return
-                cluster.objects[self.path] = body
+                cluster.objects[clean_path] = body
                 if cluster.parity_upgrade_enabled:
-                    cluster.parity_upgraded_keys.add(self.path)
+                    cluster.parity_upgraded_keys.add(clean_path)
                 self._send(200)
 
         def do_DELETE(self):
+            clean_path, query = self._parse_target()
             with cluster.lock:
+                if "uploadId" in query:
+                    if cluster.state == "one_peer_down_quorum_ok" and cluster.defect == "degraded_abort_mpu_503":
+                        self._send(503, b"<Error><Code>ServiceUnavailable</Code></Error>")
+                        return
+                    upload_id = query["uploadId"][0]
+                    if (clean_path, upload_id) not in cluster.uploads:
+                        self._send(404, b"<Error><Code>NoSuchUpload</Code></Error>")
+                        return
+                    cluster.uploads.pop((clean_path, upload_id), None)
+                    self._send(204)
+                    return
                 if cluster.state == "enospc_full" and cluster.defect == "enospc_delete_fails":
                     self._send(507)
                     return
-                if cluster.ec1_degraded and self.path not in cluster.objects:
+                if cluster.ec1_degraded and clean_path not in cluster.objects:
                     if cluster.defect == "ec1_delete_missing_500":
                         self._send(500, b"<Error><Code>InternalError</Code></Error>")
                         return
                     self._send(204)
                     return
-                cluster.objects.pop(self.path, None)
+                cluster.objects.pop(clean_path, None)
                 self._send(204)
 
     return Handler
@@ -192,7 +277,8 @@ class FtDegradedProbesTests(unittest.TestCase):
             srv.server_close()
             thread.join(timeout=2)
 
-    def test_all_five_ft_cases_pass_against_compliant_stub(self):
+    def test_all_ft_cases_pass_against_compliant_stub(self):
+        self.assertIn("FT-LISTPARTS-DEGRADED-01", mod.CASES)
         for cid in mod.CASES:
             with self.subTest(case=cid):
                 res = self._run(cid)
@@ -216,6 +302,14 @@ class FtDegradedProbesTests(unittest.TestCase):
             ("FT-PARITY-UPGRADE-01", "control_survives_double_outage"),
             ("FT-COPY-DEGRADED-01", "degraded_copy_503"),
             ("FT-COPY-DEGRADED-01", "corrupt_copy"),
+            ("FT-LISTPARTS-DEGRADED-01", "degraded_create_mpu_503"),
+            ("FT-LISTPARTS-DEGRADED-01", "degraded_pre_empty_list_parts_503"),
+            ("FT-LISTPARTS-DEGRADED-01", "degraded_new_empty_list_parts_503"),
+            ("FT-LISTPARTS-DEGRADED-01", "empty_list_parts_phantom_part"),
+            ("FT-LISTPARTS-DEGRADED-01", "degraded_upload_part_503"),
+            ("FT-LISTPARTS-DEGRADED-01", "degraded_nonempty_list_parts_503"),
+            ("FT-LISTPARTS-DEGRADED-01", "nonempty_list_parts_missing_part"),
+            ("FT-LISTPARTS-DEGRADED-01", "degraded_abort_mpu_503"),
         ]
         for cid, defect in mutations:
             with self.subTest(case=cid, defect=defect):
