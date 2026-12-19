@@ -30,8 +30,9 @@ from scripts.validation_heal.versions import validate_all_members_online, wait_a
 from scripts.validation_heal.heal_probe import Probe, validate_s3_request
 from scripts.validation_heal.prepare_heal_meta_inspector import quorum_contract, size_contract
 from scripts.validation_heal.boundaries import verify_size_contract, boundary_sizes, verify_boundary_ranges
-from scripts.validation_heal.node_outage import quorum_plan, put_ack, delete_ack, replica_census, validate_deleted_read, workload
-from scripts.validation_heal.fleet_node import runtime_config, BACKGROUND_CONFIG
+from scripts.validation_heal.node_outage import (quorum_plan, put_ack, delete_ack, replica_census,
+    validate_deleted_read, workload, validate_unclean_auto_heal, unclean_auto_heal)
+from scripts.validation_heal.fleet_node import runtime_config, runtime_settings, heal_timeout_phase, BACKGROUND_CONFIG
 from scripts.validation_heal.object_lock import (validate_protection, validate_protected_delete, cleanup_locked_fleet,
     seed_locked, BRANCHES as LOCK_BRANCHES, KEYS as LOCK_KEYS, CLEANUP_SECONDS)
 from scripts.validation_heal.versions import mismatch_plan, seed_mismatch
@@ -1203,6 +1204,117 @@ class HealNodeOutageTest(unittest.TestCase):
             for changed in ({**good, "acknowledged": True}, {**good, "resultUnknown": True}, {**good, "payload": {}},
                             {**good, "response": {"ResponseMetadata": {"HTTPStatusCode": 403}, "Error": {"Code": "AccessDenied"}}}):
                 with self.subTest(version=version), self.assertRaises(ValueError): validate_deleted_read(changed, version)
+
+    def unclean_journal(self, events):
+        return "\n".join(json.dumps(event) for event in events)
+
+    def unclean_events(self, *, schedule=True, states=("started", "completed"), task_id="auto-erasure-task"):
+        events = []
+        if schedule:
+            events.append({"event": "heal_unclean_shutdown", "level": "INFO",
+                           "message": "Unclean shutdown detected; scheduling erasure-set heal for local sets"})
+        for state in states:
+            events.append({"event": "heal_task_state", "heal_type": "erasure_set",
+                           "task_id": task_id, "state": state,
+                           "message": {"started": "Heal task started", "completed": "Heal task completed",
+                                       "timed_out": "Heal task timed out"}.get(state, state)})
+        return events
+
+    def test_unclean_restart_auto_erasure_set_heal_must_complete_without_timing_out(self):
+        proof = validate_unclean_auto_heal(self.unclean_journal(self.unclean_events()))
+        self.assertTrue(proof["uncleanShutdownScheduled"])
+        self.assertEqual(proof["erasureSetTasksStarted"], ["auto-erasure-task"])
+        self.assertEqual(proof["erasureSetTasksCompleted"], ["auto-erasure-task"])
+        self.assertEqual(proof["timedOutTasks"], [])
+        with self.assertRaisesRegex(ValueError, "timed_out"):
+            validate_unclean_auto_heal(self.unclean_journal(self.unclean_events(states=("started", "timed_out"))))
+        with self.assertRaisesRegex(ValueError, "did not schedule"):
+            validate_unclean_auto_heal(self.unclean_journal(self.unclean_events(schedule=False)))
+        with self.assertRaisesRegex(ValueError, "scheduled no"):
+            validate_unclean_auto_heal(self.unclean_journal(self.unclean_events(states=())))
+        with self.assertRaisesRegex(ValueError, "did not complete"):
+            validate_unclean_auto_heal(self.unclean_journal(self.unclean_events(states=("started",))))
+        with self.assertRaisesRegex(ValueError, "did not complete"):
+            validate_unclean_auto_heal(self.unclean_journal(self.unclean_events(states=("started", "completed"),
+                                                                                 task_id="first") + [
+                {"event": "heal_task_state", "heal_type": "erasure_set", "task_id": "second", "state": "started"}]))
+
+    def test_unclean_rejoin_restarts_with_zero_task_timeout_and_requires_auto_heal_completion(self):
+        identity = {"pid": 41, "startTicks": 7, "state": "S", "unit": "u"}
+        calls = []
+        schedule_only = self.unclean_journal(self.unclean_events(states=()))
+        started_only = self.unclean_journal(self.unclean_events(schedule=False, states=("started",)))
+        started_completed = self.unclean_journal(self.unclean_events(schedule=False, states=("started", "completed")))
+        timed_out_journal = self.unclean_journal(self.unclean_events(states=("started", "timed_out")))
+
+        class FakeFleet:
+            nodes = ["n0"]
+            frozen_processes = {}
+            def __init__(self, *, paginated=False, timed_out=False):
+                self.paginated = paginated
+                self.timed_out = timed_out
+                self.page_two_visits = 0
+            def record(self, label, value):
+                calls.append((label, value))
+                return value
+            def remote(self, node, action, **params):
+                calls.append((action, params))
+                if action == "process": return dict(identity)
+                if action == "process-crash": return {"actualSignal": 9, "signal": "SIGKILL", "graceful": False,
+                                                     "pidfdBound": True, "platformEventIssued": False}
+                if action == "logs":
+                    if "afterCursor" not in params:
+                        return {"complete": True, "afterCursor": "cursor-2", "hasMore": False, "journal": "", "entries": 0}
+                    if not self.paginated:
+                        return {"complete": True, "afterCursor": "cursor-2", "hasMore": False,
+                                "journal": timed_out_journal if self.timed_out else schedule_only, "entries": 4}
+                    if params["afterCursor"] == "cursor-2":
+                        return {"complete": True, "afterCursor": "cursor-3", "hasMore": True,
+                                "journal": schedule_only, "entries": 1}
+                    self.page_two_visits += 1
+                    return {"complete": True, "afterCursor": "cursor-4", "hasMore": False,
+                            "journal": started_only if self.page_two_visits == 1 else started_completed, "entries": 2}
+                if action == "heal-timeout-phase": return {"seconds": "0", "candidateUnchanged": True}
+                return {"ok": True}
+            def wait_ready(self): calls.append(("wait_ready", {}))
+
+        fleet = FakeFleet(paginated=True)
+        binding = {"endpoints": {"node1": "http://rustfs-node1:9000"}}
+        idle = {"http://rustfs-node1:9000": {"coverage": {"expected": 1, "responded": 1, "unknown": 0}}}
+        def idle_side_effect(*_args):
+            calls.append(("idle_fleet", {}))
+            return idle
+        with patch("scripts.validation_heal.node_outage.idle_fleet", side_effect=idle_side_effect), \
+                patch("scripts.validation_heal.node_outage.time.sleep"):
+            proof = unclean_auto_heal(fleet, binding, "n0")
+        self.assertEqual(proof["taskTimeoutSeconds"], 0)
+        self.assertEqual(proof["erasureSetTasksCompleted"], ["auto-erasure-task"])
+        self.assertIn(("heal-timeout-phase", {"seconds": "0"}), calls)
+        self.assertNotIn("n0", fleet.frozen_processes)
+        self.assertTrue(any(action == "process-signal" and params.get("signal") == "SIGSTOP" for action, params in calls))
+        self.assertTrue(any(action == "start" for action, params in calls))
+        idle_index = next(index for index, (action, _) in enumerate(calls) if action == "idle_fleet")
+        log_calls_before_idle = [(action, params) for action, params in calls[:idle_index]
+                                 if action == "logs" and "afterCursor" in params]
+        page_two_before_idle = [params["afterCursor"] for _, params in log_calls_before_idle
+                                if params["afterCursor"] == "cursor-3"]
+        self.assertGreaterEqual(len(page_two_before_idle), 2,
+                                "idle_fleet must wait for paginated terminal erasure-set heal events")
+        with patch("scripts.validation_heal.node_outage.idle_fleet", side_effect=idle_side_effect), \
+                patch("scripts.validation_heal.node_outage.time.sleep"), \
+                self.assertRaisesRegex(ValueError, "timed_out"):
+            unclean_auto_heal(FakeFleet(timed_out=True), binding, "n0")
+
+    def test_heal_task_timeout_phase_changes_only_the_offline_replay_timeout(self):
+        self.assertEqual(runtime_settings({"runtimeProfile": "offline-replay"})["RUSTFS_HEAL_TASK_TIMEOUT_SECS"], "300")
+        self.assertEqual(runtime_settings({"runtimeProfile": "offline-replay", "healTaskTimeoutSecs": "0"})
+                         ["RUSTFS_HEAL_TASK_TIMEOUT_SECS"], "0")
+        self.assertEqual(runtime_settings({"runtimeProfile": "root-restart"})["RUSTFS_HEAL_TASK_TIMEOUT_SECS"], "300")
+        for request in ({"runId": "gh-1-1-h2", "action": "heal-timeout-phase", "seconds": "5"},
+                        {"runId": "gh-1-1-h2", "action": "heal-timeout-phase", "seconds": 0},
+                        {"runId": "gh-1-1-h2", "action": "heal-timeout-phase", "seconds": "0", "extra": "x"}):
+            with self.subTest(request=request), self.assertRaises(ValueError):
+                heal_timeout_phase(request)
 
 
 class HealDriveGateTest(unittest.TestCase):
