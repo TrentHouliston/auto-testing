@@ -144,12 +144,32 @@ def remount():
         return f'{mount_id}:{info.st_dev}:{info.st_ino}'
 
     before = identity()
+    # Limit propagation changes to this container's loop-backed XFS and its endpoint.
+    if command('findmnt', '-n', '--mountpoint', str(data.parent), '-o', 'FSTYPE') != 'xfs':
+        raise RuntimeError('remount requires the test XFS mount')
+    command('mount', '--make-private', str(data.parent))
+    command('mount', '--make-private', str(data))
     # Allocate the new mount before dropping the old one to prevent ID reuse.
-    staging = BACKING / 'remount'
+    staging = data.parent / '.nr-remount'
     staging.mkdir()
-    command('mount', '--bind', str(data), str(staging))
-    command('umount', str(data))
-    command('mount', '--move', str(staging), str(data))
+    staged = False
+    try:
+        command('mount', '--bind', str(data), str(staging))
+        staged = True
+        command('umount', str(data))
+        command('mount', '--move', str(staging), str(data))
+    except BaseException as error:
+        if staged:
+            try:
+                command('umount', str(staging))
+            except (RuntimeError, OSError) as cleanup:
+                error.add_note(f'Failed to unmount the staging bind: {cleanup}')
+        try:
+            staging.rmdir()
+        except OSError as cleanup:
+            error.add_note(f'Failed to remove the staging directory: {cleanup}')
+        raise
+    staging.rmdir()
     after = identity()
     if before == after or before.split(':')[1:] != after.split(':')[1:]:
         raise RuntimeError('expected only the Linux mount ID to change')
@@ -231,9 +251,8 @@ def serve():
     finally:
         stop()
         for mount in reversed(mounted):
-            if os.environ['NR_LAYOUT'] == 'mountpoint':
-                command('umount', str(mount / 'mnmd'))
-            command('umount', str(mount))
+            # A failed move may leave no endpoint bind or a residual staging bind.
+            command('umount', '--recursive', str(mount))
 
 
 def main():

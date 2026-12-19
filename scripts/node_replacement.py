@@ -550,16 +550,23 @@ class Case:
         for records in self.generation_observations(observer):
             if predecessor:
                 old = predecessor['taskId']
-                previous = [row for row in records if row['taskId'] == old]
+                require(all(isinstance(row, dict) and row.get('taskId') for row in records), 'invalid replacement record')
+                previous = [row for row in records if row.get('taskId') == old]
+                require(len(previous) == 1, 'expected exactly one replacement predecessor')
+                retired, = previous
+                require('verifiedAt' in retired and retired['verifiedAt'] is None and retired.get('state') != 'completed'
+                        and all(retired.get(key) == predecessor[key] for key in ('generation', 'setDiskId', 'targetSlots')),
+                        'predecessor was verified or changed identity')
                 records = [row for row in records if row['taskId'] != old]
-                if previous:
-                    retired, = previous
-                    require(retired['verifiedAt'] is None and retired['state'] != 'completed'
-                            and all(retired[key] == predecessor[key] for key in ('generation', 'setDiskId', 'targetSlots')),
-                            'predecessor was verified or changed identity')
-                    if retired['state'] != 'transferred' or not records:
-                        continue
-                    require(retired['successorTaskId'] == records[0]['taskId'], 'wrong replacement successor')
+                if retired.get('state') != 'transferred':
+                    require(not any(row.get('state') == 'completed' for row in records),
+                            'successor completed without a transferred predecessor')
+                    continue
+                successor = retired.get('successorTaskId')
+                require(successor and successor != old, 'invalid replacement successor')
+                if not records:
+                    continue
+                require(successor == records[0]['taskId'], 'wrong replacement successor')
             pending = records
             if len(records) == 1 and isinstance(records[0], dict) and records[0].get('state') == 'incomplete':
                 reason = records[0].get('reason')
