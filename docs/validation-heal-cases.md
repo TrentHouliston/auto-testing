@@ -641,7 +641,7 @@ First save the failure scene and the physical and state evidence, stop this case
 
 Manually review after each item satisfies the design's common contract, that branch's steps, and the additional assertions. Missing resources are BLOCKED, a window miss is NOT_OBSERVED, a product error is FAIL, and a tool or recovery error is INFRA_ERROR; a case that did not run is not recorded as PASS.
 
-For rustfs/rustfs#10308, run `scripts/run-historical-delete-metadata-10308.sh <rustfs-checkout>` on a candidate that contains the two native cases. The EC 12+4 fixture checks the distinct diagnostic for the live/marker split and verifies that HEAD absence cannot authorize deletion of an inline object with legacy backups. The tests compare on-disk evidence before and after DELETE and locked heal. Record this run as native coverage.
+For rustfs/rustfs#10308, run `scripts/run-historical-delete-metadata-10308.sh <rustfs-checkout>` and record all four EC 12+4 results as native coverage. The negative cases must preserve external shards when a split cannot be resolved and retain protected rollback backups even when HEAD reports absence. The positive cases require an unqualified DELETE to commit for an eligible live/marker split (11 live, 1 null marker, 4 absent) and an eligible inline object (10 live, 6 absent, 8 matching backups). Each test must run by its exact name so a missing case fails the run.
 
 <a id="C08"></a>
 
