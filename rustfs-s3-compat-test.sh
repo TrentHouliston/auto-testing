@@ -2726,6 +2726,26 @@ test_s3c704() {
   aws_run s3api get-bucket-lifecycle-configuration --bucket "s3c704-b1"
   printf '%s' "${AWS_OUT}" | jq -e '.Rules[0].ID == "expire1" and .Rules[0].Expiration.Days == 30' >/dev/null \
     || { echo "lifecycle rule mismatch: ${AWS_OUT}"; return 1; }
+
+  local previous="${AWS_OUT}" md5 code
+  printf '%s' '<LifecycleConfiguration><Rule><ID>missing</ID><Status>Enabled</Status><Expiration><Days>7</Days></Expiration></Rule></LifecycleConfiguration>' > "${TEST_TMP}/s3c704.xml"
+  md5="$(openssl dgst -md5 -binary "${TEST_TMP}/s3c704.xml" | openssl base64 -A)" || return 1
+  code="$(s3_signed_curl PUT "/s3c704-b1?lifecycle" -H 'Content-Type: application/xml' -H "Content-MD5: ${md5}" --data "${TEST_TMP}/s3c704.xml")" || return 1
+  [ "${code}" = 400 ] && grep -q '<Code>MalformedXML</Code>' "${TEST_TMP}/curl.out" \
+    || { echo "missing scope did not return MalformedXML (HTTP ${code})"; return 1; }
+  aws_run s3api get-bucket-lifecycle-configuration --bucket "s3c704-b1"
+  assert_aws_ok || return 1
+  jq -e --argjson previous "${previous}" '.Rules == $previous.Rules' <<<"${AWS_OUT}" >/dev/null \
+    || { echo "rejected PUT changed lifecycle rules"; return 1; }
+
+  aws_run s3api put-bucket-lifecycle-configuration --bucket "s3c704-b1" \
+    --lifecycle-configuration '{"Rules":[{"ID":"all","Status":"Enabled","Filter":{},"Expiration":{"Days":7}}]}'
+  assert_aws_ok || return 1
+  aws_run s3api get-bucket-lifecycle-configuration --bucket "s3c704-b1"
+  assert_aws_ok || return 1
+  jq -e '(.Rules | length) == 1 and .Rules[0].ID == "all" and .Rules[0].Filter == {} and .Rules[0].Expiration.Days == 7' <<<"${AWS_OUT}" >/dev/null \
+    || { echo "explicit empty filter did not round-trip"; return 1; }
+
   aws_run s3api delete-bucket-lifecycle --bucket "s3c704-b1"
   assert_aws_ok || return 1
   aws_run s3api get-bucket-lifecycle-configuration --bucket "s3c704-b1"
