@@ -669,5 +669,10 @@ class FaultToleranceHarnessTests(unittest.TestCase):
                 self.assertEqual(result.stdout.splitlines()[-1], expected_verdict)
 
 
+# Re-export degraded probe contract & mutation tests so `Fault-tolerance script tests`
+# executes `FtDegradedProbesTests` alongside `FaultToleranceHarnessTests`.
+from test_ft_degraded_probes import FtDegradedProbesTests  # noqa: E402,F401
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fault-tolerance and degraded-startup probe suite (FT-HEALTH-01..FT-COPY-DEGRADED-01).
+"""Fault-tolerance and degraded-startup probe suite (FT-HEALTH-01..FT-LISTPARTS-DEGRADED-01).
 
 Covers:
 - FT-HEALTH-01 (#9815): /minio/health/cluster & /minio/health/cluster/read return 200
@@ -12,6 +12,8 @@ Covers:
 - FT-PARITY-UPGRADE-01 (#9675): opt-in write-time parity upgrade on offline drive
   survives a second node outage.
 - FT-COPY-DEGRADED-01 (#8025): server-side CopyObject succeeds while 1 of 4 nodes is offline.
+- FT-LISTPARTS-DEGRADED-01 (#10678): ListParts on 0-part uploads returns 200 with empty Parts
+  while 1 node is offline, for uploads created before or during the outage.
 
 Standard library only with pluggable fault-injection controller for both live
 clusters and deterministic local mock verification.
@@ -36,10 +38,12 @@ from scripts.lib.s3_sigv4 import (
     CaseFailed,
     SigV4Client,
     deterministic_bytes,
+    require_error,
     require_status,
     run_case_suite,
     sha256_hex,
     unique_bucket,
+    xml_find_all,
     xml_find_text,
 )
 
@@ -80,6 +84,17 @@ class CommandFaultController:
 class FtProbeContext:
     client: SigV4Client
     controller: FaultController
+
+
+def _set_state(ctx: FtProbeContext, state: str) -> dict[str, Any]:
+    res = ctx.controller.inject_fault("set_state", {"state": state})
+    if not isinstance(res, Mapping):
+        raise CaseFailed(f"fault controller returned non-mapping for state {state!r}: {res!r}")
+    if res.get("applied") is False or res.get("ok") is False:
+        raise CaseFailed(f"fault controller did not apply state {state!r}: {res!r}")
+    if "state" in res and res.get("state") != state:
+        raise CaseFailed(f"fault controller reported state {res.get('state')!r}, expected {state!r}")
+    return dict(res)
 
 
 def case_ft_health_01(ctx: FtProbeContext) -> dict[str, Any]:
@@ -269,12 +284,168 @@ def case_ft_copy_degraded_01(ctx: FtProbeContext) -> dict[str, Any]:
     return {"bucket": bucket, "copy_etag": etag}
 
 
+def case_ft_list_parts_degraded_01(ctx: FtProbeContext) -> dict[str, Any]:
+    """FT-LISTPARTS-DEGRADED-01: ListParts on 0-part uploads returns 200 empty Parts while 1 node is offline (#10678)."""
+    client = ctx.client
+    bucket = unique_bucket("ft-listparts")
+    pre_key = "pre-offline.bin"
+    during_key = "degraded-new.bin"
+    subq_key = "subquorum-check.bin"
+    bucket_created = False
+    pre_upload_id: str | None = None
+    during_upload_id: str | None = None
+    subq_upload_id: str | None = None
+    created_pre_id: str | None = None
+    created_during_id: str | None = None
+    created_subq_id: str | None = None
+    primary_exc: BaseException | None = None
+
+    def create_upload(key: str, label: str) -> str:
+        resp = client.request("POST", f"/{bucket}/{key}", query={"uploads": ""})
+        require_status(resp, 200, label)
+        upload_id = xml_find_text(resp.xml(), "UploadId")
+        if not upload_id:
+            raise CaseFailed(f"{label}: CreateMultipartUpload returned empty UploadId")
+        return upload_id
+
+    def assert_list_parts(
+        key: str,
+        upload_id: str,
+        expected_parts: Sequence[tuple[str, str, int]],
+        label: str,
+    ) -> None:
+        resp = client.request("GET", f"/{bucket}/{key}", query={"uploadId": upload_id})
+        require_status(resp, 200, label)
+        root = resp.xml()
+        root_tag = root.tag.rsplit("}", 1)[-1]
+        if root_tag != "ListPartsResult":
+            raise CaseFailed(f"{label}: expected root XML tag 'ListPartsResult', got {root_tag!r}")
+        resp_bucket = xml_find_text(root, "Bucket")
+        if resp_bucket != bucket:
+            raise CaseFailed(f"{label}: expected Bucket={bucket!r}, got {resp_bucket!r}")
+        resp_key = xml_find_text(root, "Key")
+        if resp_key != key:
+            raise CaseFailed(f"{label}: expected Key={key!r}, got {resp_key!r}")
+        resp_upload_id = xml_find_text(root, "UploadId")
+        if resp_upload_id != upload_id:
+            raise CaseFailed(f"{label}: expected UploadId={upload_id!r}, got {resp_upload_id!r}")
+        is_truncated = xml_find_text(root, "IsTruncated")
+        if is_truncated != "false":
+            raise CaseFailed(f"{label}: expected IsTruncated='false', got {is_truncated!r}")
+        actual_parts = [
+            (
+                xml_find_text(part, "PartNumber"),
+                (xml_find_text(part, "ETag") or "").strip().strip('"'),
+                xml_find_text(part, "Size"),
+            )
+            for part in xml_find_all(root, "Part")
+        ]
+        expected_tuples = [
+            (part_num, etag.strip().strip('"'), str(size))
+            for part_num, etag, size in expected_parts
+        ]
+        if actual_parts != expected_tuples:
+            raise CaseFailed(f"{label}: expected parts {expected_tuples!r}, got {actual_parts!r}")
+
+    try:
+        require_status(client.request("PUT", f"/{bucket}"), (200, 204), "CreateBucket ft-listparts")
+        bucket_created = True
+
+        pre_upload_id = create_upload(pre_key, "CreateMultipartUpload before 1-node outage")
+        created_pre_id = pre_upload_id
+        subq_upload_id = create_upload(subq_key, "CreateMultipartUpload for sub-quorum outage check")
+        created_subq_id = subq_upload_id
+
+        _set_state(ctx, "one_peer_down_quorum_ok")
+
+        # Both pre-existing and newly initiated 0-part uploads must return 200 with Parts=[] under 1-node loss.
+        assert_list_parts(pre_key, pre_upload_id, [], "ListParts 0-part pre-outage upload")
+
+        during_upload_id = create_upload(during_key, "CreateMultipartUpload while 1 node is offline")
+        created_during_id = during_upload_id
+        assert_list_parts(during_key, during_upload_id, [], "ListParts 0-part degraded upload")
+
+        part1_payload = deterministic_bytes("ft-listparts-part1", 4096)
+        up_resp = client.request(
+            "PUT",
+            f"/{bucket}/{during_key}",
+            query={"partNumber": "1", "uploadId": during_upload_id},
+            body=part1_payload,
+        )
+        require_status(up_resp, 200, "UploadPart 1 while 1 node is offline")
+        part1_etag = up_resp.header("etag")
+        if not part1_etag or not part1_etag.strip('"'):
+            raise CaseFailed("UploadPart 1 returned empty ETag while 1 node is offline")
+
+        assert_list_parts(
+            during_key,
+            during_upload_id,
+            [("1", part1_etag, len(part1_payload))],
+            "ListParts after UploadPart 1",
+        )
+
+        # Verify aborted uploads reject ListParts with 404 NoSuchUpload.
+        for key, uid in ((pre_key, pre_upload_id), (during_key, during_upload_id)):
+            abort_resp = client.request("DELETE", f"/{bucket}/{key}", query={"uploadId": uid})
+            require_status(abort_resp, (200, 204), f"AbortMultipartUpload {key} while 1 node is offline")
+            if uid == pre_upload_id:
+                pre_upload_id = None
+            else:
+                during_upload_id = None
+            aborted_list = client.request("GET", f"/{bucket}/{key}", query={"uploadId": uid})
+            require_error(aborted_list, 404, ("NoSuchUpload",), f"ListParts after AbortMultipartUpload {key}")
+
+        # Verify sub-quorum outage fails closed with 503 ServiceUnavailable instead of returning 200 [].
+        _set_state(ctx, "quorum_lost")
+        subq_resp = client.request("GET", f"/{bucket}/{subq_key}", query={"uploadId": subq_upload_id})
+        require_error(subq_resp, 503, ("ServiceUnavailable",), "ListParts under sub-quorum outage")
+
+        _set_state(ctx, "healthy")
+        abort_subq = client.request("DELETE", f"/{bucket}/{subq_key}", query={"uploadId": subq_upload_id})
+        require_status(abort_subq, (200, 204), f"AbortMultipartUpload {subq_key} after recovery")
+        subq_upload_id = None
+    except BaseException as exc:
+        primary_exc = exc
+        raise
+    finally:
+        restore_exc: Exception | None = None
+        try:
+            _set_state(ctx, "healthy")
+        except Exception as exc:
+            restore_exc = exc
+        for key, uid in (
+            (pre_key, pre_upload_id),
+            (during_key, during_upload_id),
+            (subq_key, subq_upload_id),
+        ):
+            if uid is not None:
+                try:
+                    client.request("DELETE", f"/{bucket}/{key}", query={"uploadId": uid})
+                except Exception:
+                    pass
+        if bucket_created:
+            try:
+                client.request("DELETE", f"/{bucket}")
+            except Exception:
+                pass
+        if primary_exc is None and restore_exc is not None:
+            raise restore_exc
+
+    return {
+        "bucket": bucket,
+        "pre_upload_id": created_pre_id,
+        "during_upload_id": created_during_id,
+        "subq_upload_id": created_subq_id,
+    }
+
+
 CASES = {
     "FT-HEALTH-01": ("ClusterHealthQuorumAndEnospcReadiness", case_ft_health_01),
     "FT-DEGRADED-START-01": ("DegradedDriveLossStartupMatrix", case_ft_degraded_start_01),
     "FT-EC1-01": ("Ec1DegradedDeleteAndStalePoolbinRejoin", case_ft_ec1_01),
     "FT-PARITY-UPGRADE-01": ("WriteTimeParityUpgradeSurvivesSecondOutage", case_ft_parity_upgrade_01),
     "FT-COPY-DEGRADED-01": ("ServerSideCopyObjectWithOneNodeOffline", case_ft_copy_degraded_01),
+    "FT-LISTPARTS-DEGRADED-01": ("EmptyListPartsWithOneNodeOffline", case_ft_list_parts_degraded_01),
 }
 
 
