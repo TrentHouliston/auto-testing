@@ -118,6 +118,7 @@ class EnterpriseContext:
     flat_list_budget_s: float = 10.0
     bulk_delete_count: int = 1000
     stor138_interruption: str | None = None
+    stor138_rejoin: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -187,12 +188,62 @@ def _check_quota_interruption(ctx: EnterpriseContext, phase: str) -> None:
                 raise CaseFailed(f"{name} changed across quota recovery")
 
 
+def _check_quota_rejoin(ctx: EnterpriseContext) -> None:
+    """Fill the last byte while the peer is down, then lose a different node."""
+    client, peer = ctx.client, ctx.peer_client
+    bucket = unique_bucket("stor138-return")
+    require_status(client.request("PUT", f"/{bucket}"), (200, 204), "CreateBucket for node rejoin")
+    limit = 128 * 1024
+    _set_quota_v2(client, bucket, limit)
+
+    # Use three distinct quota shards. The last PUT changes the allocator while the peer is away.
+    first = "exp/4096/00000000.bin"
+    second = "exp/6144/00000000.bin"
+    last = "exp/2048/00000000.bin"
+    expected = {first: b"R" * 8192, second: b"F" * (limit - 8192 - 1)}
+
+    def check_data(node: SigV4Client) -> None:
+        for key, content in expected.items():
+            response = node.request("GET", f"/{bucket}/{key}")
+            require_status(response, 200, f"read {key}")
+            if response.body != content:
+                raise CaseFailed(f"{key} changed across quota peer rejoin")
+
+    def transition(action: str, state: str) -> str:
+        result = ctx.telemetry.trigger_action(action, {"bucket": bucket})
+        node = result.get(state) if isinstance(result, dict) else None
+        if not isinstance(node, str) or not node:
+            raise CaseFailed(f"{action} did not confirm the {state} node")
+        return node
+
+    for key, content in expected.items():
+        require_status(client.request("PUT", f"/{bucket}/{key}", body=content), 200, f"seed {key}")
+    check_data(peer)
+    try:
+        returning = transition("stop_quota_peer", "offline")
+        expected[last] = b"P"
+        path = f"/{bucket}/{last}"
+        require_status(client.request("PUT", path, body=expected[last]), 200, "fill quota while peer is offline")
+        check_data(client)
+        if transition("rejoin_quota_peer", "ready") != returning:
+            raise CaseFailed("the stopped quota peer did not return")
+        if transition("stop_other_quota_node", "offline") == returning:
+            raise CaseFailed("the second outage must affect a different node")
+        for node in (client, peer):
+            _require_quota_error(node.request("PUT", path, body=b"PP"), "reject growth by one byte after rejoin")
+            check_data(node)
+    finally:
+        result = ctx.telemetry.trigger_action("restore_quota_nodes", {"bucket": bucket})
+        if not isinstance(result, dict) or result.get("restored") is not True:
+            raise CaseFailed("fixture did not restore all quota nodes")
+
+
 def case_stor_138(ctx: EnterpriseContext) -> dict[str, Any]:
     """STOR-138: Quota v2 sharded credit reclaim, UploadPart, trailing-slash, suspended CopyObject, cross-node reload (#9807, #8728, #9271)."""
     client = ctx.client
     peer = ctx.peer_client
-    if ctx.stor138_interruption and client.endpoint == peer.endpoint:
-        raise CaseFailed("quota interruption requires a distinct peer endpoint")
+    if (ctx.stor138_interruption or ctx.stor138_rejoin) and client.endpoint == peer.endpoint:
+        raise CaseFailed("quota recovery requires a distinct peer endpoint")
     bucket = unique_bucket("stor138")
     require_status(client.request("PUT", f"/{bucket}"), (200, 204), "CreateBucket stor138")
 
@@ -262,6 +313,9 @@ def case_stor_138(ctx: EnterpriseContext) -> dict[str, Any]:
     if ctx.stor138_interruption:
         _check_quota_interruption(ctx, ctx.stor138_interruption)
         result["interruption"] = ctx.stor138_interruption
+    if ctx.stor138_rejoin:
+        _check_quota_rejoin(ctx)
+        result["rejoin"] = True
     return result
 
 
@@ -776,6 +830,10 @@ def _extra_args(parser: argparse.ArgumentParser) -> None:
         "--stor138-interruption", choices=("reserved", "started", "published"),
         help="Also exercise an interrupted quota PUT on an isolated fixture with a distinct peer and fault controller.",
     )
+    parser.add_argument(
+        "--stor138-rejoin", action="store_true",
+        help="Check quota after successive node outages on an isolated four-node fixture with a fault controller.",
+    )
 
 
 def _build_ctx(args: argparse.Namespace, client: SigV4Client) -> EnterpriseContext:
@@ -791,6 +849,7 @@ def _build_ctx(args: argparse.Namespace, client: SigV4Client) -> EnterpriseConte
         flat_object_count=args.flat_object_count,
         bulk_delete_count=args.bulk_delete_count,
         stor138_interruption=args.stor138_interruption,
+        stor138_rejoin=args.stor138_rejoin,
     )
 
 

@@ -701,6 +701,10 @@ The controller receives `bucket`, `key`, `size` and `phase` through the enterpri
 
 For `interrupt_quota_put`, keep the writer paused until that cooldown has elapsed, then stop it without settling the reservation. Restart the cluster on the same disks and endpoints and return `{"restarted": true}` when both endpoints are ready. The case checks the retained 8 KiB, the first write on another shard without retries or the contents of the published object, and rejection of one extra byte on both nodes.
 
+To check quota after two successive outages, use `--case STOR-138 --stor138-rejoin --peer-endpoint <returning-node> --timeout 150` on a disposable four-node cluster. The primary endpoint must stay up. The test fills a 128 KiB bucket while the peer is offline, then checks that growing the final object from one byte to two returns a quota error on both endpoints and leaves all three objects unchanged.
+
+This option requires an isolated controller. Each action receives the test bucket through the same hook. For `stop_quota_peer`, stop the peer and return its node ID in `offline`. For `rejoin_quota_peer`, restart it on the same disk, wait for readiness and return the same ID in `ready`. For `stop_other_quota_node`, stop a third node and return its ID in `offline`. Use nonempty string IDs. The test calls `restore_quota_nodes` even on failure. Bring every node back and return `{"restored": true}` once all four are ready.
+
 Run all standalone regression contract tests offline:
 
 ```bash

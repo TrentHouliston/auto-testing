@@ -173,6 +173,15 @@ def _make_handler(state: _MockEnterpriseState, role: str):
                     if key.endswith("/") and state.usage[bucket] + eff_size > limit and state.defect == "stor138_slash_bypass":
                         self._send(200)
                         return
+                    if key == "exp/2048/00000000.bin" and len(body) == 2 and role == "peer":
+                        if state.defect == "stor138_return_503":
+                            self._err(503, "ServiceUnavailable")
+                            return
+                        if state.defect == "stor138_return_extra":
+                            self._send(200)
+                            return
+                        if state.defect == "stor138_return_corrupt":
+                            state.objects[bucket][key][-1]["body"] = body
                     if key == "extra.bin" and state.defect == "stor138_extra_byte":
                         self._send(200)
                         return
@@ -495,6 +504,16 @@ class _MockTelemetryHook:
     def trigger_action(self, action: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
         p = dict(params or {})
         with self.state.lock:
+            if action == "stop_quota_peer":
+                return {"offline": "peer"}
+            if action == "rejoin_quota_peer":
+                return {"ready": "peer" if self.state.defect != "stor138_no_return" else None}
+            if action == "stop_other_quota_node":
+                if self.state.defect == "stor138_return_lost_seed":
+                    self.state.objects[p["bucket"]].pop("exp/4096/00000000.bin")
+                return {"offline": "other" if self.state.defect != "stor138_same_node" else "peer"}
+            if action == "restore_quota_nodes":
+                return {"restored": self.state.defect != "stor138_return_not_restored"}
             if action == "pause_quota_put":
                 if self.state.defect != "stor138_live_reclaimed":
                     self.state.usage[p["bucket"]] += p["size"]
@@ -526,7 +545,9 @@ class _MockTelemetryHook:
 
 
 class StorageEnterpriseRegressionsTests(unittest.TestCase):
-    def _run_case(self, case_id: str, defect: str | None = None, interruption: str | None = None):
+    def _run_case(
+        self, case_id: str, defect: str | None = None, interruption: str | None = None, *, rejoin: bool = False
+    ):
         state = _MockEnterpriseState(defect=defect)
         srvs = {}
         threads = []
@@ -546,6 +567,7 @@ class StorageEnterpriseRegressionsTests(unittest.TestCase):
                 flat_object_count=25,
                 bulk_delete_count=20,
                 stor138_interruption=interruption,
+                stor138_rejoin=rejoin,
             )
             _, fn = mod.CASES[case_id]
             return fn(ctx)
@@ -575,6 +597,36 @@ class StorageEnterpriseRegressionsTests(unittest.TestCase):
             CaseFailed, "distinct peer"
         ):
             mod.case_stor_138(ctx)
+
+    def test_quota_rejoin(self):
+        result = self._run_case("STOR-138", rejoin=True)
+        self.assertIs(result["rejoin"], True)
+
+    def test_quota_rejoin_is_opt_in_and_needs_a_distinct_peer(self):
+        parser = argparse.ArgumentParser()
+        mod._extra_args(parser)
+        client = SigV4Client("http://127.0.0.1:9000", "ak", "sk")
+        self.assertFalse(mod._build_ctx(parser.parse_args([]), client).stor138_rejoin)
+        ctx = mod._build_ctx(parser.parse_args(["--stor138-rejoin"]), client)
+        self.assertTrue(ctx.stor138_rejoin)
+        with patch.object(client, "request", side_effect=AssertionError("unexpected request")), self.assertRaisesRegex(
+            CaseFailed, "distinct peer"
+        ):
+            mod.case_stor_138(ctx)
+
+    def test_quota_rejoin_rejects_incomplete_recovery(self):
+        for defect in (
+            "stor138_no_return",
+            "stor138_same_node",
+            "stor138_return_503",
+            "stor138_return_extra",
+            "stor138_return_corrupt",
+            "stor138_return_lost_seed",
+            "stor138_return_not_restored",
+        ):
+            with self.subTest(defect=defect):
+                with self.assertRaises(CaseFailed):
+                    self._run_case("STOR-138", defect, rejoin=True)
 
     def test_quota_interruption(self):
         for phase in ("reserved", "started", "published"):
