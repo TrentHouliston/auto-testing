@@ -1,257 +1,221 @@
 #!/usr/bin/env python3
 """Check TBL-114: table-bucket enablement with ordinary writes in flight.
 
-Wait phase: for each serving endpoint, an ordinary PutObject into a plain bucket starts on
-that endpoint and keeps sending its body. The bucket is then enabled as a table bucket
-through the primary endpoint. Enablement must not answer before the server has received the
-last body byte of that write, because the write was admitted as an ordinary-bucket write and
-may still publish. After enablement, every endpoint must reject a plain write into the
+Wait phase, through each serving endpoint: the server admits an ordinary PutObject (it answers
+the request's `Expect: 100-continue`), whose body then arrives over 3 s; 0.2 s after admission
+the bucket is enabled through the primary. Enablement must answer 200 only after the write's
+last body byte, the write must land whole, and every endpoint must then reject a write into the
 reserved catalog prefix.
 
-Pending phase: the ordinary write, through a peer when one is configured, outlasts the
-server's drain timeout. Enablement must answer 202 with `enablement-pending: true`, later
-writes must not wait, namespace creation must return 503 while the earlier write is in
-flight, and every endpoint must reject reserved-prefix writes. Once the write finishes, the
-server must finish enablement on its own, after which namespace creation succeeds.
+Pending phase, through the peer when one is configured: the write's body arrives over 25 s,
+past the server's 5 s drain. Enablement must answer 202 with `enablement-pending: true`, a
+later write must not wait, CreateNamespace must answer 503 while the write is in flight, and
+the server must finish enablement on its own within 40 s after the write, after which
+CreateNamespace succeeds. The servers run with RUSTFS_TABLE_BUCKET_WRITE_GATE_FLEET_CONFIRMED.
 """
 
 import argparse
+import http.client
 import json
 import os
 import sys
 import threading
 import time
 
-from lib.s3_sigv4 import CaseFailed, EndpointUnavailable, SigV4Client, require_error, require_status
+from lib.s3_sigv4 import (
+    UNSIGNED_PAYLOAD,
+    CaseFailed,
+    EndpointUnavailable,
+    Response,
+    SigV4Client,
+    require_error,
+    require_status,
+    sign_v4_headers,
+    uri_encode,
+)
 
+# The offline tests shrink every duration with TBL114_TIME_SCALE.
+_SCALE = float(os.environ.get("TBL114_TIME_SCALE", "1"))
+ENABLE_DELAY, WAIT_HOLD, PENDING_HOLD, SETTLE = (seconds * _SCALE for seconds in (0.2, 3.0, 25.0, 40.0))
+# A later write must not wait for the earlier one; a lock wait would take the 5 s acquire timeout.
+UNDELAYED_WRITE = 2.0
+INFLIGHT_KEY, AFTER_KEY, NAMESPACE = "tbl114/inflight", "tbl114/after", "tbl114"
 RESERVED_PROBE_KEY = ".rustfs-table/warehouses/default/tbl114-probe"
-INFLIGHT_KEY = "tbl114/inflight"
-AFTER_KEY = "tbl115/after"
-NAMESPACE = "tbl115"
-PENDING_FIELD = "enablement-pending"
-# A write admitted after the marker must not wait for the in-flight one; a lock wait would
-# take the server's 5 s acquire timeout.
-UNDELAYED_WRITE_SECONDS = 2.0
 RESERVED_REJECTION_CODES = ("AccessDenied", "InvalidRequest", "ReservedCatalogObject")
+PENDING_FIELD = "enablement-pending"
 CHUNK = 64 * 1024
 
 
 class SlowPut(threading.Thread):
-    """Send one PutObject whose body arrives over a fixed duration."""
+    """One PutObject whose body arrives over `hold_s`, sent once the server has admitted it."""
 
-    def __init__(self, client, bucket, key, chunks, hold_s):
+    def __init__(self, client, bucket, hold_s):
         super().__init__(daemon=True)
-        self.client, self.bucket, self.key = client, bucket, key
-        self.chunks, self.hold_s = chunks, hold_s
-        self.first_byte_sent = threading.Event()
-        self.last_byte_sent_at = None
-        self.response = None
-        self.error = None
-
-    def body(self):
-        pause = self.hold_s / max(1, self.chunks - 1)
-        for index in range(self.chunks):
-            if index:
-                time.sleep(pause)
-            yield bytes([index % 251]) * CHUNK
-            if index == 0:
-                self.first_byte_sent.set()
-        self.last_byte_sent_at = time.monotonic()
+        self.client, self.path, self.hold_s = client, f"/{bucket}/{INFLIGHT_KEY}", hold_s
+        self.chunks = max(2, int(hold_s / 0.25) + 1)
+        self.admitted = threading.Event()
+        self.last_byte_sent_at = self.response = self.error = None
 
     def run(self):
         try:
-            self.response = self.client.request(
-                "PUT", f"/{self.bucket}/{self.key}", body=self.body(), payload_hash="UNSIGNED-PAYLOAD",
-                headers={"Content-Length": str(self.chunks * CHUNK)}, timeout=self.hold_s + 30)
+            self.response = self.put()
         except Exception as exc:  # reported by the main thread
             self.error = exc
         finally:
-            self.first_byte_sent.set()
+            self.admitted.set()
+
+    def put(self):
+        client = self.client
+        signed = sign_v4_headers(
+            "PUT", client.host_header, self.path, [], {"Content-Length": str(self.chunks * CHUNK)}, client.access_key,
+            client.secret_key, region=client.region, payload_hash=UNSIGNED_PAYLOAD, session_token=client.session_token)
+        conn = client._connection(timeout=self.hold_s + 30)
+        try:
+            conn.connect()
+            sock = conn.sock
+            head = f"PUT {uri_encode(self.path, encode_slash=False)} HTTP/1.1\r\n"
+            head += "".join(f"{name}: {value}\r\n" for name, value in {**signed, "expect": "100-continue"}.items())
+            sock.sendall((head + "\r\n").encode())
+            # The server answers 100 Continue only when its handler reads the body, after authorization.
+            interim = b""
+            while not interim.endswith(b"\r\n\r\n"):
+                byte = sock.recv(1)
+                if not byte:
+                    raise CaseFailed("the server closed the connection before reading the PutObject body")
+                interim += byte
+            if interim.split()[1:2] != [b"100"]:
+                raise CaseFailed(f"the server answered {interim.splitlines()[0]!r} before reading the PutObject body")
+            self.admitted.set()
+            for index in range(self.chunks):
+                if index:
+                    time.sleep(self.hold_s / (self.chunks - 1))
+                sock.sendall(bytes([index % 251]) * CHUNK)
+            self.last_byte_sent_at = time.monotonic()
+            reply = http.client.HTTPResponse(sock, method="PUT")
+            reply.begin()
+            headers = reply.getheaders()
+            return Response(status=reply.status, reason=reply.reason, headers={k.lower(): v for k, v in headers},
+                            raw_headers=headers, body=reply.read(), elapsed_ms=0.0)
+        finally:
+            conn.close()
 
 
-def enable_while_write_in_flight(primary, writer, bucket, rest_path, enable_delay_s, hold_s):
-    """Return the enable response and the finished write for one serving endpoint."""
-    require_status(primary.request("PUT", f"/{bucket}"), 200, f"CreateBucket {bucket}")
-    chunks = max(2, int(hold_s / 0.25) + 1)
-    put = SlowPut(writer, bucket, INFLIGHT_KEY, chunks, hold_s)
+def start_put(writer, bucket, hold_s, puts):
+    put = SlowPut(writer, bucket, hold_s)
+    puts.append(put)
     put.start()
-    if not put.first_byte_sent.wait(10):
-        raise CaseFailed("the in-flight PutObject did not start sending its body")
-    time.sleep(enable_delay_s)
-    if put.error is not None or put.response is not None:
-        raise CaseFailed(f"the in-flight PutObject ended before enablement started: {put.error or put.response.status}")
-    enable = primary.request("PUT", f"{rest_path}/v1/buckets/{bucket}")
-    enabled_at = time.monotonic()
-    put.join(hold_s + 40)
-    if put.is_alive():
-        raise CaseFailed("the in-flight PutObject did not finish")
-    if put.error is not None:
-        raise CaseFailed(f"the in-flight PutObject failed: {put.error}")
-    return enable, enabled_at, put
+    if not put.admitted.wait(10) or put.error is not None:
+        raise CaseFailed(f"the server did not admit the in-flight PutObject: {put.error}")
+    time.sleep(ENABLE_DELAY)
+    return put
 
 
-def check_endpoint(primary, writer, endpoints, label, bucket, rest_path, enable_delay_s, hold_s):
-    enable, enabled_at, put = enable_while_write_in_flight(primary, writer, bucket, rest_path, enable_delay_s, hold_s)
+def finish(put, label):
+    put.join(put.hold_s + 40)
+    if put.is_alive() or put.error is not None:
+        raise CaseFailed(f"{label}: the in-flight PutObject did not finish: {put.error}")
     require_status(put.response, 200, f"{label}: ordinary PutObject admitted before enablement")
-    require_status(enable, 200, f"{label}: enable table bucket while an ordinary write is in flight")
-    if put.last_byte_sent_at is None or enabled_at <= put.last_byte_sent_at:
-        early = (put.last_byte_sent_at or enabled_at) - enabled_at
-        raise CaseFailed(f"{label}: enablement answered {early:.2f}s before the in-flight ordinary write "
-                         "finished sending its body")
-    head = primary.request("HEAD", f"/{bucket}/{INFLIGHT_KEY}")
-    require_status(head, 200, f"{label}: HEAD the write admitted before enablement")
-    if head.header("content-length") != str(put.chunks * CHUNK):
-        raise CaseFailed(f"{label}: the write admitted before enablement has {head.header('content-length')} bytes")
+
+
+def check_reserved(endpoints, bucket, label):
     for name, client in endpoints:
         probe = client.request("PUT", f"/{bucket}/{RESERVED_PROBE_KEY}", body=b"x")
-        require_error(probe, (400, 403), RESERVED_REJECTION_CODES,
-                      f"{label}: reserved-prefix write through {name} right after enablement")
-    return enabled_at - put.last_byte_sent_at
+        require_error(probe, (400, 403), RESERVED_REJECTION_CODES, f"{label}: reserved-prefix write through {name}")
 
 
-def cleanup(primary, bucket, rest_path):
-    # A wrongly accepted reserved-prefix probe would block catalog disablement, so remove it first.
-    for request in (("DELETE", f"/{bucket}/{INFLIGHT_KEY}"), ("DELETE", f"/{bucket}/{AFTER_KEY}"),
-                    ("DELETE", f"/{bucket}/{RESERVED_PROBE_KEY}"),
-                    ("DELETE", f"{rest_path}/v1/{bucket}/namespaces/{NAMESPACE}"),
-                    ("DELETE", f"{rest_path}/v1/buckets/{bucket}"), ("DELETE", f"/{bucket}")):
-        try:
-            primary.request(*request)
-        except EndpointUnavailable:
-            pass
+def wait_phase(primary, writer, endpoints, rest, bucket, label, puts):
+    put = start_put(writer, bucket, WAIT_HOLD, puts)
+    enable = primary.request("PUT", f"{rest}/v1/buckets/{bucket}")
+    enabled_at = time.monotonic()
+    finish(put, label)
+    require_status(enable, 200, f"{label}: enable table bucket while an ordinary write is in flight")
+    if enabled_at <= put.last_byte_sent_at:
+        raise CaseFailed(f"{label}: enablement answered {put.last_byte_sent_at - enabled_at:.2f}s before the in-flight "
+                         "ordinary write finished sending its body")
+    head = primary.request("HEAD", f"/{bucket}/{INFLIGHT_KEY}")
+    if head.status != 200 or head.header("content-length") != str(put.chunks * CHUNK):
+        raise CaseFailed(f"{label}: the write admitted before enablement did not land whole: HTTP {head.status}")
+    check_reserved(endpoints, bucket, label)
+    return f"enablement answered {enabled_at - put.last_byte_sent_at:.2f}s after the ordinary write's last byte"
 
 
-def run(primary, peer, rest_path, bucket_prefix, enable_delay_s, hold_s):
-    endpoints = [("primary", primary)] + ([("peer", peer)] if peer is not None else [])
-    failures = []
-    for index, (label, writer) in enumerate(endpoints):
-        bucket = f"{bucket_prefix}-{index}"
-        try:
-            margin = check_endpoint(primary, writer, endpoints, f"write via {label}", bucket, rest_path,
-                                    enable_delay_s, hold_s)
-        except CaseFailed as exc:
-            failures.append(str(exc))
-            continue
-        finally:
-            cleanup(primary, bucket, rest_path)
-        print(f"write via {label}: enablement answered {margin:.2f}s after the ordinary write's last byte; "
-              f"reserved-prefix writes were rejected on {len(endpoints)} endpoint(s)", flush=True)
-    if failures:
-        raise CaseFailed("\n".join(failures))
+def pending_phase(primary, writer, endpoints, rest, bucket, label, puts):
+    def pending():
+        response = primary.request("GET", f"{rest}/v1/buckets/{bucket}")
+        require_status(response, 200, "GET table bucket")
+        if PENDING_FIELD not in response.json():
+            raise CaseFailed(f"the table-bucket response has no {PENDING_FIELD!r} field")
+        return response.json()[PENDING_FIELD]
 
+    def create_namespace():
+        return primary.request("POST", f"{rest}/v1/{bucket}/namespaces", headers={"Content-Type": "application/json"},
+                               body=json.dumps({"namespace": [NAMESPACE]}).encode())
 
-def table_bucket(client, rest_path, bucket, label):
-    response = client.request("GET", f"{rest_path}/v1/buckets/{bucket}")
-    require_status(response, 200, label)
-    try:
-        return response.json()
-    except (CaseFailed, ValueError):
-        raise CaseFailed(f"{label}: the table-bucket response is not JSON") from None
-
-
-def create_namespace(client, rest_path, bucket):
-    return client.request("POST", f"{rest_path}/v1/{bucket}/namespaces", headers={"Content-Type": "application/json"},
-                          body=json.dumps({"namespace": [NAMESPACE]}).encode())
-
-
-def check_pending(primary, writer, endpoints, bucket, rest_path, enable_delay_s, hold_s, settle_s, started_puts):
-    require_status(primary.request("PUT", f"/{bucket}"), 200, f"CreateBucket {bucket}")
-    if PENDING_FIELD not in table_bucket(primary, rest_path, bucket, "GET a plain bucket's table configuration"):
-        raise CaseFailed(f"the table-bucket response has no {PENDING_FIELD!r} field")
-    put = SlowPut(writer, bucket, INFLIGHT_KEY, max(2, int(hold_s / 0.25) + 1), hold_s)
-    started_puts.append(put)
-    put.start()
-    if not put.first_byte_sent.wait(10):
-        raise CaseFailed("the in-flight PutObject did not start sending its body")
-    time.sleep(enable_delay_s)
-    enable = primary.request("PUT", f"{rest_path}/v1/buckets/{bucket}")
-    require_status(enable, 202, "enable table bucket while an ordinary write outlasts the drain")
-    body = enable.json()
-    if body.get("enabled") is not True or body.get(PENDING_FIELD) is not True:
-        raise CaseFailed(f"a pending enablement must report enabled and {PENDING_FIELD}: {body}")
-    if put.last_byte_sent_at is not None:
-        raise CaseFailed("the in-flight write finished before the pending checks; raise --hold-seconds")
-
+    put = start_put(writer, bucket, PENDING_HOLD, puts)
+    enable = primary.request("PUT", f"{rest}/v1/buckets/{bucket}")
+    pending()
+    require_status(enable, 202, f"{label}: enable table bucket while an ordinary write outlasts the drain")
+    if enable.json().get("enabled") is not True or enable.json().get(PENDING_FIELD) is not True:
+        raise CaseFailed(f"a pending enablement must report enabled and {PENDING_FIELD}: {enable.text()[:200]}")
     started = time.monotonic()
     require_status(writer.request("PUT", f"/{bucket}/{AFTER_KEY}", body=b"x"), 200, "PutObject during pending enablement")
-    waited = time.monotonic() - started
-    if waited > UNDELAYED_WRITE_SECONDS:
-        raise CaseFailed(f"a write during pending enablement took {waited:.2f}s; it must not wait for the earlier write")
-    # A catalog operation tries to finish enablement itself, waiting up to the server's drain
-    # timeout, so it may succeed only once the earlier write has finished.
-    namespace = create_namespace(primary, rest_path, bucket)
-    answered_at = time.monotonic()
-    if namespace.status != 503 and (put.last_byte_sent_at is None or put.last_byte_sent_at >= answered_at):
-        raise CaseFailed(f"CreateNamespace during pending enablement returned {namespace.status} while the earlier "
-                         "write was still in flight; it must return 503 until enablement finishes")
-    for name, client in endpoints:
-        probe = client.request("PUT", f"/{bucket}/{RESERVED_PROBE_KEY}", body=b"x")
-        require_error(probe, (400, 403), RESERVED_REJECTION_CODES,
-                      f"reserved-prefix write through {name} during pending enablement")
-    if put.last_byte_sent_at is not None or namespace.status != 503:
-        raise CaseFailed("the in-flight write finished during the pending checks; raise --hold-seconds")
-
-    put.join(hold_s + 40)
-    if put.is_alive() or put.error is not None:
-        raise CaseFailed(f"the in-flight PutObject did not finish: {put.error}")
-    require_status(put.response, 200, "ordinary PutObject admitted before enablement")
-    deadline = time.monotonic() + settle_s
-    while table_bucket(primary, rest_path, bucket, "GET table bucket").get(PENDING_FIELD) is not False:
-        if time.monotonic() >= deadline:
-            raise CaseFailed(f"enablement was still pending {settle_s:.0f}s after the in-flight write finished")
+    if time.monotonic() - started > UNDELAYED_WRITE:
+        raise CaseFailed("a write during pending enablement must not wait for the earlier write")
+    require_status(create_namespace(), 503, "CreateNamespace while the earlier write is in flight")
+    check_reserved(endpoints, bucket, label)
+    if put.last_byte_sent_at is not None:
+        raise CaseFailed("the in-flight write finished before the pending checks")
+    finish(put, label)
+    while pending() is not False:
+        if time.monotonic() - put.last_byte_sent_at > SETTLE:
+            raise CaseFailed(f"enablement was still pending {SETTLE:.0f}s after the in-flight write finished")
         time.sleep(0.25)
     finished = time.monotonic() - put.last_byte_sent_at
-    created = create_namespace(primary, rest_path, bucket)
-    require_status(created, 200, "CreateNamespace after enablement finished")
-    return finished
+    require_status(create_namespace(), 200, "CreateNamespace after enablement finished")
+    return (f"enablement answered 202 pending, a later write did not wait, namespace creation returned 503, and "
+            f"the server finished enablement {finished:.2f}s after the write's last byte")
 
 
-def run_pending(primary, peer, rest_path, bucket_prefix, enable_delay_s, hold_s, settle_s):
+def run(primary, peer, rest, bucket_prefix):
     endpoints = [("primary", primary)] + ([("peer", peer)] if peer is not None else [])
-    # With a peer, finishing enablement also needs the peer's drain.
-    label, writer = endpoints[-1]
-    bucket = f"{bucket_prefix}-pending"
-    started_puts = []
-    try:
-        finished = check_pending(primary, writer, endpoints, bucket, rest_path, enable_delay_s, hold_s, settle_s,
-                                 started_puts)
-    finally:
-        # Let a failed check's in-flight write land before cleanup removes it.
-        for put in started_puts:
-            put.join(hold_s + 40)
-        cleanup(primary, bucket, rest_path)
-    print(f"write via {label}: enablement answered 202 pending, a later write did not wait, namespace creation "
-          f"returned 503, and the server finished enablement {finished:.2f}s after the write's last byte", flush=True)
+    phases = [(wait_phase, *endpoint) for endpoint in endpoints] + [(pending_phase, *endpoints[-1])]
+    failures = []
+    for index, (phase, label, writer) in enumerate(phases):
+        bucket, puts = f"{bucket_prefix}-{index}", []
+        try:
+            require_status(primary.request("PUT", f"/{bucket}"), 200, f"CreateBucket {bucket}")
+            print(f"write via {label}: {phase(primary, writer, endpoints, rest, bucket, f'write via {label}', puts)}",
+                  flush=True)
+        except CaseFailed as exc:
+            failures.append(str(exc))
+        finally:
+            for put in puts:  # let a failed check's write land before cleanup removes it
+                put.join(put.hold_s + 40)
+            # A wrongly accepted reserved-prefix probe would block disablement, so objects go first.
+            for path in [f"/{bucket}/{key}" for key in (INFLIGHT_KEY, AFTER_KEY, RESERVED_PROBE_KEY)] + [
+                    f"{rest}/v1/{bucket}/namespaces/{NAMESPACE}", f"{rest}/v1/buckets/{bucket}", f"/{bucket}"]:
+                try:
+                    primary.request("DELETE", path)
+                except EndpointUnavailable:
+                    pass
+    if failures:
+        sys.exit("\n".join(failures))
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # The suites read exit status 2 as UNSUPPORTED; a wrong command line exits 64.
+        self.print_usage(sys.stderr)
+        print(f"{self.prog}: error: {message}", file=sys.stderr)
+        sys.exit(64)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--endpoint", required=True)
+    parser = _Parser(description=__doc__)
+    for option in ("--endpoint", "--region", "--rest-path", "--bucket-prefix"):
+        parser.add_argument(option, required=True)
     parser.add_argument("--peer-endpoint", default="")
-    parser.add_argument("--region", required=True)
-    parser.add_argument("--rest-path", required=True)
-    parser.add_argument("--bucket-prefix", required=True)
-    parser.add_argument("--mode", choices=("all", "wait", "pending"), default="all")
-    parser.add_argument("--enable-delay", type=float, default=1.0)
-    parser.add_argument("--hold-seconds", type=float, default=3.0, help="wait phase: how long the write sends its body")
-    parser.add_argument("--pending-hold-seconds", type=float, default=25.0,
-                        help="pending phase: how long the write sends its body; it must outlast enablement's waits")
-    # The server retries a busy peer with backoff capped at 30 s, plus one 5 s drain window.
-    parser.add_argument("--settle-seconds", type=float, default=40.0,
-                        help="pending phase: how long the server may take to finish enablement after the write")
     args = parser.parse_args()
-    if not 0 < args.enable_delay < args.hold_seconds <= 4.0:
-        sys.exit("need 0 < --enable-delay < --hold-seconds <= 4 so enablement drains within the 5s lock timeout")
-    if not args.enable_delay < args.pending_hold_seconds:
-        sys.exit("need --enable-delay < --pending-hold-seconds")
     keys = (os.environ["RUSTFS_ACCESS_KEY"], os.environ["RUSTFS_SECRET_KEY"], args.region)
-    peer = SigV4Client(args.peer_endpoint, *keys) if args.peer_endpoint and args.peer_endpoint != args.endpoint else None
-    primary = SigV4Client(args.endpoint, *keys)
-    try:
-        if args.mode in ("all", "wait"):
-            run(primary, peer, args.rest_path, args.bucket_prefix, args.enable_delay, args.hold_seconds)
-        if args.mode in ("all", "pending"):
-            run_pending(primary, peer, args.rest_path, args.bucket_prefix, args.enable_delay, args.pending_hold_seconds,
-                        args.settle_seconds)
-    except (CaseFailed, ValueError) as exc:
-        sys.exit(str(exc))
+    peer = SigV4Client(args.peer_endpoint, *keys) if args.peer_endpoint not in ("", args.endpoint) else None
+    run(SigV4Client(args.endpoint, *keys), peer, args.rest_path, args.bucket_prefix)

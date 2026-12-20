@@ -234,6 +234,9 @@ RUSTFS_VOLUMES="${volumes}"
 RUSTFS_ADDRESS=":9000"
 RUSTFS_CONSOLE_ADDRESS=":9001"
 RUSTFS_CONSOLE_ENABLE=true
+# Every node runs the same build, so ordinary-bucket writes may skip the table-bucket fence;
+# TBL-114 expects the pending enablement that this enables.
+RUSTFS_TABLE_BUCKET_WRITE_GATE_FLEET_CONFIRMED=true
 RUSTFS_OBS_LOGGER_LEVEL=error
 RUSTFS_OBS_LOG_DIRECTORY="/var/log/rustfs/"
 CFG
@@ -620,12 +623,9 @@ test_tbl107() {
 
 # ==================== TBL-114: enablement waits for in-flight ordinary writes ====================
 test_tbl114() {
-  # A single-server validation deployment has no peer; it checks the local drain only.
-  local peer=""
-  [ -n "${VALIDATION_CASE}" ] || peer="${PEER_ENDPOINT}"
   RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" \
     python3 "${SCRIPT_DIR}/scripts/table_enable_inflight_write.py" --endpoint "${API_ENDPOINT}" \
-    --peer-endpoint "${peer}" --region "${REGION}" --rest-path "${REST_PATH}" --bucket-prefix "tblinfl${RUN_ID}"
+    --peer-endpoint "${PEER_ENDPOINT}" --region "${REGION}" --rest-path "${REST_PATH}" --bucket-prefix "tblinfl${RUN_ID}"
 }
 
 # ==================== Main ====================
