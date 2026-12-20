@@ -9,6 +9,7 @@
 #   - /_iceberg compat prefix and /v1/config discovery
 #   - end-to-end write/read through PyIceberg (product smoke script, in a venv)
 #   - enablement waits for ordinary writes in flight on any serving node
+#   - enablement stays pending past a slow ordinary write and finishes on its own
 #
 # Case rows are emitted as "[PASS|FAIL|UNSUPPORTED] TBL-1xx <name>" so the
 # standard functional report generator and the backlog issue manager can

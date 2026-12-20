@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 from scripts.prepare_table_smoke import prepare, validate
@@ -325,7 +326,7 @@ test_tbl105
 
 
 class TableEnableInflightWriteTests(unittest.TestCase):
-    """TBL-114 against two fake serving endpoints that share one bucket namespace."""
+    """The TBL-114 wait phase against two fake serving endpoints that share one bucket namespace."""
 
     def run_case(self, **mode):
         state = {"done": threading.Event(), "objects": {}, "enables": 0}
@@ -384,7 +385,7 @@ class TableEnableInflightWriteTests(unittest.TestCase):
             result = subprocess.run(
                 [sys.executable, str(ROOT / "scripts/table_enable_inflight_write.py"), "--endpoint", endpoint,
                  "--peer-endpoint", peer, "--region", "us-east-1", "--rest-path", "/iceberg",
-                 "--bucket-prefix", "tblinfl", "--enable-delay", "0.2", "--hold-seconds", "0.6"],
+                 "--bucket-prefix", "tblinfl", "--mode", "wait", "--enable-delay", "0.2", "--hold-seconds", "0.6"],
                 capture_output=True, text=True, timeout=60,
                 env={**os.environ, "RUSTFS_ACCESS_KEY": "k", "RUSTFS_SECRET_KEY": "s",
                      "no_proxy": "127.0.0.1", "NO_PROXY": "127.0.0.1"})
@@ -423,7 +424,7 @@ class TableEnableInflightWriteTests(unittest.TestCase):
                 result = subprocess.run(
                     [sys.executable, str(ROOT / "scripts/table_enable_inflight_write.py"),
                      "--endpoint", "http://127.0.0.1:9", "--region", "us-east-1", "--rest-path", "/iceberg",
-                     "--bucket-prefix", "b", "--enable-delay", delay, "--hold-seconds", hold],
+                     "--bucket-prefix", "b", "--mode", "wait", "--enable-delay", delay, "--hold-seconds", hold],
                     capture_output=True, text=True, timeout=10,
                     env={**os.environ, "RUSTFS_ACCESS_KEY": "k", "RUSTFS_SECRET_KEY": "s"})
                 self.assertNotEqual(result.returncode, 0)
@@ -442,6 +443,119 @@ class TableEnableInflightWriteTests(unittest.TestCase):
                 self.assertTrue(args[0].endswith("scripts/table_enable_inflight_write.py"))
                 self.assertEqual(args[args.index("--endpoint") + 1], "http://primary:9000")
                 self.assertEqual(args[args.index("--peer-endpoint") + 1], expected_peer)
+                self.assertNotIn("--mode", args, "TBL-114 runs both the wait and the pending phase")
+
+
+class TableEnablePendingTests(unittest.TestCase):
+    """The TBL-114 pending phase against two fake serving endpoints that share one bucket namespace."""
+
+    def run_case(self, **mode):
+        mode = {"reports_pending": True, "enable_status": 202, "namespace_while_pending": 503, "completes": True,
+                "after_delay": 0.0, "accepts_reserved": (), **mode}
+        state = {"table": False, "pending": False, "write_done": threading.Event(), "objects": {}}
+
+        def handler(name):
+            class Handler(BaseHTTPRequestHandler):
+                def reply(self, status, body=b""):
+                    self.send_response(status)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    if body:
+                        self.wfile.write(body)
+
+                def bucket_json(self):
+                    pending = state["pending"] and not (mode["completes"] and state["write_done"].is_set())
+                    body = {"enabled": state["table"]}
+                    if mode["reports_pending"]:
+                        body["enablement-pending"] = pending
+                    return json.dumps(body).encode()
+
+                def do_GET(self):
+                    self.reply(200, self.bucket_json())
+
+                def do_POST(self):
+                    self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                    pending = json.loads(self.bucket_json()).get("enablement-pending")
+                    self.reply(mode["namespace_while_pending"] if pending else 200, b"{}")
+
+                def do_PUT(self):
+                    data = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                    parts = self.path.strip("/").split("/", 1)
+                    if self.path.startswith("/iceberg/v1/buckets/"):
+                        if mode["enable_status"] != 202:
+                            self.reply(mode["enable_status"])
+                            return
+                        state["table"] = state["pending"] = True
+                        self.reply(202, self.bucket_json())
+                    elif len(parts) == 1:
+                        self.reply(200)
+                    elif parts[1] == "tbl114/inflight":
+                        state["objects"][self.path] = len(data)
+                        state["write_done"].set()
+                        self.reply(200)
+                    elif parts[1] == "tbl115/after":
+                        time.sleep(mode["after_delay"])
+                        state["objects"][self.path] = len(data)
+                        self.reply(200)
+                    elif name in mode["accepts_reserved"]:
+                        state["objects"][self.path] = len(data)
+                        self.reply(200)
+                    else:
+                        self.reply(403, b"<Error><Code>AccessDenied</Code></Error>")
+
+                def do_DELETE(self):
+                    state["objects"].pop(self.path, None)
+                    self.reply(204)
+
+                def log_message(self, *args):
+                    pass
+            return Handler
+
+        servers = [ThreadingHTTPServer(("127.0.0.1", 0), handler(name)) for name in ("primary", "peer")]
+        for server in servers:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            endpoint, peer = (f"http://127.0.0.1:{server.server_port}" for server in servers)
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "scripts/table_enable_inflight_write.py"), "--mode", "pending",
+                 "--endpoint", endpoint, "--peer-endpoint", peer, "--region", "us-east-1", "--rest-path", "/iceberg",
+                 "--bucket-prefix", "tblpend", "--enable-delay", "0.1", "--pending-hold-seconds", "1.5",
+                 "--settle-seconds", "1.5"],
+                capture_output=True, text=True, timeout=60,
+                env={**os.environ, "RUSTFS_ACCESS_KEY": "k", "RUSTFS_SECRET_KEY": "s",
+                     "no_proxy": "127.0.0.1", "NO_PROXY": "127.0.0.1"})
+        finally:
+            for server in servers:
+                server.shutdown()
+                server.server_close()
+        return result, state
+
+    def test_pending_enablement_that_finishes_on_its_own_passes(self):
+        result, state = self.run_case()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("write via peer", result.stdout)
+        self.assertEqual(state["objects"], {})
+
+    def test_server_without_pending_enablement_fails(self):
+        result, state = self.run_case(reports_pending=False)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("no 'enablement-pending' field", result.stderr)
+        self.assertEqual(state["objects"], {})
+
+    def test_regressions_fail(self):
+        scenarios = (
+            ("enablement fails", {"enable_status": 503}, "while an ordinary write outlasts the drain"),
+            ("catalog usable while pending", {"namespace_while_pending": 200}, "while the earlier write was still in flight"),
+            ("never finishes", {"completes": False}, "still pending"),
+            ("later write waits", {"after_delay": 2.5}, "must not wait for the earlier write"),
+            ("peer admits a reserved write", {"accepts_reserved": ("peer",)}, "reserved-prefix write through peer"),
+        )
+        for label, mode, expected in scenarios:
+            with self.subTest(scenario=label):
+                result, state = self.run_case(**mode)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(expected, result.stderr)
+                self.assertEqual(state["objects"], {}, "the case must clean up after a failure")
 
 
 if __name__ == "__main__":
