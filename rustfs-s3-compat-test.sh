@@ -2727,16 +2727,24 @@ test_s3c704() {
   printf '%s' "${AWS_OUT}" | jq -e '.Rules[0].ID == "expire1" and .Rules[0].Expiration.Days == 30' >/dev/null \
     || { echo "lifecycle rule mismatch: ${AWS_OUT}"; return 1; }
 
-  local previous="${AWS_OUT}" md5 code
-  printf '%s' '<LifecycleConfiguration><Rule><ID>missing</ID><Status>Enabled</Status><Expiration><Days>7</Days></Expiration></Rule></LifecycleConfiguration>' > "${TEST_TMP}/s3c704.xml"
-  md5="$(openssl dgst -md5 -binary "${TEST_TMP}/s3c704.xml" | openssl base64 -A)" || return 1
-  code="$(s3_signed_curl PUT "/s3c704-b1?lifecycle" -H 'Content-Type: application/xml' -H "Content-MD5: ${md5}" --data "${TEST_TMP}/s3c704.xml")" || return 1
-  [ "${code}" = 400 ] && grep -q '<Code>MalformedXML</Code>' "${TEST_TMP}/curl.out" \
-    || { echo "missing scope did not return MalformedXML (HTTP ${code})"; return 1; }
-  aws_run s3api get-bucket-lifecycle-configuration --bucket "s3c704-b1"
-  assert_aws_ok || return 1
-  jq -e --argjson previous "${previous}" '.Rules == $previous.Rules' <<<"${AWS_OUT}" >/dev/null \
-    || { echo "rejected PUT changed lifecycle rules"; return 1; }
+  local previous="${AWS_OUT}"
+  _s3c704_reject_rule() {
+    local id="$1" expected="$2" filter="$3" days="$4" md5 code
+    printf '<LifecycleConfiguration><Rule><ID>%s</ID><Status>Enabled</Status>%s<Expiration><Days>%s</Days></Expiration></Rule></LifecycleConfiguration>' \
+      "${id}" "${filter}" "${days}" > "${TEST_TMP}/s3c704.xml" || return 1
+    md5="$(openssl dgst -md5 -binary "${TEST_TMP}/s3c704.xml" | openssl base64 -A)" || return 1
+    code="$(s3_signed_curl PUT "/s3c704-b1?lifecycle" -H 'Content-Type: application/xml' -H "Content-MD5: ${md5}" --data "${TEST_TMP}/s3c704.xml")" || return 1
+    [ "${code}" = 400 ] && grep -Fq "<Code>${expected}</Code>" "${TEST_TMP}/curl.out" \
+      || { echo "${id} did not return ${expected} (HTTP ${code})"; return 1; }
+    aws_run s3api get-bucket-lifecycle-configuration --bucket "s3c704-b1"
+    assert_aws_ok || return 1
+    jq -e --argjson previous "${previous}" '.Rules == $previous.Rules' <<<"${AWS_OUT}" >/dev/null \
+      || { echo "${id}: rejected PUT changed lifecycle rules"; return 1; }
+  }
+  _s3c704_reject_rule missing MalformedXML '' 7 || return 1
+  _s3c704_reject_rule fractional-days InvalidArgument '<Filter/>' 30.5 || return 1
+  _s3c704_reject_rule split-days InvalidArgument '<Filter/>' '30<![CDATA[.5]]>' || return 1
+  _s3c704_reject_rule size-unit InvalidArgument '<Filter><ObjectSizeGreaterThan>1KiB</ObjectSizeGreaterThan></Filter>' 30 || return 1
 
   aws_run s3api put-bucket-lifecycle-configuration --bucket "s3c704-b1" \
     --lifecycle-configuration '{"Rules":[{"ID":"all","Status":"Enabled","Filter":{},"Expiration":{"Days":7}}]}'
