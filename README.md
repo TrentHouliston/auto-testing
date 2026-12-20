@@ -695,6 +695,12 @@ In addition to the shell cluster harnesses, zero-dependency Python 3.12 standalo
 | `scripts/metrics_contract_probe.py` | Prometheus millisecond duration histogram buckets and offline server gauge recovery (`MET-101..102`) | `test_metrics_contract_probe.py` |
 | `scripts/alt_protocols_smoke.py` | WebDAV CORS/SA, FTPS `RMD`/active-mode/mTLS CA, SFTP bucket scope, and sustained accept-liveness (`ALT-*`) | `test_alt_protocols_smoke.py` |
 
+STOR-138 runs its ordinary checks without restarting anything. To exercise interrupted writes, run `scripts/storage_enterprise_regressions.py` on a disposable cluster with `--case STOR-138 --peer-endpoint <second-node> --timeout 150 --stor138-interruption reserved`. Repeat with `started` and `published`. This mode requires a test controller. A stock RustFS server alone cannot inject the interruption.
+
+The controller receives `bucket`, `key`, `size` and `phase` through the enterprise action hook. For `pause_quota_put`, PUT 24 KiB of `I` bytes and pause after reservation, after commit starts, or after publication before settlement. Hold the write past the orphan grace period and return `{"paused": "<phase>"}` with the writer still active. The case then tries to write one more byte from the peer. That denial starts a 30-second reconciliation cooldown which survives restarts.
+
+For `interrupt_quota_put`, keep the writer paused until that cooldown has elapsed, then stop it without settling the reservation. Restart the cluster on the same disks and endpoints and return `{"restarted": true}` when both endpoints are ready. The case checks the retained 8 KiB, the first write on another shard without retries or the contents of the published object, and rejection of one extra byte on both nodes.
+
 Run all standalone regression contract tests offline:
 
 ```bash

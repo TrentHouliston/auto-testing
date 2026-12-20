@@ -3,12 +3,16 @@
 
 from __future__ import annotations
 
+import argparse
+import base64
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import sys
 import threading
 import unittest
+from unittest.mock import patch
 import urllib.parse
 import xml.etree.ElementTree as ET
 from typing import Any, Mapping
@@ -116,6 +120,11 @@ def _make_handler(state: _MockEnterpriseState, role: str):
                 # Bucket-level operations
                 if not key:
                     if "versioning" in q:
+                        if bucket.startswith("stor138-"):
+                            checksum = base64.b64encode(hashlib.md5(body).digest()).decode("ascii")
+                            if self.headers.get("Content-MD5") != checksum:
+                                self._err(400, "InvalidRequest")
+                                return
                         self._send(200)
                         return
                     if "notification" in q:
@@ -163,6 +172,15 @@ def _make_handler(state: _MockEnterpriseState, role: str):
                         return
                     if key.endswith("/") and state.usage[bucket] + eff_size > limit and state.defect == "stor138_slash_bypass":
                         self._send(200)
+                        return
+                    if key == "extra.bin" and state.defect == "stor138_extra_byte":
+                        self._send(200)
+                        return
+                    if key == "extra.bin" and state.defect == "stor138_wrong_rejection":
+                        self._err(503, "SlowDown")
+                        return
+                    if key == "extra.bin" and state.defect == "stor138_not_quota":
+                        self._err(400, "InvalidRequest")
                         return
                     if key == "reclaimed-shard.bin" and state.defect == "stor138_no_reclaim":
                         self._err(507, "QuotaExceeded")
@@ -385,6 +403,9 @@ def _make_handler(state: _MockEnterpriseState, role: str):
         def do_HEAD(self):
             _, bucket, key, _ = self._parse()
             with state.lock:
+                if state.defect == "stor138_extra_published" and key == "extra.bin":
+                    self._send(200)
+                    return
                 if state.defect == "stor138_published_on_failure" and key == "mpu-over.bin":
                     self._send(200)
                     return
@@ -474,6 +495,25 @@ class _MockTelemetryHook:
     def trigger_action(self, action: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
         p = dict(params or {})
         with self.state.lock:
+            if action == "pause_quota_put":
+                if self.state.defect != "stor138_live_reclaimed":
+                    self.state.usage[p["bucket"]] += p["size"]
+                return {"paused": p["phase"] if self.state.defect != "stor138_missed_pause" else None}
+            if action == "interrupt_quota_put":
+                bucket = p["bucket"]
+                if p["phase"] == "published":
+                    self.state.objects[bucket][p["key"]] = [{"body": b"I" * p["size"]}]
+                    if self.state.defect == "stor138_lost_charge":
+                        self.state.usage[bucket] -= p["size"]
+                elif self.state.defect != "stor138_stranded":
+                    self.state.usage[bucket] -= p["size"]
+                if self.state.defect == "stor138_corrupt_published":
+                    self.state.objects[bucket][p["key"]][-1]["body"] = b"Z" * p["size"]
+                if self.state.defect == "stor138_lost_seed":
+                    self.state.objects[bucket].pop("retained.bin")
+                if self.state.defect == "stor138_unexpected_publication":
+                    self.state.objects[bucket][p["key"]] = [{"body": b"I" * p["size"]}]
+                return {"restarted": self.state.defect != "stor138_no_restart"}
             if action == "inject_table_rename_crash":
                 if self.state.defect == "tbl109_wedged_503":
                     self.state.table_buckets[p["table_bucket"]]["rename_locked"] = True
@@ -486,7 +526,7 @@ class _MockTelemetryHook:
 
 
 class StorageEnterpriseRegressionsTests(unittest.TestCase):
-    def _run_case(self, case_id: str, defect: str | None = None):
+    def _run_case(self, case_id: str, defect: str | None = None, interruption: str | None = None):
         state = _MockEnterpriseState(defect=defect)
         srvs = {}
         threads = []
@@ -505,6 +545,7 @@ class StorageEnterpriseRegressionsTests(unittest.TestCase):
                 telemetry=_MockTelemetryHook(state),
                 flat_object_count=25,
                 bulk_delete_count=20,
+                stor138_interruption=interruption,
             )
             _, fn = mod.CASES[case_id]
             return fn(ctx)
@@ -521,6 +562,45 @@ class StorageEnterpriseRegressionsTests(unittest.TestCase):
             with self.subTest(case=cid):
                 res = self._run_case(cid)
                 self.assertIsInstance(res, dict)
+
+    def test_interruption_needs_a_distinct_peer(self):
+        parser = argparse.ArgumentParser()
+        mod._extra_args(parser)
+        client = SigV4Client("http://127.0.0.1:9000", "ak", "sk")
+        self.assertIsNone(mod._build_ctx(parser.parse_args([]), client).stor138_interruption)
+        args = parser.parse_args(["--stor138-interruption", "reserved", "--peer-endpoint", client.endpoint + "/"])
+        ctx = mod._build_ctx(args, client)
+        self.assertEqual(ctx.stor138_interruption, "reserved")
+        with patch.object(client, "request", side_effect=AssertionError("unexpected request")), self.assertRaisesRegex(
+            CaseFailed, "distinct peer"
+        ):
+            mod.case_stor_138(ctx)
+
+    def test_quota_interruption(self):
+        for phase in ("reserved", "started", "published"):
+            with self.subTest(phase=phase):
+                result = self._run_case("STOR-138", interruption=phase)
+                self.assertEqual(result["interruption"], phase)
+
+    def test_quota_interruption_rejects_incomplete_recovery(self):
+        for phase, defect in (
+            ("reserved", "stor138_missed_pause"),
+            ("reserved", "stor138_no_restart"),
+            ("reserved", "stor138_live_reclaimed"),
+            ("reserved", "stor138_stranded"),
+            ("started", "stor138_stranded"),
+            ("started", "stor138_unexpected_publication"),
+            ("started", "stor138_extra_byte"),
+            ("started", "stor138_extra_published"),
+            ("started", "stor138_wrong_rejection"),
+            ("started", "stor138_not_quota"),
+            ("published", "stor138_corrupt_published"),
+            ("published", "stor138_lost_charge"),
+            ("published", "stor138_lost_seed"),
+        ):
+            with self.subTest(phase=phase, defect=defect):
+                with self.assertRaises(CaseFailed):
+                    self._run_case("STOR-138", defect, phase)
 
     def test_mutations_fail_every_enterprise_oracle(self):
         mutations = [
