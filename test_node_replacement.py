@@ -17,8 +17,10 @@ from scripts.node_replacement import (
     LABEL,
     archive_files,
     cleanup,
+    configuration_paths,
     reconstruction_sources,
     shard_manifest,
+    system_configuration_manifest,
     system_metadata_manifest,
     topology,
     verify_concurrent_delete_recovery,
@@ -319,6 +321,45 @@ class ReplacementEvidenceTests(unittest.TestCase):
                     case.wait_repair('replacement', {'key': {}})
             self.assertFalse(case.assertions['systemMetadataRecovered'])
             self.assertTrue(case.assertions['replacementShardsPhysicallyPresent'])
+
+    def test_missing_iam_format_object_keeps_replacement_incomplete(self):
+        pool = {'.rustfs.sys/format.json': b'format',
+                '.rustfs.sys/pool.bin/xl.meta': b'XL2 ' + b'x' * 64,
+                '.rustfs.sys/pool.bin.identity/xl.meta': b'XL2 ' + b'y' * 64,
+                '.rustfs.sys/config/config.json/xl.meta': b'XL2 ' + b'c' * 64}
+        files = {**pool, 'bucket/key/xl.meta': b'meta', 'bucket/key/generation/part.1': b'shard'}
+        expected = ['.rustfs.sys/config/config.json/xl.meta', '.rustfs.sys/config/iam/format.json/xl.meta']
+        with tempfile.TemporaryDirectory() as root:
+            case = Case('image', Path(root), 10)
+            case.bucket = 'bucket'
+            case.scenes = lambda name: [files] * 4
+            with patch('scripts.node_replacement.time.monotonic', side_effect=[0, 11]):
+                with self.assertRaisesRegex(ValueError, 'repair deadline'):
+                    case.wait_repair('replacement', {'key': {}}, configuration=[expected] * 4)
+            self.assertTrue(case.assertions['systemMetadataRecovered'])
+            self.assertTrue(case.assertions['replacementShardsPhysicallyPresent'])
+            self.assertFalse(case.assertions['systemConfigurationRecovered'])
+
+    def test_system_configuration_requires_every_object_held_before_the_outage(self):
+        before = {'.rustfs.sys/config/iam/format.json/xl.meta': b'XL2 ' + b'f' * 64,
+                  '.rustfs.sys/config/config.json/xl.meta': b'XL2 ' + b'c' * 64,
+                  '.rustfs.sys/pool.bin/xl.meta': b'XL2 ' + b'p' * 64,
+                  '.rustfs.sys/config/iam/format.json/part.1': b'data',
+                  'bucket/key/xl.meta': b'meta'}
+        expected = configuration_paths(before)
+        self.assertEqual(expected, ['.rustfs.sys/config/config.json/xl.meta',
+                                    '.rustfs.sys/config/iam/format.json/xl.meta'])
+        later = {**before, '.rustfs.sys/config/iam/users/u/identity.json/xl.meta': b'XL2 ' + b'u' * 64}
+        self.assertEqual(system_configuration_manifest(later, expected), expected)
+        for path in expected:
+            for replacement in (None, b'', b'XL2 ', b'broken' * 16):
+                changed = dict(before)
+                if replacement is None:
+                    del changed[path]
+                else:
+                    changed[path] = replacement
+                with self.subTest(path=path, replacement=replacement), self.assertRaises(ValueError):
+                    system_configuration_manifest(changed, expected)
 
     def test_both_pool_metadata_objects_require_nonempty_xlmeta(self):
         valid = {'.rustfs.sys/format.json': b'format',

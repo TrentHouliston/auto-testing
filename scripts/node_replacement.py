@@ -35,6 +35,7 @@ except ImportError:
 LABEL = 'org.rustfs.auto-testing.node-replacement'
 SIZES = (1024 * 1024 + 47, 3 * 1024 * 1024 + 19, 8 * 1024 * 1024 + 7)
 SYSTEM_KEYS = ('pool.bin', 'pool.bin.identity')
+CONFIG_PREFIX = '.rustfs.sys/config/'
 ARCHIVE_LIMIT = 128 * 1024 * 1024
 NODE_TOOL = '/opt/node_replacement_node.py'
 
@@ -97,6 +98,23 @@ def system_metadata_manifest(files):
             missing.append(key + '/xl.meta')
     require(not missing, 'replacement system metadata is missing or invalid: ' + ', '.join(missing))
     return result
+
+
+def configuration_paths(files):
+    """System configuration objects (IAM, server config) a disk holds."""
+    return sorted(path for path in files if path.startswith(CONFIG_PREFIX) and path.endswith('/xl.meta'))
+
+
+def system_configuration_manifest(files, expected):
+    """Require every configuration object the replaced slot held before the outage.
+
+    IAM writes need config/iam/format.json at read quorum, so a replacement
+    that leaves it out only fails after a later replacement.
+    """
+    missing = [path for path in expected
+               if not (files.get(path, b'').startswith(b'XL2 ') and len(files[path]) > 32)]
+    require(not missing, 'replacement system configuration is missing or invalid: ' + ', '.join(missing))
+    return list(expected)
 
 
 def shard_manifest(files, bucket, objects):
@@ -480,15 +498,19 @@ class Case:
             (self.artifacts / f'{self.sequence:04d}-{label}-disk{disk}.tar').write_bytes(value)
         return scenes
 
-    def wait_repair(self, name, large, reference=None):
+    def wait_repair(self, name, large, reference=None, configuration=None):
         deadline, previous, last = time.monotonic() + self.timeout, None, None
         while True:
             scenes = self.scenes(name)
             observed, missing = [], []
             for disk, files in enumerate(scenes, 1):
                 checks = {}
-                for label, check in (('systemMetadata', lambda: system_metadata_manifest(files)),
-                                     ('objectShards', lambda: shard_manifest(files, self.bucket, large))):
+                checks_to_run = [('systemMetadata', lambda: system_metadata_manifest(files)),
+                                 ('objectShards', lambda: shard_manifest(files, self.bucket, large))]
+                if configuration is not None:
+                    checks_to_run.append(('systemConfiguration',
+                                          lambda: system_configuration_manifest(files, configuration[disk-1])))
+                for label, check in checks_to_run:
                     try:
                         checks[label] = check()
                         if label == 'objectShards' and reference is not None:
@@ -501,6 +523,8 @@ class Case:
                 observed.append(checks)
             if not missing and observed == previous:
                 self.assertions.update(systemMetadataRecovered=True, replacementShardsPhysicallyPresent=True)
+                if configuration is not None:
+                    self.assertions['systemConfigurationRecovered'] = True
                 self.record('automatic-repair', {'disks': observed})
                 return
             previous = observed if not missing else None
@@ -510,6 +534,8 @@ class Case:
             if time.monotonic() >= deadline:
                 self.assertions.update(systemMetadataRecovered=all('systemMetadata' in row for row in observed),
                                        replacementShardsPhysicallyPresent=all('objectShards' in row for row in observed))
+                if configuration is not None:
+                    self.assertions['systemConfigurationRecovered'] = all('systemConfiguration' in row for row in observed)
                 self.record('repair-deadline', {'missing': missing, 'disks': observed})
                 raise ValueError('automatic replacement repair deadline exceeded; see repair-deadline evidence')
             time.sleep(2)
@@ -739,6 +765,9 @@ class Case:
         layout = self.record('initial-layout', topology([disk for node in before for disk in node]))
         for disk in before[self.target]:
             system_metadata_manifest(disk)
+        configuration = self.record('initial-system-configuration',
+                                    [configuration_paths(disk) for disk in before[self.target]])
+        require(any(configuration), 'the replaced node held no system configuration before the outage')
         self.wait_ready(survivors, writable=True)
         self.write(survivors[0], 'during-outage')
         self.read(survivors, 'degraded-read')
@@ -771,7 +800,7 @@ class Case:
             if self.zero_heal_task_timeout:
                 self.wait_verified_generation(survivors[0], target_endpoint, earliest)
                 self.observe_admin_deadline(survivors[0])
-            self.wait_repair(replacement, large, reference)
+            self.wait_repair(replacement, large, reference, configuration)
             if self.legacy_dir:
                 rebuilt, = self.scenes(replacement)
                 require(all(rebuilt.get(f'{self.bucket}/{key}/xl.meta') for key in self.objects),
