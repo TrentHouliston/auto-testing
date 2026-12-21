@@ -2729,9 +2729,9 @@ test_s3c704() {
 
   local previous="${AWS_OUT}"
   _s3c704_reject_rule() {
-    local id="$1" expected="$2" filter="$3" days="$4" md5 code
-    printf '<LifecycleConfiguration><Rule><ID>%s</ID><Status>Enabled</Status>%s<Expiration><Days>%s</Days></Expiration></Rule></LifecycleConfiguration>' \
-      "${id}" "${filter}" "${days}" > "${TEST_TMP}/s3c704.xml" || return 1
+    local id="$1" expected="$2" filter="$3" expiration="$4" md5 code
+    printf '<LifecycleConfiguration><Rule><ID>%s</ID><Status>Enabled</Status>%s<Expiration>%s</Expiration></Rule></LifecycleConfiguration>' \
+      "${id}" "${filter}" "${expiration}" > "${TEST_TMP}/s3c704.xml" || return 1
     md5="$(openssl dgst -md5 -binary "${TEST_TMP}/s3c704.xml" | openssl base64 -A)" || return 1
     code="$(s3_signed_curl PUT "/s3c704-b1?lifecycle" -H 'Content-Type: application/xml' -H "Content-MD5: ${md5}" --data "${TEST_TMP}/s3c704.xml")" || return 1
     [ "${code}" = 400 ] && grep -Fq "<Code>${expected}</Code>" "${TEST_TMP}/curl.out" \
@@ -2741,10 +2741,14 @@ test_s3c704() {
     jq -e --argjson previous "${previous}" '.Rules == $previous.Rules' <<<"${AWS_OUT}" >/dev/null \
       || { echo "${id}: rejected PUT changed lifecycle rules"; return 1; }
   }
-  _s3c704_reject_rule missing MalformedXML '' 7 || return 1
-  _s3c704_reject_rule fractional-days InvalidArgument '<Filter/>' 30.5 || return 1
-  _s3c704_reject_rule split-days InvalidArgument '<Filter/>' '30<![CDATA[.5]]>' || return 1
-  _s3c704_reject_rule size-unit InvalidArgument '<Filter><ObjectSizeGreaterThan>1KiB</ObjectSizeGreaterThan></Filter>' 30 || return 1
+  _s3c704_reject_rule missing MalformedXML '' '<Days>7</Days>' || return 1
+  _s3c704_reject_rule fractional-days InvalidArgument '<Filter/>' '<Days>30.5</Days>' || return 1
+  _s3c704_reject_rule split-days InvalidArgument '<Filter/>' '<Days>30<![CDATA[.5]]></Days>' || return 1
+  _s3c704_reject_rule size-unit InvalidArgument '<Filter><ObjectSizeGreaterThan>1KiB</ObjectSizeGreaterThan></Filter>' '<Days>30</Days>' || return 1
+  _s3c704_reject_rule word-date InvalidArgument '<Filter/>' '<Date>tomorrow</Date>' || return 1
+  _s3c704_reject_rule split-date InvalidArgument '<Filter/>' '<Date>2031-01-01T00:00:00Z<![CDATA[.5]]></Date>' || return 1
+  _s3c704_reject_rule bad-separator InvalidArgument '<Filter/>' '<Date>2031-01-01X00:00:00Z</Date>' || return 1
+  _s3c704_reject_rule sub-nanosecond InvalidArgument '<Filter/>' '<Date>2031-01-01T00:00:00.0000000001Z</Date>' || return 1
 
   aws_run s3api put-bucket-lifecycle-configuration --bucket "s3c704-b1" \
     --lifecycle-configuration '{"Rules":[{"ID":"all","Status":"Enabled","Filter":{},"Expiration":{"Days":7}}]}'
