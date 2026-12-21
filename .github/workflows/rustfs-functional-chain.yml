@@ -776,7 +776,7 @@ jobs:
 
   upgrade:
     needs: [prepare, performance]
-    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'upgrade') }}
+    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'upgrade') && (needs.performance.result == 'success' || !contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'performance') || needs.prepare.outputs.performance_ready != 'online') }}
     uses: ./.github/workflows/rustfs-upgrade-test.yml
     with:
       chain_manifest: ${{ needs.prepare.outputs.manifest }}
@@ -784,7 +784,7 @@ jobs:
 
   s3:
     needs: [prepare, upgrade]
-    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 's3') }}
+    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 's3') && (needs.upgrade.result == 'success' || !contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'upgrade')) }}
     uses: ./.github/workflows/rustfs-s3-compat-test.yml
     with:
       chain_manifest: ${{ needs.prepare.outputs.manifest }}
@@ -792,7 +792,7 @@ jobs:
 
   kms:
     needs: [prepare, s3]
-    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'kms') }}
+    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'kms') && (needs.s3.result == 'success' || !contains(fromJSON(needs.prepare.outputs.suites || '[]'), 's3')) }}
     uses: ./.github/workflows/rustfs-kms-test.yml
     with:
       chain_manifest: ${{ needs.prepare.outputs.manifest }}
@@ -800,7 +800,7 @@ jobs:
 
   tier:
     needs: [prepare, kms]
-    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'tier') }}
+    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'tier') && (needs.kms.result == 'success' || !contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'kms')) }}
     uses: ./.github/workflows/rustfs-tier-test.yml
     with:
       chain_manifest: ${{ needs.prepare.outputs.manifest }}
@@ -808,7 +808,7 @@ jobs:
 
   storage:
     needs: [prepare, tier]
-    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'storage') }}
+    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'storage') && (needs.tier.result == 'success' || !contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'tier')) }}
     uses: ./.github/workflows/rustfs-storage-test.yml
     with:
       chain_manifest: ${{ needs.prepare.outputs.manifest }}
@@ -816,7 +816,7 @@ jobs:
 
   heal:
     needs: [prepare, storage]
-    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'heal') }}
+    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'heal') && (needs.storage.result == 'success' || !contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'storage')) }}
     uses: ./.github/workflows/rustfs-heal-test.yml
     with:
       chain_manifest: ${{ needs.prepare.outputs.manifest }}
@@ -824,7 +824,7 @@ jobs:
 
   pool:
     needs: [prepare, heal]
-    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'pool') }}
+    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'pool') && (needs.heal.result == 'success' || !contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'heal')) }}
     uses: ./.github/workflows/rustfs-pool-expand-test.yml
     with:
       chain_manifest: ${{ needs.prepare.outputs.manifest }}
@@ -832,7 +832,7 @@ jobs:
 
   security:
     needs: [prepare, pool]
-    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'security') }}
+    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'security') && (needs.pool.result == 'success' || !contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'pool')) }}
     uses: ./.github/workflows/rustfs-security-test.yml
     with:
       chain_manifest: ${{ needs.prepare.outputs.manifest }}
@@ -840,7 +840,7 @@ jobs:
 
   replication:
     needs: [prepare, security]
-    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'replication') }}
+    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'replication') && (needs.security.result == 'success' || !contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'security')) }}
     uses: ./.github/workflows/rustfs-replication-test.yml
     with:
       chain_manifest: ${{ needs.prepare.outputs.manifest }}
@@ -848,7 +848,7 @@ jobs:
 
   fault-tolerance:
     needs: [prepare, replication]
-    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'fault-tolerance') }}
+    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'fault-tolerance') && (needs.replication.result == 'success' || !contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'replication')) }}
     uses: ./.github/workflows/rustfs-fault-tolerance-test.yml
     with:
       chain_manifest: ${{ needs.prepare.outputs.manifest }}
@@ -856,7 +856,7 @@ jobs:
 
   table:
     needs: [prepare, fault-tolerance]
-    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'table') }}
+    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'table') && (needs.fault-tolerance.result == 'success' || !contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'fault-tolerance')) }}
     uses: ./.github/workflows/rustfs-table-test.yml
     with:
       chain_manifest: ${{ needs.prepare.outputs.manifest }}
@@ -864,7 +864,7 @@ jobs:
 
   validation-cases:
     needs: [prepare, table]
-    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'validation-cases') }}
+    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'validation-cases') && (needs.table.result == 'success' || !contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'table')) }}
     uses: ./.github/workflows/rustfs-validation-cases.yml
     with:
       chain_manifest: ${{ needs.prepare.outputs.manifest }}
@@ -874,7 +874,7 @@ jobs:
 
   scanner-all-in-one:
     needs: [prepare, validation-cases]
-    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'scanner-all-in-one') }}
+    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'scanner-all-in-one') && (needs.validation-cases.result == 'success' || !contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'validation-cases')) }}
     uses: ./.github/workflows/rustfs-scanner-all-in-one.yml
     with:
       chain_manifest: ${{ needs.prepare.outputs.manifest }}
@@ -882,7 +882,7 @@ jobs:
 
   scanner-perf-gate:
     needs: [prepare, upgrade, s3, kms, tier, storage, heal, pool, security, replication, fault-tolerance, table, validation-cases, scanner-all-in-one]
-    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'scanner-perf-gate') && needs.prepare.outputs.performance_ready == 'online' }}
+    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'scanner-perf-gate') && needs.prepare.outputs.performance_ready == 'online' && (needs.scanner-all-in-one.result == 'success' || !contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'scanner-all-in-one')) }}
     uses: ./.github/workflows/rustfs-scanner-perf-gate.yml
     with:
       chain_manifest: ${{ needs.prepare.outputs.manifest }}
@@ -890,7 +890,7 @@ jobs:
 
   scanner-weekly-matrix:
     needs: [prepare, scanner-perf-gate]
-    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'scanner-weekly-matrix') && needs.prepare.outputs.performance_ready == 'online' }}
+    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'scanner-weekly-matrix') && needs.prepare.outputs.performance_ready == 'online' && (needs.scanner-perf-gate.result == 'success' || !contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'scanner-perf-gate')) }}
     uses: ./.github/workflows/rustfs-scanner-soak.yml
     with:
       chain_manifest: ${{ needs.prepare.outputs.manifest }}
@@ -899,7 +899,7 @@ jobs:
 
   scanner-monthly-soak:
     needs: [prepare, scanner-weekly-matrix]
-    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'scanner-monthly-soak') && needs.prepare.outputs.performance_ready == 'online' }}
+    if: ${{ always() && needs.prepare.result == 'success' && contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'scanner-monthly-soak') && needs.prepare.outputs.performance_ready == 'online' && (needs.scanner-weekly-matrix.result == 'success' || !contains(fromJSON(needs.prepare.outputs.suites || '[]'), 'scanner-weekly-matrix')) }}
     uses: ./.github/workflows/rustfs-scanner-soak.yml
     with:
       chain_manifest: ${{ needs.prepare.outputs.manifest }}

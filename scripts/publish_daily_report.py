@@ -19,7 +19,34 @@ import sys
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+
+
+class BodyPreservingRedirect(HTTPRedirectHandler):
+    """Re-send PUT/POST bodies on 307/308 redirects within the same host.
+
+    urllib drops the body for redirected non-GET methods on 307/308 and raises
+    HTTPError, which fails Contents API PUTs whenever GitHub answers with a
+    routing redirect. Redirects are only followed when the target host matches
+    the original host so the bearer token never leaves api.github.com.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if code not in (307, 308) or req.get_method() in ("GET", "HEAD"):
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+        if urlparse(newurl).netloc != urlparse(req.full_url).netloc:
+            return None
+        return Request(
+            newurl,
+            data=req.data,
+            method=req.get_method(),
+            headers={name: value for name, value in req.header_items() if name.lower() != "host"},
+            origin_req_host=req.origin_req_host,
+            unverifiable=True,
+        )
+
+
+_OPENER = build_opener(BodyPreservingRedirect())
 
 
 API_ROOT = "https://api.github.com"
@@ -357,7 +384,7 @@ def _api_call(method: str, path: str, token: str,
         },
     )
     try:
-        with urlopen(request, timeout=30) as response:
+        with _OPENER.open(request, timeout=30) as response:
             return json.loads(response.read().decode("utf-8"))
     except HTTPError as exc:
         if method == "GET" and exc.code == 404:

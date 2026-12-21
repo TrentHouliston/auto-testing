@@ -291,7 +291,10 @@ jobs:
           } > "${REPORT_FILE}"
 
       - name: Upload benchmark report (reports/YYYY-MM-DD.md)
-        if: ${{ always() && steps.benchmark.outcome == 'success' }}
+        # Land the report even when the benchmark failed after retries: the
+        # report generator embeds the partial summary (parsed rounds) so the
+        # measured sizes are never lost with the run.
+        if: ${{ always() && steps.chain_report.outcome == 'success' }}
         timeout-minutes: 2
         continue-on-error: true
         env:
