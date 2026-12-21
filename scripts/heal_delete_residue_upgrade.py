@@ -155,6 +155,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--beta7-bin", type=Path, required=True)
     parser.add_argument("--rustfs-bin", type=Path, required=True)
+    parser.add_argument("--ecstore-test-bin", type=Path, help="Also check on-disk legacy reservation ownership")
     args = parser.parse_args()
     run(args.beta7_bin, args.rustfs_bin)
+    if args.ecstore_test_bin is not None:
+        if __package__:
+            from .storage_cleanup_regressions import run as run_storage
+        else:
+            from storage_cleanup_regressions import run as run_storage
+        run_storage(CASE, args.ecstore_test_bin)
     print(json.dumps({"case": CASE, "status": "passed"}))

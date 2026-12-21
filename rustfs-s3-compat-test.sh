@@ -3752,6 +3752,9 @@ test_s3c1206() (
   aws_run s3api get-object --bucket "${src}" --key f "${TEST_TMP}/s3c1206-restored.bin"
   assert_aws_ok && cmp -s "${input}" "${TEST_TMP}/s3c1206-restored.bin" || { echo "restored readback differs or failed"; return 1; }
   echo "RestoreObject completed and the archived payload matched"
+  if [ -n "${S3C_1206_ECSTORE_TEST_BIN:-}" ]; then
+    python3 -B "${SCRIPT_DIR}/scripts/storage_cleanup_regressions.py" --case S3C-1206 --test-bin "${S3C_1206_ECSTORE_TEST_BIN}" || return 1
+  fi
 )
 
 # ---------- 13. Error semantics ----------
@@ -3826,7 +3829,10 @@ test_s3c1305() {
   aws_run s3api get-object --bucket "s3c1305-b1" --key f ${TEST_TMP}/s3c-dl
   assert_aws_ok || return 1
   cmp -s "${TEST_TMP}/s3c-dl" "${TEST_TMP}/s3c-v" || { echo "concurrent overwrite produced torn object"; return 1; }
-  rm_bucket "s3c1305-b1"
+  rm_bucket "s3c1305-b1" || return 1
+  if [ -n "${S3C_1305_MACOS_RUSTFS_BIN:-}" ]; then
+    python3 -B "${SCRIPT_DIR}/scripts/macos_overwrite_restart.py" --rustfs-bin "${S3C_1305_MACOS_RUSTFS_BIN}" || return 1
+  fi
 }
 
 # ---------- 14. Snowball auto-extract (SNW-*) ----------

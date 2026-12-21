@@ -251,6 +251,21 @@ Run `python3 scripts/heal_timeout_followup.py --rustfs-bin /absolute/path/to/rus
 
 Run `python3 -B scripts/heal_delete_residue_upgrade.py --beta7-bin /path/to/rustfs-beta7 --rustfs-bin /path/to/candidate` with Python 3.10+ and the standard library. The candidate runs with `RUSTFS_SCANNER_ENABLED=false` so the startup scanner cannot initialize the bucket before its first admin request. Case `admin.delete-residue-legacy-upgrade` covers [rustfs/rustfs#10307](https://github.com/rustfs/rustfs/issues/10307). It creates four buckets on a temporary single drive with RustFS 1.0.0-beta.7. Both plain and versioned buckets receive independent list-first and inspect-first requests after upgrade. The first request must persist a non-nil incarnation, both operations must return the same UUID across restart, and discard without a matching fingerprint must return HTTP 412. The case checks the original bytes, version IDs and versioning configuration after the refused discard and after restart. Run `python3 -B -m unittest test_heal_delete_residue_upgrade.py` to test these checks without binaries.
 
+## Isolated storage regressions
+
+These checks use fresh local data and Python 3.10+ with the standard library. Run them from the repository root with a candidate you built. They supplement the endpoint and fleet checks. A local pass only covers the named fixtures.
+
+On macOS, run `python3 -B scripts/macos_overwrite_restart.py --rustfs-bin /path/to/rustfs` or set `S3C_1305_MACOS_RUSTFS_BIN` when running S3C-1305. The companion overwrites keys whose backup paths are 1,017 and 1,036 bytes, checks the data before and after a server restart, and rejects leftover backups.
+
+For native fixtures, build the library test executable in the candidate RustFS checkout with `cargo test -p rustfs-ecstore --features test-util --lib --no-run --locked` or `cargo test -p rustfs-scanner --lib --no-run --locked`. Pass the executable printed by Cargo to `python3 -B scripts/storage_cleanup_regressions.py --case CASE --test-bin /path/to/test-executable`. The runner lists and runs each exact test, rejects missing or ignored tests, and checks that the executable did not change.
+
+| CASE | Library | Additional checks |
+|---|---|---|
+| `USAGE-04` | scanner on macOS | Count one object and its exact bytes next to a legacy rollback directory, then resume from the directory checkpoint. |
+| `admin.delete-residue-legacy-upgrade` | ecstore | Preserve the shard, child and recovery records in a shared directory. Reclaim a dedicated reservation. Also available via `--ecstore-test-bin` on the upgrade script. |
+| `storage.overwrite-cleanup-restart` | ecstore | Retry current PUT and multipart receipts, ignore stale receipts, read the replacement and a child named after the old shard directory after reopening. |
+| `S3C-1206` | ecstore | Keep a newer restore or PUT intact, retire only a matching local copy, and read the original bytes from the mock tier after reopening. Set `S3C_1206_ECSTORE_TEST_BIN` to include it with the compatibility case. |
+
 ## Scanner prefix usage cache invalidation
 
 Run `python3 scripts/scanner_prefix_usage_invalidation.py --rustfs-bin /absolute/path/to/rustfs` with Python 3.10+ (stdlib only). The `scanner.prefix-usage-invalidation` case starts a four-disk scanner-enabled instance, warms the 30-second prefix usage cache on `GET /rustfs/admin/v3/usage/{bucket}?prefix=alpha/`, mutates `alpha/` with PUT and DELETE, waits on `/rustfs/admin/v3/datausageinfo` for each certified scanner cycle without touching the prefix cache, checks that concurrent readers converge well within the 30-second cache TTL without regressing to stale cached values, and verifies unrelated sibling prefixes stay exact. Run `python3 -B -m unittest test_scanner_prefix_usage_invalidation.py` to check the response and monotonicity verifiers without a RustFS binary.
