@@ -62,7 +62,7 @@ ROUND=0
 PARSED_ROUNDS=0
 FAILED_ROUNDS=0
 CONSECUTIVE_FAILURES=0
-ABORT_REASON=aborted
+ABORT_REASON=""
 
 # --parse-only <result-dir>: parse an existing result dir (${method}_${size}.txt) without running
 # Only round files with a successful terminal execution status can be certified.
@@ -124,6 +124,7 @@ round_error_lines() {
 record_round() {
   local method="$1" size="$2" file="$3" verdict="$4" reason="$5" warp_rc="$6" capture_rc="$7" elapsed="$8"
   local reported=0 errors=0
+  local receipt="${file%.txt}.s3.json"
   if [[ "${verdict}" != NOT_RUN && -f "${file}" ]]; then
     grep -q '^Report: ' "${file}" && reported=1
     errors=$(round_error_lines "${file}")
@@ -136,8 +137,8 @@ record_round() {
     [[ "${reported}" == 0 ]] || reason=killed_after_report
   fi
   local lifecycle=$'unknown\tunknown\tunknown\tunknown\tunknown\tunknown\tunknown\tunknown'
-  if [[ -f "${RESULT_DIR}/${method}_${size}.s3.json" ]]; then
-    lifecycle=$(python3 "${S3_HELPER}" fields --state "${RESULT_DIR}/${method}_${size}.s3.json" 2>/dev/null) || lifecycle=$'unknown\tunknown\tFAIL\tunknown\tunknown\tunknown\tunknown\tunknown'
+  if [[ -n "${file}" && -f "${receipt}" ]]; then
+    lifecycle=$(python3 "${S3_HELPER}" fields --state "${receipt}" 2>/dev/null) || lifecycle=$'unknown\tunknown\tFAIL\tunknown\tunknown\tunknown\tunknown\tunknown'
   fi
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "${method}" "${size}" "${verdict}" "${reason}" "${warp_rc}" "${capture_rc}" "${elapsed}" "${reported}" "${errors}" "${lifecycle}" >> "${ROUNDS_TSV}"
@@ -190,7 +191,7 @@ parse_round() {
   fi
   if grep -q '^RustFS lifecycle schema: 1$' "$file"; then
     local lifecycle bucket prepare cleanup cleanup_errors remaining http_503 request_failures had_cleanup_errors
-    lifecycle=$(python3 "${S3_HELPER}" fields --state "${RESULT_DIR}/${method}_${size}.s3.json" 2>/dev/null) || lifecycle=""
+    lifecycle=$(python3 "${S3_HELPER}" fields --state "${file%.txt}.s3.json" 2>/dev/null) || lifecycle=""
     IFS=$'\t' read -r bucket prepare cleanup cleanup_errors remaining http_503 request_failures had_cleanup_errors <<< "${lifecycle}"
     if [[ "${prepare}" != PASS || "${cleanup}" != PASS || "${remaining}" != 0 ]]; then
       PARSE_FAILURE_REASON=cleanup_unverified
@@ -413,7 +414,7 @@ for method in "${METHODS[@]}"; do
     if ! timeout --signal=TERM --kill-after=5 30 python3 "${S3_HELPER}" prepare --endpoint "${S3_ENDPOINT}" --prefix "${BUCKET}" \
       --state "${state_file}" --events "${events_file}" --budget 30 > "${RESULT_DIR}/${method}_${size}.prepare.log" 2>&1; then
       FAILED_ROUNDS=$((FAILED_ROUNDS + 1))
-      record_round "${method}" "${size}" "" FAIL setup_failed 125 0 "$(( $(date +%s) - start_epoch ))"
+      record_round "${method}" "${size}" "${outfile}" FAIL setup_failed 125 0 "$(( $(date +%s) - start_epoch ))"
       ABORT_REASON=setup_failed
       log "ABORT round=${ROUND} reason=setup_failed"
       break 2
@@ -466,6 +467,7 @@ for method in "${METHODS[@]}"; do
       fi
       if [[ "${MAX_CONSECUTIVE_FAILURES}" =~ ^[1-9][0-9]*$ ]] \
         && (( CONSECUTIVE_FAILURES >= MAX_CONSECUTIVE_FAILURES )); then
+        ABORT_REASON=aborted
         log "ABORT consecutive_failures=${CONSECUTIVE_FAILURES} limit=${MAX_CONSECUTIVE_FAILURES}"
         break 2
       fi
@@ -488,7 +490,8 @@ for method in "${METHODS[@]}"; do
   done
 done
 
-# ---- Retry phase: re-test failed or unexecuted rounds so the report completes ----
+# Retry failed rounds only after a complete matrix. An explicit abort is final.
+# Return 2 if setup or cleanup cannot finish, so no more buckets are started.
 # Each retry round runs the same prepare/warp/cleanup/parse pipeline as the main
 # loop with per-attempt file names. A passing retry replaces the failed verdict
 # (rounds.tsv is collapsed to the latest verdict per method/size below) and the
@@ -510,13 +513,11 @@ retry_round() {
   active_state="${state_file}"
   active_events="${events_file}"
   if ! timeout --signal=TERM --kill-after=5 30 python3 "${S3_HELPER}" prepare --endpoint "${S3_ENDPOINT}" --prefix "${BUCKET}" \
-    --state "${state_file}" --events "${events_file}" --budget 30 > "${RESULT_DIR}/${method}_${size}.retry${attempt}.prepare.log" 2>&1; then
-    record_round "${method}" "${size}" "" FAIL retry_setup_failed 125 0 "$(( $(date +%s) - start_epoch ))"
-    active_state=""
-    active_events=""
-    return 1
+    --state "${state_file}" --events "${events_file}" --budget 30 > "${RESULT_DIR}/${method}_${size}.retry${attempt}.prepare.log" 2>&1 ||
+      ! round_bucket=$(python3 "${S3_HELPER}" bucket --state "${state_file}"); then
+    record_round "${method}" "${size}" "${outfile}" FAIL retry_setup_failed 125 0 "$(( $(date +%s) - start_epoch ))"
+    return 2
   fi
-  round_bucket=$(python3 "${S3_HELPER}" bucket --state "${state_file}") || { active_state=""; active_events=""; return 1; }
   retry_warp_args=("${method}" \
     --host "${HOST}" \
     --bucket "${round_bucket}" \
@@ -544,11 +545,6 @@ retry_round() {
   active_events=""
   end_epoch=$(date +%s)
   printf '\nRustFS lifecycle schema: 1\nRustFS round status: warp=%s capture=%s\n' "${rc}" "${capture_rc}" >> "${outfile}" || capture_rc=1
-  # parse_round and record_round read the canonical state file name; publish the
-  # retry receipt there so the lifecycle check sees this attempt's bucket.
-  if [[ ${cleanup_rc} -eq 0 && -f "${state_file}" ]]; then
-    cp -f "${state_file}" "${RESULT_DIR}/${method}_${size}.s3.json" || true
-  fi
   PARSE_FAILURE_REASON=warp_exit
   [[ ${capture_rc} -eq 0 ]] || PARSE_FAILURE_REASON=output_capture
   [[ ${cleanup_rc} -eq 0 ]] || PARSE_FAILURE_REASON=cleanup_unverified
@@ -561,6 +557,7 @@ retry_round() {
   fi
   log "RETRY_RESULT method=${method} size=${size} attempt=${attempt} verdict=FAIL reason=${PARSE_FAILURE_REASON} rc=${rc} elapsed=$((end_epoch - start_epoch))s"
   record_round "${method}" "${size}" "${outfile}" FAIL "${PARSE_FAILURE_REASON}" "${rc}" "${capture_rc}" "$((end_epoch - start_epoch))"
+  [[ ${cleanup_rc} -eq 0 ]] || return 2
   return 1
 }
 
@@ -569,7 +566,7 @@ RETRY_ATTEMPTS="${WARP_RETRY_ATTEMPTS:-2}"
 RETRY_MAX_ROUNDS="${WARP_RETRY_MAX_ROUNDS:-8}"
 [[ "${RETRY_MAX_ROUNDS}" =~ ^[0-9]+$ ]] || RETRY_MAX_ROUNDS=8
 
-if (( RETRY_ATTEMPTS > 0 )) && (( FAILED_ROUNDS > 0 )); then
+if [[ -z "${ABORT_REASON}" ]] && (( RETRY_ATTEMPTS > 0 && FAILED_ROUNDS > 0 )); then
   mapfile -t RETRY_PENDING < <(awk -F '\t' 'NR>1 { key=$1"/"$2; if (!(key in seen)) { seen[key]=1; if ($3 != "PASS") print $1"\t"$2 } }' "${ROUNDS_TSV}")
   if (( ${#RETRY_PENDING[@]} > RETRY_MAX_ROUNDS )); then
     log "RETRY_SKIPPED pending=${#RETRY_PENDING[@]} limit=${RETRY_MAX_ROUNDS} reason=too_many_failed_rounds"
@@ -579,7 +576,12 @@ if (( RETRY_ATTEMPTS > 0 )) && (( FAILED_ROUNDS > 0 )); then
       (( ${#RETRY_NOW[@]} > 0 )) || break
       log "RETRY_START attempt=${RETRY_ATTEMPT}/${RETRY_ATTEMPTS} rounds=${#RETRY_NOW[@]} combos=${RETRY_NOW[*]}"
       for combo in "${RETRY_NOW[@]}"; do
-        retry_round "${combo%%/*}" "${combo##*/}" "${RETRY_ATTEMPT}" || true
+        retry_round "${combo%%/*}" "${combo##*/}" "${RETRY_ATTEMPT}" || {
+          if [[ $? -eq 2 ]]; then
+            log "ABORT retry=${RETRY_ATTEMPT} combo=${combo}"
+            break 2
+          fi
+        }
         sleep "${SLEEP_BETWEEN_ROUNDS}"
       done
     done

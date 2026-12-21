@@ -40,6 +40,7 @@ class PerformanceResultTests(unittest.TestCase):
   [[ "$noclear" == 1 ]] || return 23
   [[ "$method" == put && "$objects" == 0 || "$method" != put && "$objects" == 1 ]] || return 21
   printf 'diagnostic %s %s\n' "$method" "$size" >&2
+  if [[ "$mode" == fail-once && $(wc -l < "$FAKE_WARP_CALLS") -eq 1 ]]; then return 42; fi
   if [[ "$mode" == fail || "$mode" == mixed-failure && "$method" == put ]]; then return 42; fi
   if [[ "$mode" == hang ]]; then sleep 30; fi
   if [[ "$mode" == brief-hang ]]; then sleep 1; fi
@@ -75,7 +76,11 @@ class Client:
     def __init__(self):
         self.keys = ["leftover"] if os.environ.get("FAKE_S3_MODE") == "cleanup-recovered" else []
         self.deletes = 0
+    def failed_retry(self, step):
+        calls = Path(os.environ["FAKE_WARP_CALLS"])
+        return os.environ.get("FAKE_S3_MODE") == step and calls.exists() and len(calls.read_text().splitlines()) == 2
     def create_bucket(self, **kw):
+        if self.failed_retry("retry-setup"): raise RuntimeError("blocked on retry")
         if os.environ.get("FAKE_S3_MODE") == "setup-failure": raise RuntimeError("blocked")
         if os.environ.get("FAKE_S3_MODE") == "setup-wait":
             Path(os.environ["FAKE_S3_SETUP_STARTED"]).touch()
@@ -94,6 +99,7 @@ class Client:
     def list_multipart_uploads(self, **kw):
         return {"Uploads": [], "ResponseMetadata": {"HTTPStatusCode": 200}}
     def delete_bucket(self, **kw):
+        if self.failed_retry("retry-cleanup"): raise RuntimeError("blocked on retry")
         if os.environ.get("FAKE_S3_MODE") == "cleanup-failure": raise RuntimeError("blocked")
         return {"ResponseMetadata": {"HTTPStatusCode": 204}}
 def client(*args, **kwargs): return Client()
@@ -117,10 +123,18 @@ def client(*args, **kwargs): return Client()
             rows = list(csv.DictReader(stream, delimiter="\t"))
         return result, rows
 
-    def assert_diagnostics(self, expected):
-        self.assertEqual(len(self.calls.read_text().splitlines()), expected)
+    def assert_diagnostics(self, expected, retried=()):
+        calls = self.calls.read_text().splitlines()
         outputs = list(self.results.glob("*.txt"))
-        self.assertEqual(len(outputs), expected)
+        original = [path.stem.replace("_", " ") for path in outputs if ".retry" not in path.name]
+        self.assertEqual(len(original), expected)
+        self.assertCountEqual(calls[:expected], original)
+        failed = [call for call in original if call.split()[0] in retried]
+        self.assertCountEqual(calls[expected:], failed * 2)
+        self.assertCountEqual(
+            [path.name for path in outputs if ".retry" in path.name],
+            [f"{call.replace(' ', '_')}.retry{attempt}.txt" for call in failed for attempt in (1, 2)],
+        )
         for output in outputs:
             self.assertIn("diagnostic", output.read_text())
         self.assertTrue((self.results / "summary.md").is_file())
@@ -171,15 +185,58 @@ def client(*args, **kwargs): return Client()
         result, rows = self.run_benchmark("fail")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(rows, [])
-        self.assert_diagnostics(6)
-        self.assertEqual((self.results / "master.log").read_text().count("rc=42"), 6)
+        self.assert_diagnostics(6, ("get", "put", "mixed"))
+        log = (self.results / "master.log").read_text().splitlines()
+        self.assertEqual(sum("END round=" in line and "rc=42" in line for line in log), 6)
+        self.assertEqual(sum("RETRY_RESULT" in line and "rc=42" in line for line in log), 12)
         self.assertIn("failed=6", (self.results / "summary.md").read_text())
+
+    def test_clean_retry_uses_a_fresh_bucket_and_counts_one_result(self):
+        result, rows = self.run_benchmark("fail-once", WARP_METHODS="get", WARP_SIZES="1KiB")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(self.calls.read_text().splitlines(), ["get 1KiB", "get 1KiB"])
+        buckets = self.buckets.read_text().splitlines()
+        self.assertEqual(len(set(buckets)), 2)
+        evidence, = self.round_evidence()
+        self.assertEqual(evidence["verdict"], "PASS")
+        self.assertEqual(evidence["bucket"], buckets[1])
+        self.assertEqual(evidence["cleanup"], "PASS")
+
+        for suffix, bucket in zip(("", ".retry1"), buckets):
+            receipt = json.loads((self.results / f"get_1KiB{suffix}.s3.json").read_text())
+            self.assertEqual(receipt["bucket"], bucket)
+
+    def test_retry_limits_leave_original_failures_in_place(self):
+        for limits in ({"WARP_RETRY_ATTEMPTS": "0"}, {"WARP_RETRY_MAX_ROUNDS": "1"}):
+            with self.subTest(limits=limits):
+                result, rows = self.run_benchmark("fail", WARP_METHODS="get", WARP_SIZES="1KiB,4KiB", **limits)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(rows, [])
+                self.assert_diagnostics(2)
+                self.assertEqual([row["verdict"] for row in self.round_evidence()], ["FAIL", "FAIL"])
+
+    def test_retry_setup_or_cleanup_failure_stops_the_remaining_retries(self):
+        for mode, count, reason in (("retry-setup", 2, "retry_setup_failed"),
+                                    ("retry-cleanup", 2, "cleanup_unverified")):
+            with self.subTest(mode=mode):
+                result, rows = self.run_benchmark("fail", FAKE_S3_MODE=mode, WARP_METHODS="get",
+                                                  WARP_SIZES="1KiB,4KiB" if mode == "retry-setup" else "1KiB")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(rows, [])
+                self.assertEqual(len(self.calls.read_text().splitlines()), count)
+                evidence = self.round_evidence()
+                self.assertEqual(sum(row["reason"] == reason for row in evidence), 1)
+                self.assertTrue(all(row["verdict"] == "FAIL" for row in evidence))
+                if mode == "retry-cleanup":
+                    self.assertEqual(evidence[0]["cleanup"], "FAIL")
+                    self.assertEqual(evidence[0]["bucket"], self.buckets.read_text().splitlines()[-1])
 
     def test_failure_between_successes_remains_failed(self):
         result, rows = self.run_benchmark("mixed-failure")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual([row["method"] for row in rows], ["get", "get", "mixed", "mixed"])
-        self.assert_diagnostics(6)
+        self.assert_diagnostics(6, ("put",))
         self.assertIn("failed=2", (self.results / "summary.md").read_text())
 
     def test_failed_output_capture_is_not_a_successful_round(self):
@@ -188,7 +245,7 @@ def client(*args, **kwargs): return Client()
         result, rows = self.run_benchmark()
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(rows, [])
-        self.assert_diagnostics(6)
+        self.assert_diagnostics(6, ("get", "put", "mixed"))
         self.assertEqual((self.results / "master.log").read_text().count("capture_rc=23"), 6)
 
     def test_zero_exit_with_missing_metrics_is_not_a_result(self):
@@ -198,7 +255,7 @@ def client(*args, **kwargs): return Client()
                 result, rows = self.run_benchmark(mode)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(len(rows), 4 if mode.startswith("missing-mixed-") else 0)
-                self.assert_diagnostics(6)
+                self.assert_diagnostics(6, ("mixed",) if mode.startswith("missing-mixed-") else ("get", "put", "mixed"))
 
     def test_stuck_round_is_hard_timed_out_and_fails_the_run(self):
         result, rows = self.run_benchmark(
@@ -248,7 +305,7 @@ def client(*args, **kwargs): return Client()
         result, rows = self.run_benchmark(FAKE_S3_MODE="cleanup-recovered")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(rows, [])
-        self.assertEqual(len(self.calls.read_text().splitlines()), 6)
+        self.assert_diagnostics(6, ("get", "put", "mixed"))
         for row in self.round_evidence():
             self.assertEqual(row["verdict"], "FAIL")
             self.assertEqual(row["reason"], "cleanup_errors")
