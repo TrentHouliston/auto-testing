@@ -2727,13 +2727,17 @@ test_s3c704() {
   printf '%s' "${AWS_OUT}" | jq -e '.Rules[0].ID == "expire1" and .Rules[0].Expiration.Days == 30' >/dev/null \
     || { echo "lifecycle rule mismatch: ${AWS_OUT}"; return 1; }
 
-  local previous="${AWS_OUT}"
-  _s3c704_reject_rule() {
-    local id="$1" expected="$2" filter="$3" expiration="$4" md5 code
+  local previous="${AWS_OUT}" code
+  _s3c704_put_rule() {
+    local id="$1" filter="$2" expiration="$3" md5
     printf '<LifecycleConfiguration><Rule><ID>%s</ID><Status>Enabled</Status>%s<Expiration>%s</Expiration></Rule></LifecycleConfiguration>' \
       "${id}" "${filter}" "${expiration}" > "${TEST_TMP}/s3c704.xml" || return 1
     md5="$(openssl dgst -md5 -binary "${TEST_TMP}/s3c704.xml" | openssl base64 -A)" || return 1
-    code="$(s3_signed_curl PUT "/s3c704-b1?lifecycle" -H 'Content-Type: application/xml' -H "Content-MD5: ${md5}" --data "${TEST_TMP}/s3c704.xml")" || return 1
+    s3_signed_curl PUT "/s3c704-b1?lifecycle" -H 'Content-Type: application/xml' -H "Content-MD5: ${md5}" --data "${TEST_TMP}/s3c704.xml"
+  }
+  _s3c704_reject_rule() {
+    local id="$1" expected="$2" code
+    code="$(_s3c704_put_rule "${id}" "$3" "$4")" || return 1
     [ "${code}" = 400 ] && grep -Fq "<Code>${expected}</Code>" "${TEST_TMP}/curl.out" \
       || { echo "${id} did not return ${expected} (HTTP ${code})"; return 1; }
     aws_run s3api get-bucket-lifecycle-configuration --bucket "s3c704-b1"
@@ -2749,6 +2753,14 @@ test_s3c704() {
   _s3c704_reject_rule split-date InvalidArgument '<Filter/>' '<Date>2031-01-01T00:00:00Z<![CDATA[.5]]></Date>' || return 1
   _s3c704_reject_rule bad-separator InvalidArgument '<Filter/>' '<Date>2031-01-01X00:00:00Z</Date>' || return 1
   _s3c704_reject_rule sub-nanosecond InvalidArgument '<Filter/>' '<Date>2031-01-01T00:00:00.0000000001Z</Date>' || return 1
+  _s3c704_reject_rule split-flag MalformedXML '<Filter/>' '<ExpiredObjectDeleteMarker>true<![CDATA[x]]></ExpiredObjectDeleteMarker>' || return 1
+
+  code="$(_s3c704_put_rule scoped '<Filter><Prefix><![CDATA[logs/archive/]]></Prefix></Filter>' '<Days>30</Days>')" || return 1
+  [ "${code}" = 200 ] || { echo "CDATA prefix PUT returned HTTP ${code}"; return 1; }
+  aws_run s3api get-bucket-lifecycle-configuration --bucket "s3c704-b1"
+  assert_aws_ok || return 1
+  jq -e '(.Rules | length) == 1 and .Rules[0].ID == "scoped" and .Rules[0].Filter.Prefix == "logs/archive/"' <<<"${AWS_OUT}" >/dev/null \
+    || { echo "lifecycle prefix lost CDATA"; return 1; }
 
   aws_run s3api put-bucket-lifecycle-configuration --bucket "s3c704-b1" \
     --lifecycle-configuration '{"Rules":[{"ID":"all","Status":"Enabled","Filter":{},"Expiration":{"Days":7}}]}'
