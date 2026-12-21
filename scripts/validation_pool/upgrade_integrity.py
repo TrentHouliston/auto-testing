@@ -186,11 +186,16 @@ class Ledger:
     expiry_pending: dict[str, dict[str, Object]] = field(default_factory=dict)
     uploads: dict[str, PendingUpload] = field(default_factory=dict)
     aborted_uploads: dict[str, str] = field(default_factory=dict)
+    absent: dict[str, list[str]] = field(default_factory=dict)
 
     def verify_endpoint(self, s3, version_aliases=None, *, failures=None, null_tags_use_nil=False):
         verified = 0
         for bucket, records in self.plain.items():
             verified += verify_current(s3, bucket, records, optional=self.expiry_pending.get(bucket), failures=failures)
+        for bucket, keys in self.absent.items():
+            for key in keys:
+                with record_integrity_failure(failures, "deleted-object", bucket, key=key):
+                    expect_absent(s3, bucket, key)
         for bucket, versions in self.versions.items():
             with record_integrity_failure(failures, "versioning", bucket):
                 require(
