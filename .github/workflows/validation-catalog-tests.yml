@@ -6,6 +6,9 @@ on:
       - validation-cases.json
       - validation-migration-review.json
       - rustfs-s3-compat-test.sh
+      - scripts/macos_overwrite_restart.py
+      - scripts/storage_cleanup_regressions.py
+      - scripts/test_storage_companions.py
       - scripts/validation_migration_review.py
       - scripts/validation_catalog.py
       - scripts/validation_report.py
@@ -111,6 +114,9 @@ on:
       - validation-cases.json
       - validation-migration-review.json
       - rustfs-s3-compat-test.sh
+      - scripts/macos_overwrite_restart.py
+      - scripts/storage_cleanup_regressions.py
+      - scripts/test_storage_companions.py
       - scripts/validation_migration_review.py
       - scripts/validation_catalog.py
       - scripts/validation_report.py
@@ -223,6 +229,7 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 scripts/validation_catalog.py check
+      - run: python3 -B -m unittest -v scripts.test_storage_companions
       - run: python3 -B scripts/validation_migration_review.py --require-complete
       - run: python3 -m pip install -r scripts/validation_ilm/requirements.txt
       - name: Install network namespace test dependency

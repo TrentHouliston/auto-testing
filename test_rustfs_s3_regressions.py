@@ -564,7 +564,7 @@ test_s3c1004
         self.assertNotEqual(s3c1004_fail_403.returncode, 0)
 
         # S3C-1104: requires --checksum-mode ENABLED across PUT/HEAD/GET + corrupted checksum returns 400
-        s3c1104_ok = run_bash('''
+        checksum_case = '''
 make_test_file() { printf 'hello' > "$1"; }
 aws_run() {
   AWS_CODE=0; AWS_OUT='{}'
@@ -575,15 +575,27 @@ aws_run() {
   elif [ "$2" = head-object ] && [[ "$*" == *"--checksum-mode ENABLED"* ]]; then
     AWS_OUT='{"ChecksumCRC32":"c1==","ChecksumCRC32C":"c2==","ChecksumSHA1":"c3==","ChecksumSHA256":"c4==","ChecksumCRC64NVME":"abc123=="}'
   elif [ "$2" = get-object ] && [[ "$*" == *"--checksum-mode ENABLED"* ]]; then
-    cp "${TEST_TMP}/s3c-v" "${@: -1}"
+    if [[ "$*" == *s3c-after-rejection* && "${DEFECT:-}" == overwrite ]]; then
+      cp "${TEST_TMP}/s3c-replacement" "${@: -1}"
+    else
+      cp "${TEST_TMP}/s3c-v" "${@: -1}"
+    fi
   fi
 }
 s3_signed_curl() {
-  printf '<Error><Code>BadDigest</Code></Error>' > "${TEST_TMP}/curl.out"
+  local code=BadDigest
+  [[ "$*" == *invalid!* ]] && code=InvalidDigest
+  [[ "$*" == *x-amz-sdk-checksum-algorithm* ]] && code=InvalidRequest
+  [[ "${DEFECT:-}" == generic ]] && code=InvalidRequest
+  printf '<Error><Code>%s</Code></Error>' "$code" > "${TEST_TMP}/curl.out"
   printf '400'
 }
 test_s3c1104
-''')
+'''
+        for defect in ("generic", "overwrite"):
+            broken = run_bash(f"DEFECT={defect}\n" + checksum_case)
+            self.assertNotEqual(broken.returncode, 0, defect)
+        s3c1104_ok = run_bash(checksum_case)
         self.assertEqual(s3c1104_ok.returncode, 0, s3c1104_ok.stdout + s3c1104_ok.stderr)
 
     def test_s3c705_versioned_tag_count_after_restart_and_iam_gating(self):

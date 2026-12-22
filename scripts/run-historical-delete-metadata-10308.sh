@@ -14,7 +14,9 @@ if ! git ls-files --error-unmatch crates/ecstore/src/set_disk/ops/delete_recover
 fi
 
 for test in historical_delete_metadata_split_preserves_external_shards \
-            historical_delete_metadata_subquorum_preserves_protected_inline_backups; do
+            historical_delete_metadata_subquorum_preserves_protected_inline_backups \
+            historical_delete_metadata_split_commits_unqualified_delete \
+            historical_delete_metadata_subquorum_commits_matching_inline_backups; do
   cargo nextest run --locked -p rustfs-ecstore --lib --no-tests fail \
     -E "test(=set_disk::ops::delete_recovery::tests::$test)"
 done

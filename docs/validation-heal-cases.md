@@ -11,6 +11,12 @@ Run `scripts/validation_heal/protected_overwrite_backup_docker.sh <local-rustfs-
 
 Run `scripts/validation_heal/delete_legacy_ambiguous_docker.sh <local-rustfs-image>` with Docker, curl with SigV4 support, jq, OpenSSL, and Python 3 (or `scripts/run-heal-legacy-ambiguous-9669.sh <rustfs-checkout>` for native RustFS crate tests, or `RUSTFS_BIN=<path> pytest test_heal_delete_legacy_ambiguous_9669.py` against a local binary). The Docker case uses three disposable peers with three drives each (`EC:3`). It records a durable partial-write MRF responsibility, deletes the object (`0/N` live `xl.meta`, S3 `HEAD` 404), and seeds a separate unjournaled `TxB` `xl.meta.bkp` on one drive. MRF must park the responsibility as `blocked_delete_legacy_ambiguous` with `heldCount >= 1` and stop re-dispatching, reject `acceptUnverifiedRisk` (HTTP 400), preserve `xl.meta.bkp` byte-for-byte, emit keyed `heal_storage_repair_op` (`result="failed"`) and `heal_scheduler_state` (`state="blocked_delete_legacy_ambiguous"`) logs once within the 15-minute suppression window, and converge cleanly after the operator removes `TxB` residue and calls `recheck`. See rustfs/rustfs#9669.
 
+## HEAL-10671: Replacement after a quorum delete leaves remnants
+
+Run `scripts/validation_heal/replacement_remnants_docker.sh <local-rustfs-image>` with Docker, Bash, curl with SigV4 support, jq and OpenSSL. The image must provide `sh` and `rustfs` on PATH and a CA bundle from `ca-certificates` or `SSL_CERT_FILE`. Even the initial HTTP format probe builds an internode client that requires trust roots. Three disposable peers use separate tmpfs mounts and EC:1, with `RUSTFS_HEAL_REPLACEMENT_MOUNT_ROOTS=/disk` and disk checks enabled. After acknowledged bucket and IAM deletes, the case recreates the empty directory and the original user, mapping and policy shards on node 3 only. It then restarts node 1 on a blank mount. This isolates the recovery problem in rustfs/rustfs#10671 without relying on a particular restart race.
+
+Within 180 seconds the cluster must report a verified completion for the exact replacement slot. Check the target for the live object and IAM format before GET, then require byte-for-byte object reads and absent deleted resources through every node. A fresh IAM write through the replacement must succeed. The runner saves the image ID, recovery response and peer logs in its printed evidence directory. This case does not establish how the remnants first arose, prove scanner cleanup or simulate persistent filesystem failures.
+
 <a id="A01"></a>
 
 ## A01: heal.admin-healthy-noop
@@ -641,7 +647,7 @@ First save the failure scene and the physical and state evidence, stop this case
 
 Manually review after each item satisfies the design's common contract, that branch's steps, and the additional assertions. Missing resources are BLOCKED, a window miss is NOT_OBSERVED, a product error is FAIL, and a tool or recovery error is INFRA_ERROR; a case that did not run is not recorded as PASS.
 
-For rustfs/rustfs#10308, run `scripts/run-historical-delete-metadata-10308.sh <rustfs-checkout>` on a candidate that contains the two native cases. The EC 12+4 fixture checks the distinct diagnostic for the live/marker split and verifies that HEAD absence cannot authorize deletion of an inline object with legacy backups. The tests compare on-disk evidence before and after DELETE and locked heal. Record this run as native coverage.
+For rustfs/rustfs#10308, run `scripts/run-historical-delete-metadata-10308.sh <rustfs-checkout>` and record all four EC 12+4 results as native coverage. The negative cases must preserve external shards when a split cannot be resolved and retain protected rollback backups even when HEAD reports absence. The positive cases require an unqualified DELETE to commit for an eligible live/marker split (11 live, 1 null marker, 4 absent) and an eligible inline object (10 live, 6 absent, 8 matching backups). Each test must run by its exact name so a missing case fails the run.
 
 <a id="C08"></a>
 

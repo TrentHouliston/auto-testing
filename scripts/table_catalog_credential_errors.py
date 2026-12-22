@@ -45,7 +45,7 @@ def assume_role(owner, duration):
 def check_catalog(client, prefixes, expected, label):
     for prefix in prefixes:
         path = f"{prefix.rstrip('/')}/v1/config"
-        response = client.request("GET", path)
+        response = client.request("GET", path, service="s3tables")
         require_status(response, expected, f"{label} {path}")
         if expected == 401:
             error = response.json().get("error", {})

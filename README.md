@@ -149,6 +149,12 @@ Run `python3 -B -m unittest test_s3_veeam_sosapi_capacity.py` to check the respo
 
 Run `scripts/validation_capacity/degraded_capacity.sh <locally available Linux RustFS candidate image>` with Docker Compose, Bash, curl with SigV4 support, OpenSSL, and jq. The `admin.degraded-capacity` case starts a disposable four-node EC 12+4 cluster, captures the healthy usable total, stops one peer, and waits for its four inventory records to report missing capacity. A degraded S3 PUT must still succeed and return the exact bytes on GET. The admin API must continue reporting the same usable total with cached provenance and mark used/free capacity partial. After the peer rejoins, both capacity values must report live provenance and the returning node must serve the acknowledged payload. The runner retains response evidence and removes its cluster. [Reported capacity drop](https://github.com/rustfs/rustfs/issues/10270).
 
+## S3 compatibility checks
+
+Leave `RUSTFS_S3_STRICT_CHECKS` unset for the standard compatibility run. Set a comma-separated subset of `region,payload-sha256,catalog-service,paths` for a strict run. The S3 and table launchers pass the selection to their test nodes. When targeting an existing endpoint, use the same selection as the server.
+
+S3C-1409 checks empty signing regions, S3C-1411 checks ambiguous keys, operation hints and multi-delete, and S3C-1412 distinguishes payload digests from checksums. Rejected mutations must preserve the original bytes. TBL-106 exercises both catalog prefixes with `s3tables` and checks whether `s3` is still accepted.
+
 ## S3 request ID parity
 
 Run `python3 scripts/s3_request_id_parity.py --rustfs-bin /absolute/path/to/rustfs` with Python 3.10+ and boto3. The case checks the two request ID headers on a successful GET and a missing object, the ID in the error XML, and the matching HTTP completion event for each request.
@@ -246,6 +252,25 @@ Run `python3 scripts/mrf_long_root_refresh.py --rustfs-bin /absolute/path/to/rus
 ## Admin heal timeout follow-up admission
 
 Run `python3 scripts/heal_timeout_followup.py --rustfs-bin /absolute/path/to/rustfs` with Python 3.10+ (stdlib only). The `admin.heal-timeout-followup` case starts a four-disk instance with `RUSTFS_HEAL_TASK_TIMEOUT_SECS=0`, confirms a non-`forceStart` cluster heal terminates as `stopped` (`aborted`/`deadline`) and retires its pending `root-heal-<token>.json` into a durable `Timeout` terminal receipt, checks that a follow-up non-`forceStart` admin heal returns HTTP 200 instead of HTTP 409 `already_running`, and then restarts the same volume with `RUSTFS_HEAL_TASK_TIMEOUT_SECS=60` to verify the timed-out receipt survives restart while a fresh non-`forceStart` heal finishes cleanly. Run `python3 -B -m unittest test_heal_timeout_followup.py` to check the SigV4 query signing, response verifiers, and journal checks without a RustFS binary.
+
+## Delete-residue checks after upgrading beta.7 buckets
+
+Run `python3 -B scripts/heal_delete_residue_upgrade.py --beta7-bin /path/to/rustfs-beta7 --rustfs-bin /path/to/candidate` with Python 3.10+ and the standard library. The candidate runs with `RUSTFS_SCANNER_ENABLED=false` so the startup scanner cannot initialize the bucket before its first admin request. Case `admin.delete-residue-legacy-upgrade` covers [rustfs/rustfs#10307](https://github.com/rustfs/rustfs/issues/10307). It creates four buckets on a temporary single drive with RustFS 1.0.0-beta.7. Both plain and versioned buckets receive independent list-first and inspect-first requests after upgrade. The first request must persist a non-nil incarnation, both operations must return the same UUID across restart, and discard without a matching fingerprint must return HTTP 412. The case checks the original bytes, version IDs and versioning configuration after the refused discard and after restart. Run `python3 -B -m unittest test_heal_delete_residue_upgrade.py` to test these checks without binaries.
+
+## Isolated storage regressions
+
+These checks use fresh local data and Python 3.10+ with the standard library. Run them from the repository root with a candidate you built. They supplement the endpoint and fleet checks. A local pass only covers the named fixtures.
+
+On macOS, run `python3 -B scripts/macos_overwrite_restart.py --rustfs-bin /path/to/rustfs` or set `S3C_1305_MACOS_RUSTFS_BIN` when running S3C-1305. The companion overwrites keys whose backup paths are 1,017 and 1,036 bytes, checks the data before and after a server restart, and rejects leftover backups.
+
+For native fixtures, build the library test executable in the candidate RustFS checkout with `cargo test -p rustfs-ecstore --features test-util --lib --no-run --locked` or `cargo test -p rustfs-scanner --lib --no-run --locked`. Pass the executable printed by Cargo to `python3 -B scripts/storage_cleanup_regressions.py --case CASE --test-bin /path/to/test-executable`. The runner lists and runs each exact test, rejects missing or ignored tests, and checks that the executable did not change.
+
+| CASE | Library | Additional checks |
+|---|---|---|
+| `USAGE-04` | scanner on macOS | Count one object and its exact bytes next to a legacy rollback directory, then resume from the directory checkpoint. |
+| `admin.delete-residue-legacy-upgrade` | ecstore | Preserve the shard, child and recovery records in a shared directory. Reclaim a dedicated reservation. Also available via `--ecstore-test-bin` on the upgrade script. |
+| `storage.overwrite-cleanup-restart` | ecstore | Retry current PUT and multipart receipts, ignore stale receipts, read the replacement and a child named after the old shard directory after reopening. |
+| `S3C-1206` | ecstore | Keep a newer restore or PUT intact, retire only a matching local copy, and read the original bytes from the mock tier after reopening. Set `S3C_1206_ECSTORE_TEST_BIN` to include it with the compatibility case. |
 
 ## Scanner prefix usage cache invalidation
 
@@ -686,7 +711,7 @@ In addition to the shell cluster harnesses, zero-dependency Python 3.12 standalo
 | `scripts/s3_compat_regressions.py` | S3 compatibility & wire regressions (`S3C-1408..S3C-1428`); also runnable via `./rustfs-s3-compat-test.sh --suite regressions` | `test_s3_compat_regressions.py` |
 | `scripts/s3_http2_expect_continue.py` | HTTP/2 (`h2` ALPN / `h2c`) `Expect: 100-continue` latency (`< 200ms`) & final PUT contract | `test_s3_http2_expect_continue.py` |
 | `scripts/rolling_upgrade_rollback.py` | Mixed-version rolling upgrade/rollback availability, package `/etc/default/rustfs` preservation, and MinIO adoption (`UPG-501..UPG-504`); also accessible via `./rustfs-upgrade-test.sh --rolling-probe` | `test_rolling_upgrade_rollback.py` |
-| `scripts/ft_degraded_probes.py` | Quorum health, ENOSPC readiness, degraded drive-loss startup, EC:1 rejoin, parity upgrade, and degraded CopyObject (`FT-HEALTH-01..FT-COPY-DEGRADED-01`) | `test_ft_degraded_probes.py` |
+| `scripts/ft_degraded_probes.py` | Quorum health, ENOSPC readiness, degraded drive-loss startup, EC:1 rejoin, parity upgrade, degraded CopyObject, and degraded empty ListParts (`FT-HEALTH-01..FT-LISTPARTS-DEGRADED-01`) | `test_ft_degraded_probes.py` |
 | `scripts/security_hardening_regressions.py` | WORM/Object Lock (`WORM-201..206`), IAM/STS/OIDC/presign/ReDoS (`SEC-201..218`), and KMS (`KMS-610..612`) contracts | `test_security_hardening_regressions.py` |
 | `scripts/storage_enterprise_regressions.py` | Quota v2 & raw movement (`STOR-138..140`), S3 Tables/Vectors (`TBL-108..113`), Notifications/Audit (`EVT-109..112`, `AUD-108`), and Replication (`SITE-107..109`, `REP-112..113`) | `test_storage_enterprise_regressions.py` |
 | `scripts/replica_delete_marker_redelivery.py` | Re-delivered replica delete-marker creation keeps the marker, and a marker purge still removes it (`REP-114`); also run by `./rustfs-replication-test.sh --suite bucket` against the target site | `test_replica_delete_marker_redelivery.py` |
@@ -694,6 +719,16 @@ In addition to the shell cluster harnesses, zero-dependency Python 3.12 standalo
 | `scripts/s3_select_regressions.py` | S3 Select JSON LINES compatibility and bounded SQL/CSV/Parquet resource guards (`SEL-101..104`) | `test_s3_select_regressions.py` |
 | `scripts/metrics_contract_probe.py` | Prometheus millisecond duration histogram buckets and offline server gauge recovery (`MET-101..102`) | `test_metrics_contract_probe.py` |
 | `scripts/alt_protocols_smoke.py` | WebDAV CORS/SA, FTPS `RMD`/active-mode/mTLS CA, SFTP bucket scope, and sustained accept-liveness (`ALT-*`) | `test_alt_protocols_smoke.py` |
+
+STOR-138 runs its ordinary checks without restarting anything. To exercise interrupted writes, run `scripts/storage_enterprise_regressions.py` on a disposable cluster with `--case STOR-138 --peer-endpoint <second-node> --timeout 150 --stor138-interruption reserved`. Repeat with `started` and `published`. This mode requires a test controller. A stock RustFS server alone cannot inject the interruption.
+
+The controller receives `bucket`, `key`, `size` and `phase` through the enterprise action hook. For `pause_quota_put`, PUT 24 KiB of `I` bytes and pause after reservation, after commit starts, or after publication before settlement. Hold the write past the orphan grace period and return `{"paused": "<phase>"}` with the writer still active. The case then tries to write one more byte from the peer. That denial starts a 30-second reconciliation cooldown which survives restarts.
+
+For `interrupt_quota_put`, keep the writer paused until that cooldown has elapsed, then stop it without settling the reservation. Restart the cluster on the same disks and endpoints and return `{"restarted": true}` when both endpoints are ready. The case checks the retained 8 KiB, the first write on another shard without retries or the contents of the published object, and rejection of one extra byte on both nodes.
+
+To check quota after two successive outages, use `--case STOR-138 --stor138-rejoin --peer-endpoint <returning-node> --timeout 150` on a disposable four-node cluster. The primary endpoint must stay up. The test fills a 128 KiB bucket while the peer is offline, then checks that growing the final object from one byte to two returns a quota error on both endpoints and leaves all three objects unchanged.
+
+This option requires an isolated controller. Each action receives the test bucket through the same hook. For `stop_quota_peer`, stop the peer and return its node ID in `offline`. For `rejoin_quota_peer`, restart it on the same disk, wait for readiness and return the same ID in `ready`. For `stop_other_quota_node`, stop a third node and return its ID in `offline`. Use nonempty string IDs. The test calls `restore_quota_nodes` even on failure. Bring every node back and return `{"restored": true}` once all four are ready.
 
 Run all standalone regression contract tests offline:
 

@@ -108,6 +108,9 @@ WARP_MAX_CONSECUTIVE_FAILURES="${RUSTFS_WARP_MAX_CONSECUTIVE_FAILURES:-0}"
 # Manual method/size selection (passed through to the benchmark runner; empty = full run)
 WARP_METHODS="${RUSTFS_WARP_METHODS:-}"
 WARP_SIZES="${RUSTFS_WARP_SIZES:-}"
+# Failed-round retry (passed through to the benchmark runner; empty = driver defaults)
+WARP_RETRY_ATTEMPTS="${RUSTFS_WARP_RETRY_ATTEMPTS:-}"
+WARP_RETRY_MAX_ROUNDS="${RUSTFS_WARP_RETRY_MAX_ROUNDS:-}"
 
 # Timeouts (seconds)
 SERVICE_TIMEOUT="${RUSTFS_SERVICE_TIMEOUT:-300}"
@@ -542,6 +545,8 @@ step5_benchmark() {
   WARP_METHODS="${WARP_METHODS}" \
   WARP_SIZES="${WARP_SIZES}" \
   WARP_RESULT_DIR="${RESULT_DIR}" \
+  WARP_RETRY_ATTEMPTS="${WARP_RETRY_ATTEMPTS}" \
+  WARP_RETRY_MAX_ROUNDS="${WARP_RETRY_MAX_ROUNDS}" \
   bash "${BENCH_SCRIPT}" || benchmark_rc=$?
   if [ -n "${WARP_BUDGET_FILE}" ]; then
     record_performance_candidate "${RESULT_DIR}/candidate-after.tsv"

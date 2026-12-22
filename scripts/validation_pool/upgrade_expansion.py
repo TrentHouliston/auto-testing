@@ -19,6 +19,7 @@ from botocore.exceptions import ClientError
 
 from . import expansion_gate as pool
 from . import upgrade_origin as origin
+from . import upgrade_rebalance_deletes as rebalance_deletes
 from . import upgrade_tier_transactions as intents
 from .expansion_disk import capture_object, capture_pools
 from .pool_status import rebalance_active, rebalance_complete
@@ -54,6 +55,7 @@ CASES = {
     "scanner-cold": ("cold", "cold", "none"),
     "rebalance-restart": ("cold", "hot", "restart"),
     "rebalance-concurrent-versions": ("cold", "hot", "versions"),
+    rebalance_deletes.CASE: ("cold", "hot", "deletes"),
     "rebalance-multipart-fence": ("cold", "hot", "multiparts"),
     "ilm-hot-rebalance": ("cold", "hot", "complete"),
     "ilm-hot-no-rebalance": ("cold", "hot", "none"),
@@ -541,7 +543,7 @@ def verify_aborted_upload(cluster, nodes, ledger, upload_id):
             ledger.verify_pending_upload(s3)
 
 
-def move(cluster, nodes, joining, mode, ledger, timeout, phases):
+def move(cluster, nodes, joining, mode, ledger, timeout, phases, allocations):
     coordinator = nodes[0]
     anchor = "before/000"
     operation = None
@@ -611,6 +613,10 @@ def move(cluster, nodes, joining, mode, ledger, timeout, phases):
             phases["rebalance-multipart-abort"] = {"pass": False, "error": str(error)}
         else:
             phases["rebalance-multipart-abort"] = {"pass": True}
+    elif mode == "deletes":
+        operation = start()
+        before = pool.wait_for("active movement before unversioned deletes", moving, timeout, poll_interval=0.10)
+        rebalance_deletes.exercise(cluster, nodes, allocations, ledger, before, status, operation, timeout)
     elif mode == "versions":
         operation = start()
         before = pool.wait_for("active movement before version operations", moving, timeout, poll_interval=0.10)
@@ -713,6 +719,9 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         {"RUSTFS_SCANNER_CYCLE": "10", "RUSTFS_SCANNER_START_DELAY_SECS": "2"}
         if name.startswith("scanner") or features.expiry or features.tier else {}
     )
+    if rebalance == "deletes":
+        # Keep a real movement window open on fast disks with a small fixture.
+        server_env["RUSTFS_REBALANCE_ENTRY_CONCURRENCY"] = "1"
     if expansion == "cold":
         # Joining containers can start before the stopped peers regain their DNS aliases.
         server_env["RUSTFS_STARTUP_TOPOLOGY_WAIT_MODE"] = "orchestrated"
@@ -737,11 +746,15 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         source_uses_nil_tags = plan.source.sha256 == RC5_LINUX_AMD64_RELEASE_SHA256
         null_tag_alias_nodes = set(existing) if upgrade != "fresh" and source_uses_nil_tags else set()
         with cluster.s3(existing[0]) as s3:
-            count = max(plan.objects, plan.movement_objects) if rebalance in ("restart", "versions", "multiparts") else plan.objects
+            needs_movement = rebalance in ("restart", "versions", "multiparts", "deletes")
+            count = max(plan.objects, plan.movement_objects) if needs_movement else plan.objects
             if name == origin.ORIGIN_CASE:
                 ledger = origin.seed_origins(s3, count, plan.object_bytes, phases, node=existing[0])
             else:
                 ledger = seed(s3, count, plan.object_bytes, phases, node=existing[0], cover_abort=rebalance == "multiparts")
+        if rebalance == "deletes":
+            with cluster.s3(existing[0]) as s3:
+                rebalance_deletes.seed_source(s3, ledger)
         if name in LEGACY_MANAGEMENT_CASES:
             # Pending-upload readback on the regular bucket can initialize
             # metadata on older binaries. Use an independent Integrity bucket.
@@ -863,7 +876,7 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
             verify_rebalance_idle(cluster, active, "before-return")
             return origin.run_return(
                 cluster, active, existing, allocations, volumes, ledger, plan.timeout, phases, origin_reader,
-                lambda: move(cluster, active, groups[1], rebalance, ledger, plan.timeout, phases),
+                lambda: move(cluster, active, groups[1], rebalance, ledger, plan.timeout, phases, allocations),
             )
 
         phases["current"] = "post-expansion-heal"
@@ -915,7 +928,7 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         try:
             if rebalance != "none":
                 joining = tuple(node for node in active if node not in existing)
-                operation = move(cluster, active, joining, rebalance, ledger, plan.timeout, phases)
+                operation = move(cluster, active, joining, rebalance, ledger, plan.timeout, phases, allocations)
         except Exception as error:
             phases["rebalance"] = {"pass": False, "error": str(error)}
             if rebalance == "complete":

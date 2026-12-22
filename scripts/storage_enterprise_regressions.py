@@ -117,6 +117,8 @@ class EnterpriseContext:
     flat_object_count: int = 120
     flat_list_budget_s: float = 10.0
     bulk_delete_count: int = 1000
+    stor138_interruption: str | None = None
+    stor138_rejoin: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -124,29 +126,132 @@ class EnterpriseContext:
 # ---------------------------------------------------------------------------
 
 
+def _set_quota_v2(client: SigV4Client, bucket: str, limit: int) -> None:
+    body = json.dumps({"quota": limit, "quotatype": "hard", "reservation_protocol": 2}).encode()
+    require_status(
+        client.request(
+            "PUT", "/rustfs/admin/v3/set-bucket-quota", query={"bucket": bucket},
+            headers={"Content-Type": "application/json"}, body=body,
+        ),
+        (200, 204),
+        f"set Quota v2 to {limit} bytes",
+    )
+
+
+def _require_quota_error(response: Response, label: str) -> None:
+    require_error(response, (400, 403, 507), ("QuotaExceeded", "InvalidRequest"), label)
+    if response.error_code() == "InvalidRequest" and b"quota" not in response.body.lower():
+        raise CaseFailed(f"{label} failed for a reason unrelated to quota")
+
+
+def _check_quota_interruption(ctx: EnterpriseContext, phase: str) -> None:
+    """The isolated fixture owns the writer and restart. Check the outcome over S3."""
+    client, peer = ctx.client, ctx.peer_client
+    bucket = unique_bucket("stor138-int")
+    require_status(client.request("PUT", f"/{bucket}"), (200, 204), "CreateBucket for interrupted PUT")
+    _set_quota_v2(client, bucket, 32768)
+    seed = b"R" * 8192
+    require_status(client.request("PUT", f"/{bucket}/retained.bin", body=seed), 200, "seed 8 KiB")
+
+    # Quota v2 hashes interrupted.bin to shard 5 and peer.bin to shard 11.
+    key, size = "interrupted.bin", 24576
+    params = {"bucket": bucket, "key": key, "size": size, "phase": phase}
+    paused = ctx.telemetry.trigger_action("pause_quota_put", params)
+    try:
+        if not isinstance(paused, dict) or paused.get("paused") != phase:
+            raise CaseFailed(f"writer did not pause at {phase}")
+        _require_quota_error(peer.request("PUT", f"/{bucket}/live.bin", body=b"L"), "active writer retains credit")
+    finally:
+        stopped = ctx.telemetry.trigger_action("interrupt_quota_put", params)
+    if not isinstance(stopped, dict) or stopped.get("restarted") is not True:
+        raise CaseFailed("fixture did not confirm the interrupted writer and restart")
+
+    expected = {"retained.bin": seed}
+    if phase == "published":
+        expected[key] = b"I" * size
+    else:
+        require_status(peer.request("HEAD", f"/{bucket}/{key}"), 404, "interrupted PUT was not published")
+        expected["peer.bin"] = b"P" * size
+        require_status(
+            peer.request("PUT", f"/{bucket}/peer.bin", body=expected["peer.bin"]), 200,
+            "another shard can reclaim all 24 KiB after interruption",
+        )
+
+    for node in (client, peer):
+        _require_quota_error(node.request("PUT", f"/{bucket}/extra.bin", body=b"X"), "reject one byte above quota")
+        for absent in ("live.bin", "extra.bin"):
+            require_status(node.request("HEAD", f"/{bucket}/{absent}"), 404, "denied PUT must stay absent")
+        for name, content in expected.items():
+            response = node.request("GET", f"/{bucket}/{name}")
+            require_status(response, 200, f"read {name} after recovery")
+            if response.body != content:
+                raise CaseFailed(f"{name} changed across quota recovery")
+
+
+def _check_quota_rejoin(ctx: EnterpriseContext) -> None:
+    """Fill the last byte while the peer is down, then lose a different node."""
+    client, peer = ctx.client, ctx.peer_client
+    bucket = unique_bucket("stor138-return")
+    require_status(client.request("PUT", f"/{bucket}"), (200, 204), "CreateBucket for node rejoin")
+    limit = 128 * 1024
+    _set_quota_v2(client, bucket, limit)
+
+    # Use three distinct quota shards. The last PUT changes the allocator while the peer is away.
+    first = "exp/4096/00000000.bin"
+    second = "exp/6144/00000000.bin"
+    last = "exp/2048/00000000.bin"
+    expected = {first: b"R" * 8192, second: b"F" * (limit - 8192 - 1)}
+
+    def check_data(node: SigV4Client) -> None:
+        for key, content in expected.items():
+            response = node.request("GET", f"/{bucket}/{key}")
+            require_status(response, 200, f"read {key}")
+            if response.body != content:
+                raise CaseFailed(f"{key} changed across quota peer rejoin")
+
+    def transition(action: str, state: str) -> str:
+        result = ctx.telemetry.trigger_action(action, {"bucket": bucket})
+        node = result.get(state) if isinstance(result, dict) else None
+        if not isinstance(node, str) or not node:
+            raise CaseFailed(f"{action} did not confirm the {state} node")
+        return node
+
+    for key, content in expected.items():
+        require_status(client.request("PUT", f"/{bucket}/{key}", body=content), 200, f"seed {key}")
+    check_data(peer)
+    try:
+        returning = transition("stop_quota_peer", "offline")
+        expected[last] = b"P"
+        path = f"/{bucket}/{last}"
+        require_status(client.request("PUT", path, body=expected[last]), 200, "fill quota while peer is offline")
+        check_data(client)
+        if transition("rejoin_quota_peer", "ready") != returning:
+            raise CaseFailed("the stopped quota peer did not return")
+        if transition("stop_other_quota_node", "offline") == returning:
+            raise CaseFailed("the second outage must affect a different node")
+        for node in (client, peer):
+            _require_quota_error(node.request("PUT", path, body=b"PP"), "reject growth by one byte after rejoin")
+            check_data(node)
+    finally:
+        result = ctx.telemetry.trigger_action("restore_quota_nodes", {"bucket": bucket})
+        if not isinstance(result, dict) or result.get("restored") is not True:
+            raise CaseFailed("fixture did not restore all quota nodes")
+
+
 def case_stor_138(ctx: EnterpriseContext) -> dict[str, Any]:
     """STOR-138: Quota v2 sharded credit reclaim, UploadPart, trailing-slash, suspended CopyObject, cross-node reload (#9807, #8728, #9271)."""
     client = ctx.client
     peer = ctx.peer_client
+    if (ctx.stor138_interruption or ctx.stor138_rejoin) and client.endpoint == peer.endpoint:
+        raise CaseFailed("quota recovery requires a distinct peer endpoint")
     bucket = unique_bucket("stor138")
     require_status(client.request("PUT", f"/{bucket}"), (200, 204), "CreateBucket stor138")
 
-    # Configure 8 KiB hard quota (reservation_protocol=2) on primary node.
-    quota_body = json.dumps({"quota": 8192, "quotatype": "hard", "reservation_protocol": 2}).encode()
-    require_status(
-        client.request("PUT", f"/rustfs/admin/v3/set-bucket-quota", query={"bucket": bucket}, headers={"Content-Type": "application/json"}, body=quota_body),
-        (200, 204),
-        "set Quota v2 8KiB",
-    )
-
-    def require_quota_error(response: Response, label: str) -> None:
-        require_error(response, (400, 403, 507), ("QuotaExceeded", "InvalidRequest"), label)
-        if response.error_code() == "InvalidRequest" and b"quota" not in response.body.lower():
-            raise CaseFailed(f"{label} failed for a reason unrelated to quota")
+    _set_quota_v2(client, bucket, 8192)
 
     # 1. Cross-node quota reload (#8728, #9271): peer node enforces 8 KiB immediately.
     over_peer = peer.request("PUT", f"/{bucket}/too-big-peer.bin", body=b"X" * 9000)
-    require_quota_error(over_peer, "peer node enforces freshly set quota")
+    _require_quota_error(over_peer, "peer node enforces freshly set quota")
 
     # 2. Sharded credit reclaim (#9807): fill 6 KiB across shards, delete 4 KiB, then write 4 KiB on another shard (total 6 KiB < 8 KiB).
     for i in range(6):
@@ -172,9 +277,9 @@ def case_stor_138(ctx: EnterpriseContext) -> dict[str, Any]:
         if not etag:
             raise CaseFailed("UploadPart returned no ETag")
         over_part = client.request("PUT", path, query={**upload, "partNumber": "2"}, body=b"P" * 4097)
-        require_quota_error(over_part, "stage 8193 bytes")
+        _require_quota_error(over_part, "stage 8193 bytes")
         body = f"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
-        require_quota_error(peer.request("POST", path, query=upload, body=body.encode()), "publish 6 + 4 KiB")
+        _require_quota_error(peer.request("POST", path, query=upload, body=body.encode()), "publish 6 + 4 KiB")
         require_status(client.request("HEAD", path), 404, "rejected completion must not publish")
         listed = client.request("GET", path, query=upload)
         require_status(listed, 200, "ListParts after rejected completion")
@@ -190,17 +295,28 @@ def case_stor_138(ctx: EnterpriseContext) -> dict[str, Any]:
 
     # 4. Trailing-slash key must respect hard quota.
     over_slash = client.request("PUT", f"/{bucket}/dir-slash/", body=b"S" * 4096)
-    require_quota_error(over_slash, "trailing-slash key PUT")
+    _require_quota_error(over_slash, "trailing-slash key PUT")
 
     # 5. Suspended-version CopyObject must respect hard quota.
+    versioning = b"<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>"
     require_status(
-        client.request("PUT", f"/{bucket}", query={"versioning": ""}, body=b"<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>"),
+        client.request(
+            "PUT", f"/{bucket}", query={"versioning": ""}, body=versioning,
+            headers={"Content-MD5": base64.b64encode(hashlib.md5(versioning).digest()).decode("ascii")},
+        ),
         (200, 204),
         "suspend versioning",
     )
     over_copy = client.request("PUT", f"/{bucket}/copy-over.bin", headers={"x-amz-copy-source": f"/{bucket}/reclaimed-shard.bin"})
-    require_quota_error(over_copy, "suspended-version CopyObject")
-    return {"bucket": bucket, "reclaimed_put": reclaimed_put.status, "over_part": over_part.status}
+    _require_quota_error(over_copy, "suspended-version CopyObject")
+    result = {"bucket": bucket, "reclaimed_put": reclaimed_put.status, "over_part": over_part.status}
+    if ctx.stor138_interruption:
+        _check_quota_interruption(ctx, ctx.stor138_interruption)
+        result["interruption"] = ctx.stor138_interruption
+    if ctx.stor138_rejoin:
+        _check_quota_rejoin(ctx)
+        result["rejoin"] = True
+    return result
 
 
 def case_stor_139(ctx: EnterpriseContext) -> dict[str, Any]:
@@ -710,6 +826,14 @@ def _extra_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--collector-url", default=os.environ.get("RUSTFS_COLLECTOR_URL"))
     parser.add_argument("--flat-object-count", type=int, default=120)
     parser.add_argument("--bulk-delete-count", type=int, default=1000)
+    parser.add_argument(
+        "--stor138-interruption", choices=("reserved", "started", "published"),
+        help="Also exercise an interrupted quota PUT on an isolated fixture with a distinct peer and fault controller.",
+    )
+    parser.add_argument(
+        "--stor138-rejoin", action="store_true",
+        help="Check quota after successive node outages on an isolated four-node fixture with a fault controller.",
+    )
 
 
 def _build_ctx(args: argparse.Namespace, client: SigV4Client) -> EnterpriseContext:
@@ -724,6 +848,8 @@ def _build_ctx(args: argparse.Namespace, client: SigV4Client) -> EnterpriseConte
         telemetry=HttpEnterpriseTelemetryHook(collector_url=args.collector_url, client=client),
         flat_object_count=args.flat_object_count,
         bulk_delete_count=args.bulk_delete_count,
+        stor138_interruption=args.stor138_interruption,
+        stor138_rejoin=args.stor138_rejoin,
     )
 
 

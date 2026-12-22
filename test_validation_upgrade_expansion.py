@@ -36,9 +36,10 @@ from scripts.validation_pool.upgrade_tier_transactions import (
     ALL_NODES, INTENT_SCHEMA, TierCapture, canonical_json, matches_etag, require_interrupted_client,
 )
 
-# Keep both legacy return contracts in the upgrade workflow's unittest suite.
+# Register the case-specific contracts with the upgrade workflow.
 from scripts.validation_pool.tests.legacy_origin import LegacyOriginReturnTests as LegacyOriginReturnTests
 from scripts.validation_pool.tests.legacy_origin_disk import UpgradeOriginDiskTests as UpgradeOriginDiskTests
+from scripts.validation_pool.tests.rebalance_deletes import UnversionedDeleteTests as UnversionedDeleteTests
 
 ROOT = Path(__file__).resolve().parent
 EXAMPLE = ROOT / "examples/beta11-to-main-nightly.json"

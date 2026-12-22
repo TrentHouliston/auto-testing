@@ -196,7 +196,7 @@ The public-probe column identifies executable probes in this repository. USAGE-0
 | USAGE-01 | Create/write/delete/empty and absent values | None for the stated public contract |
 | USAGE-02 | None | Three-cycle long sweep plus unrelated remote writes and watch proof |
 | USAGE-03 | Insert/overwrite/delete after a measured baseline | Already-scanned mutation boundary, mixed non-certification and ACK |
-| USAGE-04 | Nested/prefix-shaped keys and final exactness | Continuous hot prefix, cold durable frontier and no prefix ACK |
+| USAGE-04 | Nested/prefix-shaped keys and final exactness | Continuous hot prefix, cold durable frontier and no prefix ACK; [macOS legacy rollback and resume](../README.md#isolated-storage-regressions) |
 | USAGE-05 | Hot writes plus three cold buckets | Actual shared budget, quantum cancellation and durable fairness |
 | USAGE-06 | None | 100000-entry wide/deep directories and bounded checkpoints |
 | USAGE-07 | Writes/readback/admin reads through multiple endpoints | Actual pools/sets beyond concurrency limit and all-source coverage |
