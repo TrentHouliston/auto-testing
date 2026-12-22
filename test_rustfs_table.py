@@ -379,7 +379,7 @@ test_tbl105
 class TableEnableInflightWriteTests(unittest.TestCase):
     """TBL-114 against two fake serving endpoints that share one bucket namespace."""
 
-    def run_case(self, enable_waits=True, reports_pending=True):
+    def run_case(self, enable_waits=True, reports_pending=True, pending_value=None):
         state = {"done": threading.Event(), "pending": False, "objects": {}}
 
         class Handler(BaseHTTPRequestHandler):
@@ -395,11 +395,16 @@ class TableEnableInflightWriteTests(unittest.TestCase):
             def bucket(self):
                 body = {"enabled": True}
                 if reports_pending:
-                    body["enablement-pending"] = state["pending"] and not state["done"].is_set()
+                    pending = state["pending"] and not state["done"].is_set()
+                    body["enablement-pending"] = pending if pending_value is None else pending_value
                 return json.dumps(body).encode()
 
             def do_GET(self):
-                self.reply(200, self.bucket())
+                if self.path.startswith("/iceberg/"):
+                    self.reply(200, self.bucket())
+                else:
+                    body = state["objects"].get(self.path)
+                    self.reply(404) if body is None else self.reply(200, body)
 
             def do_POST(self):
                 self.rfile.read(int(self.headers.get("Content-Length") or 0))
@@ -416,15 +421,12 @@ class TableEnableInflightWriteTests(unittest.TestCase):
                     state["done"].clear()
                     self.reply(200)
                 elif key.startswith("tbl114/"):
-                    state["objects"][self.path] = len(data)
+                    state["objects"][self.path] = data
                     if key == "tbl114/inflight":
                         state["done"].set()
                     self.reply(200)
                 else:
                     self.reply(403, b"<Error><Code>AccessDenied</Code></Error>")
-
-            def do_HEAD(self):
-                self.reply(200 if self.path in state["objects"] else 404, length=state["objects"].get(self.path, 0))
 
             def do_DELETE(self):
                 state["objects"].pop(self.path, None)
@@ -462,9 +464,12 @@ class TableEnableInflightWriteTests(unittest.TestCase):
         self.assertIn("before the in-flight ordinary write finished", result.stderr)
 
     def test_server_without_pending_enablement_fails(self):
-        result = self.run_case(reports_pending=False)
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("no 'enablement-pending' field", result.stderr)
+        for mode, expected in (({"reports_pending": False}, "no 'enablement-pending' field"),
+                               ({"pending_value": False}, "while the earlier write is in flight")):
+            with self.subTest(**mode):
+                result = self.run_case(**mode)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(expected, result.stderr)
 
 
 if __name__ == "__main__":

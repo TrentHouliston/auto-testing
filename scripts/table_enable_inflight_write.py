@@ -46,6 +46,10 @@ PENDING_FIELD = "enablement-pending"
 CHUNK = 64 * 1024
 
 
+def chunk(index):
+    return bytes([index % 251]) * CHUNK
+
+
 class SlowPut(threading.Thread):
     """One PutObject whose body arrives over `hold_s`, sent once the server has admitted it."""
 
@@ -89,7 +93,7 @@ class SlowPut(threading.Thread):
             for index in range(self.chunks):
                 if index:
                     time.sleep(self.hold_s / (self.chunks - 1))
-                sock.sendall(bytes([index % 251]) * CHUNK)
+                sock.sendall(chunk(index))
             self.last_byte_sent_at = time.monotonic()
             reply = http.client.HTTPResponse(sock, method="PUT")
             reply.begin()
@@ -125,16 +129,19 @@ def check_reserved(endpoints, bucket, label):
 
 def wait_phase(primary, writer, endpoints, rest, bucket, label, puts):
     put = start_put(writer, bucket, WAIT_HOLD, puts)
+    if put.last_byte_sent_at is not None:
+        raise CaseFailed(f"{label}: the ordinary write finished before enablement started")
+    enable_started_at = time.monotonic()
     enable = primary.request("PUT", f"{rest}/v1/buckets/{bucket}")
     enabled_at = time.monotonic()
     finish(put, label)
     require_status(enable, 200, f"{label}: enable table bucket while an ordinary write is in flight")
-    if enabled_at <= put.last_byte_sent_at:
+    if not enable_started_at < put.last_byte_sent_at < enabled_at:
         raise CaseFailed(f"{label}: enablement answered {put.last_byte_sent_at - enabled_at:.2f}s before the in-flight "
                          "ordinary write finished sending its body")
-    head = primary.request("HEAD", f"/{bucket}/{INFLIGHT_KEY}")
-    if head.status != 200 or head.header("content-length") != str(put.chunks * CHUNK):
-        raise CaseFailed(f"{label}: the write admitted before enablement did not land whole: HTTP {head.status}")
+    landed = primary.request("GET", f"/{bucket}/{INFLIGHT_KEY}")
+    if landed.status != 200 or landed.body != b"".join(chunk(index) for index in range(put.chunks)):
+        raise CaseFailed(f"{label}: the write admitted before enablement did not land whole: HTTP {landed.status}")
     check_reserved(endpoints, bucket, label)
     return f"enablement answered {enabled_at - put.last_byte_sent_at:.2f}s after the ordinary write's last byte"
 
@@ -153,7 +160,8 @@ def pending_phase(primary, writer, endpoints, rest, bucket, label, puts):
 
     put = start_put(writer, bucket, PENDING_HOLD, puts)
     enable = primary.request("PUT", f"{rest}/v1/buckets/{bucket}")
-    pending()
+    if pending() is not True:
+        raise CaseFailed(f"the table bucket must report {PENDING_FIELD}: true while the earlier write is in flight")
     require_status(enable, 202, f"{label}: enable table bucket while an ordinary write outlasts the drain")
     if enable.json().get("enabled") is not True or enable.json().get(PENDING_FIELD) is not True:
         raise CaseFailed(f"a pending enablement must report enabled and {PENDING_FIELD}: {enable.text()[:200]}")
@@ -166,11 +174,14 @@ def pending_phase(primary, writer, endpoints, rest, bucket, label, puts):
     if put.last_byte_sent_at is not None:
         raise CaseFailed("the in-flight write finished before the pending checks")
     finish(put, label)
+    # Only GET is polled, so only the server's background completion can finish the enablement.
     while pending() is not False:
         if time.monotonic() - put.last_byte_sent_at > SETTLE:
             raise CaseFailed(f"enablement was still pending {SETTLE:.0f}s after the in-flight write finished")
         time.sleep(0.25)
     finished = time.monotonic() - put.last_byte_sent_at
+    if finished > SETTLE:
+        raise CaseFailed(f"enablement finished {finished:.0f}s after the in-flight write, past {SETTLE:.0f}s")
     require_status(create_namespace(), 200, "CreateNamespace after enablement finished")
     return (f"enablement answered 202 pending, a later write did not wait, namespace creation returned 503, and "
             f"the server finished enablement {finished:.2f}s after the write's last byte")
@@ -181,9 +192,10 @@ def run(primary, peer, rest, bucket_prefix):
     phases = [(wait_phase, *endpoint) for endpoint in endpoints] + [(pending_phase, *endpoints[-1])]
     failures = []
     for index, (phase, label, writer) in enumerate(phases):
-        bucket, puts = f"{bucket_prefix}-{index}", []
+        bucket, puts, created = f"{bucket_prefix}-{index}", [], False
         try:
             require_status(primary.request("PUT", f"/{bucket}"), 200, f"CreateBucket {bucket}")
+            created = True
             print(f"write via {label}: {phase(primary, writer, endpoints, rest, bucket, f'write via {label}', puts)}",
                   flush=True)
         except CaseFailed as exc:
@@ -191,13 +203,17 @@ def run(primary, peer, rest, bucket_prefix):
         finally:
             for put in puts:  # let a failed check's write land before cleanup removes it
                 put.join(put.hold_s + 40)
-            # A wrongly accepted reserved-prefix probe would block disablement, so objects go first.
-            for path in [f"/{bucket}/{key}" for key in (INFLIGHT_KEY, AFTER_KEY, RESERVED_PROBE_KEY)] + [
-                    f"{rest}/v1/{bucket}/namespaces/{NAMESPACE}", f"{rest}/v1/buckets/{bucket}", f"/{bucket}"]:
+            # Only this run's bucket is torn down. A wrongly accepted reserved-prefix probe would
+            # block disablement, so objects go first; the bucket itself must be gone at the end.
+            paths = [f"/{bucket}/{key}" for key in (INFLIGHT_KEY, AFTER_KEY, RESERVED_PROBE_KEY)]
+            paths += [f"{rest}/v1/{bucket}/namespaces/{NAMESPACE}", f"{rest}/v1/buckets/{bucket}", f"/{bucket}"]
+            for path in paths if created else []:
                 try:
-                    primary.request("DELETE", path)
-                except EndpointUnavailable:
-                    pass
+                    status = primary.request("DELETE", path).status
+                except EndpointUnavailable as exc:
+                    status = exc
+                if path == f"/{bucket}" and status not in (204, 404):
+                    failures.append(f"DeleteBucket {bucket} during cleanup: {status}")
     if failures:
         sys.exit("\n".join(failures))
 
