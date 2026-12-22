@@ -668,6 +668,17 @@ def case_s3c_1415(ctx: S3CompatContext) -> dict[str, Any]:
         if not location or not location.startswith(("http://", "https://")) or " " in location:
             raise CaseFailed(f"POST Object Location must be absolute and URL-encoded, got {location!r}")
 
+        stored = client.request("GET", f"/{bucket}/post space/file.txt")
+        require_status(stored, 200, "GET after POST Object")
+        if stored.body != b"hello-post":
+            raise CaseFailed("POST Object payload did not round-trip")
+        post_etag = post_resp.header("etag")
+        if not post_etag or post_etag != stored.header("etag"):
+            raise CaseFailed("POST Object ETag is missing or differs from GET")
+        post_version = post_resp.header("x-amz-version-id")
+        if not post_version or post_version == "null" or post_version != stored.header("x-amz-version-id"):
+            raise CaseFailed("POST Object version ID is missing or differs from GET")
+
         # (g) ListObjects V1 must advance past a common prefix that holds many
         # delete markers: its NextMarker is a store cursor, and re-wrapping it
         # every page loses every later prefix (#10053).

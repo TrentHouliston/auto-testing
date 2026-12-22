@@ -321,7 +321,27 @@ def _make_handler(state: _MockS3State):
                     host = self.headers.get("Host", "127.0.0.1")
                     loc = f"http://{host}/{bucket}/{encoded_key}"
                     resp_xml = f"<PostResponse><Location>{loc}</Location><Bucket>{bucket}</Bucket><Key>{key_name}</Key></PostResponse>".encode()
-                    self._send(201, resp_xml, {"Location": loc, "Content-Type": "application/xml"})
+                    payload = body.rsplit(b"\r\n\r\n", 1)[1].split(b"\r\n--", 1)[0]
+                    etag = f'"{hashlib.md5(payload).hexdigest()}"'
+                    vid = state.next_id("v") if state.buckets[bucket]["versioning"] else "null"
+                    if state.defect == "post_null_version":
+                        vid = "null"
+                    if state.defect == "post_wrong_payload":
+                        payload = b"other"
+                    state.objects[bucket].setdefault(key_name, []).append({
+                        "body": payload, "etag": etag, "version_id": vid, "delete_marker": False,
+                        "meta": {}, "expires": None, "tag_count": 0, "mpu": False,
+                    })
+                    headers = {"Location": loc, "Content-Type": "application/xml", "ETag": etag, "x-amz-version-id": vid}
+                    if state.defect == "post_missing_etag":
+                        del headers["ETag"]
+                    elif state.defect == "post_wrong_etag":
+                        headers["ETag"] = '"other"'
+                    elif state.defect == "post_missing_version":
+                        del headers["x-amz-version-id"]
+                    elif state.defect == "post_wrong_version":
+                        headers["x-amz-version-id"] = "other"
+                    self._send(201, resp_xml, headers)
                     return
 
                 # CreateMultipartUpload
@@ -856,7 +876,7 @@ def _make_handler(state: _MockS3State):
                 elif not rec.get("ssec_md5") and has_ssec_hdrs and state.defect != "ssec_on_unencrypted_200":
                     self._xml_err(400, "InvalidRequest", "object is not encrypted with SSE-C")
                     return
-                hdrs = {"ETag": rec["etag"]}
+                hdrs = {"ETag": rec["etag"], "x-amz-version-id": rec["version_id"]}
                 hdrs.update(rec["meta"])
                 if state.defect == "drop_get_website_redirect":
                     hdrs.pop("x-amz-website-redirect-location", None)
@@ -997,6 +1017,18 @@ class S3CompatRegressionsTest(unittest.TestCase):
             with self.subTest(case=cid):
                 detail = self._run_with_stub(cid)
                 self.assertIsInstance(detail, dict)
+
+    def test_s3c_1415_matches_post_headers_to_the_stored_object(self):
+        for defect, field in [
+            ("post_wrong_payload", "payload"),
+            ("post_missing_etag", "ETag"),
+            ("post_wrong_etag", "ETag"),
+            ("post_missing_version", "version ID"),
+            ("post_null_version", "version ID"),
+            ("post_wrong_version", "version ID"),
+        ]:
+            with self.subTest(defect=defect), self.assertRaisesRegex(CaseFailed, f"POST Object {field}"):
+                self._run_with_stub("S3C-1415", defect=defect)
 
     def test_s3c_1415_requires_url_encoded_v2_echoes(self):
         for defect, field in [
