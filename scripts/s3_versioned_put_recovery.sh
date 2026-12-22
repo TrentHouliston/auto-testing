@@ -50,7 +50,9 @@ version_id() {
 bucket=versioned-put-recovery
 url="$endpoint/$bucket/key"
 expect_status 200 -X PUT "$endpoint/$bucket"
-expect_status 200 -X PUT --data-binary '<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>' "$endpoint/$bucket?versioning"
+versioning='<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>'
+checksum=$(printf %s "$versioning" | openssl dgst -md5 -binary | openssl base64 -A)
+expect_status 200 -X PUT -H "Content-MD5: $checksum" --data-binary "$versioning" "$endpoint/$bucket?versioning"
 openssl rand -out "$work/original" 50000
 openssl rand -out "$work/replacement" 50000
 expect_status 200 -T "$work/original" "$url"
