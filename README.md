@@ -129,6 +129,10 @@ For the scoped heal path in [rustfs/rustfs#9853](https://github.com/rustfs/rustf
 
 Run `python3 -B -m unittest test_s3_delete_recovery_discovery.py` to check the log oracle without a RustFS process.
 
+## Versioned PUT recovery
+
+Run `scripts/s3_versioned_put_recovery.sh <local-linux-rustfs-candidate-image>` with Docker, OpenSSL and SigV4-capable curl for [rustfs/rustfs#10820](https://github.com/rustfs/rustfs/issues/10820). The probe truncates a single-drive object’s `xl.meta` in a disposable bind mount, checks that GET fails, then requires PUT to return a fresh version ID. Both latest and version-specific GET must return the replacement bytes. This checks recovery of the key and makes no claim about recovery of earlier versions.
+
 ## Delete-log restart durability
 
 Run `scripts/s3_delete_log_restart.sh <local-linux-rustfs-candidate-image>` with Docker, curl with SigV4 support, OpenSSL, and `xmllint`. The `delete-log-restart` case pins the image ID, creates a disposable single-drive volume, and uses `strict` durability with the delete log enabled. It checks acknowledgements for `DeleteObject` and individual `DeleteObjects` results, replaces one deleted key, and sends SIGKILL. The same candidate then starts twice with the log disabled on the same volume. On each startup, HEAD and LIST must agree on absence of the deleted keys, and GET must return the exact bytes of both the replacement and an untouched control. See [rustfs/rustfs#10197](https://github.com/rustfs/rustfs/issues/10197).
