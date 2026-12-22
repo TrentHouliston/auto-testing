@@ -129,14 +129,14 @@ def check_reserved(endpoints, bucket, label):
 
 def wait_phase(primary, writer, endpoints, rest, bucket, label, puts):
     put = start_put(writer, bucket, WAIT_HOLD, puts)
-    if put.last_byte_sent_at is not None:
-        raise CaseFailed(f"{label}: the ordinary write finished before enablement started")
     enable_started_at = time.monotonic()
     enable = primary.request("PUT", f"{rest}/v1/buckets/{bucket}")
     enabled_at = time.monotonic()
     finish(put, label)
     require_status(enable, 200, f"{label}: enable table bucket while an ordinary write is in flight")
-    if not enable_started_at < put.last_byte_sent_at < enabled_at:
+    if put.last_byte_sent_at <= enable_started_at:
+        raise CaseFailed(f"{label}: the ordinary write finished before enablement started")
+    if put.last_byte_sent_at >= enabled_at:
         raise CaseFailed(f"{label}: enablement answered {put.last_byte_sent_at - enabled_at:.2f}s before the in-flight "
                          "ordinary write finished sending its body")
     landed = primary.request("GET", f"/{bucket}/{INFLIGHT_KEY}")
@@ -160,9 +160,9 @@ def pending_phase(primary, writer, endpoints, rest, bucket, label, puts):
 
     put = start_put(writer, bucket, PENDING_HOLD, puts)
     enable = primary.request("PUT", f"{rest}/v1/buckets/{bucket}")
+    require_status(enable, 202, f"{label}: enable table bucket while an ordinary write outlasts the drain")
     if pending() is not True:
         raise CaseFailed(f"the table bucket must report {PENDING_FIELD}: true while the earlier write is in flight")
-    require_status(enable, 202, f"{label}: enable table bucket while an ordinary write outlasts the drain")
     if enable.json().get("enabled") is not True or enable.json().get(PENDING_FIELD) is not True:
         raise CaseFailed(f"a pending enablement must report enabled and {PENDING_FIELD}: {enable.text()[:200]}")
     started = time.monotonic()
@@ -194,6 +194,8 @@ def run(primary, peer, rest, bucket_prefix):
     for index, (phase, label, writer) in enumerate(phases):
         bucket, puts, created = f"{bucket_prefix}-{index}", [], False
         try:
+            # RustFS answers a repeated CreateBucket with 200, so a bucket that exists is someone else's.
+            require_status(primary.request("HEAD", f"/{bucket}"), 404, f"bucket {bucket} must not exist yet")
             require_status(primary.request("PUT", f"/{bucket}"), 200, f"CreateBucket {bucket}")
             created = True
             print(f"write via {label}: {phase(primary, writer, endpoints, rest, bucket, f'write via {label}', puts)}",

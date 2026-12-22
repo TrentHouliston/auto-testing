@@ -379,8 +379,8 @@ test_tbl105
 class TableEnableInflightWriteTests(unittest.TestCase):
     """TBL-114 against two fake serving endpoints that share one bucket namespace."""
 
-    def run_case(self, enable_waits=True, reports_pending=True, pending_value=None):
-        state = {"done": threading.Event(), "pending": False, "objects": {}}
+    def run_case(self, enable_waits=True, reports_pending=True, pending_value=None, existing=()):
+        state = {"done": threading.Event(), "pending": False, "objects": {}, "buckets": set(existing), "deletes": []}
 
         class Handler(BaseHTTPRequestHandler):
             # HTTP/1.1 makes the handler answer Expect: 100-continue before the body.
@@ -406,6 +406,9 @@ class TableEnableInflightWriteTests(unittest.TestCase):
                     body = state["objects"].get(self.path)
                     self.reply(404) if body is None else self.reply(200, body)
 
+            def do_HEAD(self):
+                self.reply(200 if self.path in state["buckets"] else 404)
+
             def do_POST(self):
                 self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 self.reply(503 if json.loads(self.bucket()).get("enablement-pending") else 200, b"{}")
@@ -418,6 +421,7 @@ class TableEnableInflightWriteTests(unittest.TestCase):
                     state["pending"] = enable_waits and not state["done"].wait(1.0)
                     self.reply(202 if state["pending"] else 200, self.bucket())
                 elif not key:
+                    state["buckets"].add(self.path)
                     state["done"].clear()
                     self.reply(200)
                 elif key.startswith("tbl114/"):
@@ -429,6 +433,7 @@ class TableEnableInflightWriteTests(unittest.TestCase):
                     self.reply(403, b"<Error><Code>AccessDenied</Code></Error>")
 
             def do_DELETE(self):
+                state["deletes"].append(self.path)
                 state["objects"].pop(self.path, None)
                 self.reply(204)
 
@@ -451,23 +456,30 @@ class TableEnableInflightWriteTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
         self.assertEqual(state["objects"], {}, "the case must clean up")
-        return result
+        return result, state["deletes"]
 
     def test_waiting_and_pending_enablement_passes(self):
-        result = self.run_case()
+        result, _ = self.run_case()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout.count("write via"), 3, result.stdout)
 
     def test_enablement_that_does_not_wait_fails(self):
-        result = self.run_case(enable_waits=False)
+        result, _ = self.run_case(enable_waits=False)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("before the in-flight ordinary write finished", result.stderr)
+
+    def test_existing_bucket_is_not_torn_down(self):
+        result, deletes = self.run_case(existing=("/t-0",))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("bucket t-0 must not exist yet", result.stderr)
+        self.assertFalse([path for path in deletes if path == "/t-0" or path.startswith(("/t-0/", "/iceberg/v1/t-0/"))
+                          or path.endswith("/buckets/t-0")], deletes)
 
     def test_server_without_pending_enablement_fails(self):
         for mode, expected in (({"reports_pending": False}, "no 'enablement-pending' field"),
                                ({"pending_value": False}, "while the earlier write is in flight")):
             with self.subTest(**mode):
-                result = self.run_case(**mode)
+                result, _ = self.run_case(**mode)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn(expected, result.stderr)
 

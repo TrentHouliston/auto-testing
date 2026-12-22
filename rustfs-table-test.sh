@@ -642,9 +642,12 @@ test_tbl107() {
 
 # ==================== TBL-114: enablement waits for in-flight ordinary writes ====================
 test_tbl114() {
-  # The default peer belongs to the default fleet; a custom --endpoint needs its own --peer-endpoint.
+  # The default peer belongs to the default fleet; a custom --endpoint needs its own --peer-endpoint,
+  # and a single-server validation run has no peer.
   local peer="${PEER_ENDPOINT}"
-  if [ -z "${peer}" ] && [ "${API_ENDPOINT%/}" = "http://rustfs-node1:9000" ]; then peer="http://rustfs-node2:9000"; fi
+  if [ -z "${peer}" ] && [ -z "${VALIDATION_CASE}" ] && [ "${API_ENDPOINT%/}" = "http://rustfs-node1:9000" ]; then
+    peer="http://rustfs-node2:9000"
+  fi
   RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" \
     python3 "${SCRIPT_DIR}/scripts/table_enable_inflight_write.py" --endpoint "${API_ENDPOINT%/}" \
     --peer-endpoint "${peer%/}" --region "${REGION}" --rest-path "${REST_PATH}" --bucket-prefix "tblinfl${RUN_ID}"
