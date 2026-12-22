@@ -321,9 +321,14 @@ def _make_handler(state: _MockS3State):
                     host = self.headers.get("Host", "127.0.0.1")
                     loc = f"http://{host}/{bucket}/{encoded_key}"
                     resp_xml = f"<PostResponse><Location>{loc}</Location><Bucket>{bucket}</Bucket><Key>{key_name}</Key></PostResponse>".encode()
-                    payload = body.rsplit(b"\r\n\r\n", 1)[1].split(b"\r\n--", 1)[0]
+                    file_part = body.split(b'name="file"; filename="file.txt"', 1)[1]
+                    payload = file_part.split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n--", 1)[0]
                     etag = f'"{hashlib.md5(payload).hexdigest()}"'
                     vid = state.next_id("v") if state.buckets[bucket]["versioning"] else "null"
+                    if not payload and state.defect == "post_empty_reuses_version":
+                        vid = state.objects[bucket][key_name][-1]["version_id"]
+                    if not payload and state.defect == "post_empty_keeps_old_bytes":
+                        payload = state.objects[bucket][key_name][-1]["body"]
                     if state.defect == "post_null_version":
                         vid = "null"
                     if state.defect == "post_wrong_payload":
@@ -1161,6 +1166,8 @@ class S3CompatRegressionsTest(unittest.TestCase):
             ("S3C-1415", "list_parts_premature_end"),
             ("S3C-1415", "list_uploads_unencoded"),
             ("S3C-1415", "post_location_space"),
+            ("S3C-1415", "post_empty_keeps_old_bytes"),
+            ("S3C-1415", "post_empty_reuses_version"),
             ("S3C-1416", "cors_missing_vary_origin"),
             ("S3C-1416", "bad_date_returns_500"),
             ("S3C-1417", "missing_location_header"),

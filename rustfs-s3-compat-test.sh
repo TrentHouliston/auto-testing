@@ -3526,15 +3526,31 @@ test_s3c1104() {
     cmp -s "${TEST_TMP}/s3c-v" "${TEST_TMP}/s3c-checksum-dl" \
       || { echo "GET payload mismatch for ${alg}"; rm_bucket "s3c1104-b1"; return 1; }
   done
-  # Negative: mismatched SHA256 checksum header must be rejected with HTTP 400 BadDigest/InvalidDigest
+  # Use different bytes on a rejected overwrite so GET can distinguish a partial commit.
+  local expected claim
+  printf 'rejected replacement' > "${TEST_TMP}/s3c-replacement" || return 1
+  for expected in BadDigest InvalidDigest InvalidRequest; do
+    case "${expected}" in
+      BadDigest) claim="x-amz-checksum-sha256: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" ;;
+      InvalidDigest) claim="x-amz-checksum-sha256: invalid!" ;;
+      InvalidRequest) claim="x-amz-sdk-checksum-algorithm: SHA256" ;;
+    esac
+    code="$(s3_signed_curl PUT "/s3c1104-b1/f-SHA256" -H "${claim}" --data "${TEST_TMP}/s3c-replacement")"
+    if [ "${code}" != "400" ] || ! grep -Fq "<Code>${expected}</Code>" "${TEST_TMP}/curl.out"; then
+      echo "Expected HTTP 400 ${expected}, got HTTP ${code}: $(head -c 300 "${TEST_TMP}/curl.out")"
+      rm_bucket "s3c1104-b1"
+      return 1
+    fi
+    rm -f "${TEST_TMP}/s3c-after-rejection"
+    aws_run s3api get-object --bucket "s3c1104-b1" --key f-SHA256 --checksum-mode ENABLED "${TEST_TMP}/s3c-after-rejection"
+    assert_aws_ok "GET after ${expected}" && cmp -s "${TEST_TMP}/s3c-v" "${TEST_TMP}/s3c-after-rejection" \
+      || { echo "Original object changed after ${expected}"; rm_bucket "s3c1104-b1"; return 1; }
+  done
   code="$(s3_signed_curl PUT "/s3c1104-b1/f-bad-sha256" \
     -H "x-amz-checksum-sha256: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" \
     --data "${TEST_TMP}/s3c-v")"
-  if [ "${code}" != "400" ] || ! grep -qiE 'BadDigest|InvalidDigest|InvalidRequest|Checksum' "${TEST_TMP}/curl.out"; then
-    echo "corrupted x-amz-checksum-sha256 expected HTTP 400 BadDigest/InvalidDigest, got HTTP ${code}: $(head -c 300 "${TEST_TMP}/curl.out")"
-    rm_bucket "s3c1104-b1"
-    return 1
-  fi
+  [ "${code}" = "400" ] && grep -Fq '<Code>BadDigest</Code>' "${TEST_TMP}/curl.out" \
+    || { echo "New key with invalid checksum was not refused with BadDigest"; rm_bucket "s3c1104-b1"; return 1; }
   aws_run s3api head-object --bucket "s3c1104-b1" --key f-bad-sha256
   assert_aws_fails_with "404" || { echo "object stored despite corrupted checksum"; rm_bucket "s3c1104-b1"; return 1; }
   rm_bucket "s3c1104-b1"

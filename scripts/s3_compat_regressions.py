@@ -651,24 +651,29 @@ def case_s3c_1415(ctx: S3CompatContext) -> dict[str, Any]:
             f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{val}\r\n'
             for name, val in form_fields
         ]
-        form_parts.append(
-            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="file.txt"\r\n'
-            f'Content-Type: text/plain\r\n\r\nhello-post\r\n--{boundary}--\r\n'
-        )
-        form_body = "".join(form_parts).encode("utf-8")
-        post_resp = client.request(
-            "POST",
-            f"/{bucket}",
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-            body=form_body,
-            sign=False,
-        )
+
+        def post_file(content: bytes) -> Response:
+            file_header = (
+                f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="file.txt"\r\n'
+                'Content-Type: text/plain\r\n\r\n'
+            )
+            form_body = ("".join(form_parts) + file_header).encode() + content + f"\r\n--{boundary}--\r\n".encode()
+            return client.request(
+                "POST",
+                f"/{bucket}",
+                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                body=form_body,
+                sign=False,
+            )
+
+        post_resp = post_file(b"hello-post")
         require_status(post_resp, (201, 204), "POST Object form upload")
         location = post_resp.header("location") or (xml_find_text(post_resp.xml(), "Location") if post_resp.body else None)
         if not location or not location.startswith(("http://", "https://")) or " " in location:
             raise CaseFailed(f"POST Object Location must be absolute and URL-encoded, got {location!r}")
 
-        stored = client.request("GET", f"/{bucket}/post space/file.txt")
+        post_path = f"/{bucket}/post space/file.txt"
+        stored = client.request("GET", post_path)
         require_status(stored, 200, "GET after POST Object")
         if stored.body != b"hello-post":
             raise CaseFailed("POST Object payload did not round-trip")
@@ -678,6 +683,17 @@ def case_s3c_1415(ctx: S3CompatContext) -> dict[str, Any]:
         post_version = post_resp.header("x-amz-version-id")
         if not post_version or post_version == "null" or post_version != stored.header("x-amz-version-id"):
             raise CaseFailed("POST Object version ID is missing or differs from GET")
+
+        # Reuse the signed policy and key. A successful empty upload must replace the old bytes.
+        empty_post = post_file(b"")
+        require_status(empty_post, 201, "POST zero-byte file")
+        empty = client.request("GET", post_path)
+        require_status(empty, 200, "GET after empty POST")
+        if empty.body:
+            raise CaseFailed("POST zero-byte file returned nonempty data")
+        empty_version = empty_post.header("x-amz-version-id")
+        if not empty_version or empty_version in ("null", post_version) or empty_version != empty.header("x-amz-version-id"):
+            raise CaseFailed("Empty POST did not create a new readable version")
 
         # (g) ListObjects V1 must advance past a common prefix that holds many
         # delete markers: its NextMarker is a store cursor, and re-wrapping it
