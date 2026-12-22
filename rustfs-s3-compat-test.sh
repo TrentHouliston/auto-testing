@@ -24,6 +24,10 @@
 #
 set -Eeuo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -n "${RUSTFS_S3_STRICT_CHECKS:-}" ]]; then
+  RUSTFS_S3_STRICT_CHECKS="$(python3 "${SCRIPT_DIR}/scripts/lib/s3_strict_checks.py")" || exit 1
+  export RUSTFS_S3_STRICT_CHECKS
+fi
 
 # Per-run temp dir (shared runners may leave stale /tmp files owned by other users)
 TEST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/rustfs-test.XXXXXX")"
@@ -194,6 +198,9 @@ wait_service_active() {
 
 rustfs_config_body() {
   local volumes="$1"
+  if [[ -n "${RUSTFS_S3_STRICT_CHECKS:-}" ]]; then
+    printf 'RUSTFS_S3_STRICT_CHECKS=%s\n' "$RUSTFS_S3_STRICT_CHECKS"
+  fi
   cat <<EOF
 RUSTFS_ACCESS_KEY=${ACCESS_KEY}
 RUSTFS_SECRET_KEY=${SECRET_KEY}

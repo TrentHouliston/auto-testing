@@ -21,7 +21,8 @@ class TableRemotePrivilegeTests(unittest.TestCase):
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 auth = self.headers.get("Authorization", "")
-                matches = "Credential=table-fixture/" in auth and "/ap-south-1/s3/aws4_request" in auth
+                service = "s3tables" if self.path.startswith(("/iceberg/", "/_iceberg/")) else "s3"
+                matches = "Credential=table-fixture/" in auth and f"/ap-south-1/{service}/aws4_request" in auth
                 self.send_response(204 if matches else 403)
                 self.end_headers()
 
@@ -36,7 +37,13 @@ class TableRemotePrivilegeTests(unittest.TestCase):
 unset RUSTFS_ACCESS_KEY RUSTFS_SECRET_KEY RUSTFS_REGION
 ACCESS_KEY=table-fixture SECRET_KEY=fixture-secret REGION=ap-south-1
 API_ENDPOINT=http://127.0.0.1:{server.server_port}
+aws() {{ printf '%s' "$*"; }}
+aws_run s3api list-buckets
+[[ "$AWS_CODE" == 0 && "$AWS_OUT" == "--endpoint-url $API_ENDPOINT --region ap-south-1 s3api list-buckets" ]]
 signed_rest GET /iceberg/v1/config
+signed_rest GET /_iceberg/v1/config
+signed_rest GET /ordinary/key
+signed_rest GET /iceberg/v1/config "" s3
 '''
                 result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10,
                                         env={**os.environ, "no_proxy": "127.0.0.1", "NO_PROXY": "127.0.0.1"})
@@ -44,7 +51,52 @@ signed_rest GET /iceberg/v1/config
                 server.shutdown()
                 thread.join()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "204")
+        self.assertEqual(result.stdout.split(), ["204", "204", "204", "403"])
+
+    def test_s3_and_table_nodes_match_the_selected_checks(self):
+        for script, config in [
+            ("rustfs-s3-compat-test.sh", "rustfs_config_body /tmp/s3"),
+            ("rustfs-table-test.sh", "rustfs_table_config"),
+        ]:
+            for value in ["", "paths, region,paths", "regions", "region,,paths", "paths"+chr(10)+"BAD=1"]:
+                with self.subTest(script=script, value=value):
+                    result = subprocess.run(
+                        ["bash", "-c", f'source "{ROOT / script}"; {config}'],
+                        capture_output=True, text=True, timeout=10, env={**os.environ, "RUSTFS_S3_STRICT_CHECKS": value},
+                    )
+                    if value in ("", "paths, region,paths"):
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        lines = [line for line in result.stdout.splitlines() if line.startswith("RUSTFS_S3_STRICT_CHECKS=")]
+                        self.assertEqual(lines, ["RUSTFS_S3_STRICT_CHECKS=paths,region"] if value else [])
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+
+    def test_tbl106_checks_both_catalog_signing_modes(self):
+        script = r'''source "$SUITE"
+signed_rest() {
+  if [[ "${4:-}" == s3 && "${RUSTFS_S3_STRICT_CHECKS:-}" == catalog-service ]]; then
+    printf '%s\n{"error":{"code":%s,"type":"%s"}}\n' "$STATUS" "$STATUS" "$CODE"
+  else
+    printf '200\n{"overrides":{}}'
+  fi
+}
+curl() { printf '401'; }
+python3() { return 0; }
+test_tbl106
+'''
+        for checks, status, code, ok in [
+            ("", "200", "", True),
+            ("catalog-service", "400", "BadRequestException", True),
+            ("catalog-service", "400", "InvalidRequest", False),
+            ("catalog-service", "200", "", False),
+        ]:
+            with self.subTest(checks=checks, status=status, code=code):
+                result = subprocess.run(
+                    ["bash", "-c", script], capture_output=True, text=True, timeout=10,
+                    env={**os.environ, "SUITE": str(ROOT / "rustfs-table-test.sh"),
+                         "RUSTFS_S3_STRICT_CHECKS": checks, "STATUS": status, "CODE": code},
+                )
+                self.assertEqual(result.returncode == 0, ok, result.stderr)
 
     def test_warehouse_head_requires_all_peers_and_bounds_correlated_reads(self):
         def event(method, uri, request_id="probe", status=200):

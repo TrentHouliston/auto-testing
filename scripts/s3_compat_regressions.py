@@ -11,7 +11,7 @@ from __future__ import annotations
 import argparse
 import base64
 import concurrent.futures
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import datetime
 import hashlib
 import http.client
@@ -35,6 +35,7 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+from scripts.lib.s3_strict_checks import selected_checks
 from scripts.lib.s3_sigv4 import (
     CaseFailed,
     EndpointUnavailable,
@@ -67,6 +68,7 @@ class S3CompatContext:
     large_meta_min_total_bytes: int = 0
     mpu_part1_bytes: int = 5 * 1024 * 1024 + 137
     table_list_keys: int = 16001
+    strict_checks: frozenset[str] = frozenset()
 
 
 def _create_bucket(client: SigV4Client, bucket: str, *, object_lock: bool = False) -> Response:
@@ -263,6 +265,16 @@ def case_s3c_1409(ctx: S3CompatContext) -> dict[str, Any]:
                 raise CaseFailed(f"{method} lost the website redirect metadata")
             if response.header("location") is not None:
                 raise CaseFailed(f"{method} returned a website redirect on the S3 endpoint")
+        if "region" in ctx.strict_checks:
+            old = replace(client, region="")
+            target = f"/{bucket}/hoisted.txt"
+            link = old.presign_path("PUT", target)
+            refused = old.raw_request_path("PUT", link, body=b"replaced")
+            require_error(refused, 400, ["AuthorizationQueryParametersError"], "empty-region presigned PUT")
+            _assert_object_bytes(client, target, payload)
+            refused = old.request("PUT", target, body=b"replaced")
+            require_error(refused, 400, ["AuthorizationHeaderMalformed"], "empty-region header PUT")
+            _assert_object_bytes(client, target, payload)
         return {"bucket": bucket, "owner": head_resp.header("x-amz-meta-owner")}
     finally:
         _cleanup_bucket(client, bucket)
@@ -308,12 +320,55 @@ def case_s3c_1410(ctx: S3CompatContext) -> dict[str, Any]:
         _cleanup_bucket(client, bucket)
 
 
+def _assert_object_bytes(client: SigV4Client, target: str, expected: bytes) -> None:
+    read = client.request("GET", target)
+    require_status(read, 200, "GET to verify stored bytes")
+    if read.body != expected:
+        raise CaseFailed("stored object bytes changed unexpectedly")
+
+
+def _check_literal_keys(client: SigV4Client, bucket: str) -> None:
+    target = f"/{bucket}/a/b"
+    original = b"keep this object"
+    seed = client.request("PUT", target, query={"x-id": "PutObject"}, body=original)
+    require_status(seed, 200, "PUT with matching operation")
+    for path, code in [
+        (f"/{bucket}//a/b", "InvalidArgument"),
+        (f"/{bucket}/a//b", "InvalidArgument"),
+        (f"{target}?tagging&x-id=PutObject", "InvalidRequest"),
+        (f"{target}?x-id=PutObject&x-id=PutObject", "InvalidRequest"),
+    ]:
+        refused = client.request("PUT", path, body=b"new")
+        require_error(refused, 400, [code], "ambiguous PUT")
+        _assert_object_bytes(client, target, original)
+    document = b"<Delete><Object><Key>/a/b</Key></Object></Delete>"
+    response = client.request(
+        "POST", f"/{bucket}", query={"delete": ""},
+        headers={"Content-MD5": base64.b64encode(hashlib.md5(document).digest()).decode("ascii")},
+        body=document,
+    )
+    require_error(response, 400, ["InvalidArgument"], "rooted DeleteObjects key")
+    _assert_object_bytes(client, target, original)
+
+    # A literal percent escape names a different object. Copy must decode the header exactly once.
+    literal = f"/{bucket}/a%2Fb"
+    copy = f"/{bucket}/copy"
+    require_status(client.request("PUT", literal, body=b"literal"), 200, "PUT literal percent")
+    source = urllib.parse.quote(literal, safe="/")
+    require_status(client.request("PUT", copy, headers={"x-amz-copy-source": source}), 200, "COPY literal percent")
+    _assert_object_bytes(client, copy, b"literal")
+    _assert_object_bytes(client, target, original)
+
+
 def case_s3c_1411(ctx: S3CompatContext) -> dict[str, Any]:
     """PUT /a/b followed by DeleteObjects with <Key>/a/b</Key> succeeds without InvalidArgument (#9248)."""
     client = ctx.client
     bucket = unique_bucket("s3c1411")
     _create_bucket(client, bucket)
     try:
+        if "paths" in ctx.strict_checks:
+            _check_literal_keys(client, bucket)
+            return {"bucket": bucket, "literal_paths": True}
         put_resp = client.request("PUT", f"/{bucket}//a/b", body=b"leading-slash-object")
         require_status(put_resp, 200, "PUT leading-slash key /a/b")
 
@@ -391,6 +446,21 @@ def case_s3c_1412(ctx: S3CompatContext) -> dict[str, Any]:
         )
         head_after = client.request("HEAD", f"/{bucket}/checksum-mismatch.bin")
         require_status(head_after, 404, "HEAD after rejected checksum complete")
+        if "payload-sha256" in ctx.strict_checks:
+            target = f"/{bucket}/payload"
+            seed = client.request("PUT", target, headers={"x-amz-checksum-sha256": part_sha}, body=part_data)
+            require_status(seed, 200, "independent Base64 checksum")
+            for line in [sha256_hex(b"new"), sha256_b64(b"new")]:
+                refused = client.request(
+                    "PUT", target, body=b"new", payload_hash=line,
+                    headers={"x-amz-content-sha256": sha256_b64(b"new")},
+                )
+                require_error(refused, 400, ["InvalidRequest"], "Base64 payload declaration")
+                _assert_object_bytes(client, target, part_data)
+            link = client.presign_path("PUT", target, query={"X-Amz-Content-Sha256": sha256_b64(b"new")})
+            refused = client.raw_request_path("PUT", link, body=b"new")
+            require_error(refused, 400, ["InvalidRequest"], "presigned Base64 payload declaration")
+            _assert_object_bytes(client, target, part_data)
         return {"bucket": bucket, "status": comp.status, "error_code": comp.error_code()}
     finally:
         if upload_id:
@@ -2109,6 +2179,7 @@ def _extra_args(parser: argparse.ArgumentParser) -> None:
 def _build_ctx(args: argparse.Namespace, client: SigV4Client) -> S3CompatContext:
     return S3CompatContext(
         client=client,
+        strict_checks=frozenset(selected_checks()),
         restricted_access_key=args.restricted_access_key,
         restricted_secret_key=args.restricted_secret_key,
         xl_meta_versions=args.xl_meta_versions,
