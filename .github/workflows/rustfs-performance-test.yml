@@ -309,15 +309,31 @@ jobs:
           fi
           REPORT_PATH="reports/${REPORT_DATE}.md"
           CONTENT="$(python3 -c 'import base64,sys; print(base64.b64encode(open(sys.argv[1],"rb").read()).decode())' "${REPORT_FILE}")"
-          SHA="$(gh api "repos/rustfs/performance/contents/${REPORT_PATH}" -q '.sha' 2>/dev/null || true)"
+          # curl follows GitHub's 307/308 routing redirects and re-sends the
+          # request body; gh api raises "HTTP 307" on the same response.
+          SHA="$(curl -sSfL --max-time 60 \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/rustfs/performance/contents/${REPORT_PATH}" \
+            | jq -r '.sha // empty' 2>/dev/null || true)"
           if [ -n "${SHA}" ]; then
             jq -n --arg msg "report: ${REPORT_DATE}" --arg content "${CONTENT}" --arg sha "${SHA}" \
               '{message:$msg, content:$content, sha:$sha}' \
-              | gh api --method PUT "repos/rustfs/performance/contents/${REPORT_PATH}" --input - >/dev/null
+              | curl -sSfL --max-time 60 -X PUT \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "Accept: application/vnd.github+json" \
+                -H "Content-Type: application/json" \
+                --data-binary @- \
+                "https://api.github.com/repos/rustfs/performance/contents/${REPORT_PATH}" >/dev/null
           else
             jq -n --arg msg "report: ${REPORT_DATE}" --arg content "${CONTENT}" \
               '{message:$msg, content:$content}' \
-              | gh api --method PUT "repos/rustfs/performance/contents/${REPORT_PATH}" --input - >/dev/null
+              | curl -sSfL --max-time 60 -X PUT \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "Accept: application/vnd.github+json" \
+                -H "Content-Type: application/json" \
+                --data-binary @- \
+                "https://api.github.com/repos/rustfs/performance/contents/${REPORT_PATH}" >/dev/null
           fi
           echo "Uploaded benchmark report to rustfs/performance/${REPORT_PATH}"
 
