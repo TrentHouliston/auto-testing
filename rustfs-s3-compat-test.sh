@@ -2763,6 +2763,10 @@ test_s3c704() {
   code="$(_s3c704_put_document '<LifecycleConfiguration/>')" || return 1
   _s3c704_assert_rejected no-rules MalformedXML "${code}" || return 1
   _s3c704_reject_rule missing MalformedXML '' '<Days>7</Days>' || return 1
+  _s3c704_reject_rule no-tag-key MalformedXML '<Filter><Tag><Value>prod</Value></Tag></Filter>' '<Days>7</Days>' || return 1
+  _s3c704_reject_rule empty-tag-key InvalidArgument '<Filter><Tag><Key/><Value>prod</Value></Tag></Filter>' '<Days>7</Days>' || return 1
+  _s3c704_reject_rule no-and-tag-key MalformedXML '<Filter><And><Prefix>logs/</Prefix><Tag><Value>prod</Value></Tag></And></Filter>' '<Days>7</Days>' || return 1
+  _s3c704_reject_rule empty-and-tag-key InvalidArgument '<Filter><And><Prefix>logs/</Prefix><Tag><Key/><Value>prod</Value></Tag></And></Filter>' '<Days>7</Days>' || return 1
   _s3c704_reject_rule fractional-days InvalidArgument '<Filter/>' '<Days>30.5</Days>' || return 1
   _s3c704_reject_rule split-days InvalidArgument '<Filter/>' '<Days>30<![CDATA[.5]]></Days>' || return 1
   _s3c704_reject_rule size-unit InvalidArgument '<Filter><ObjectSizeGreaterThan>1KiB</ObjectSizeGreaterThan></Filter>' '<Days>30</Days>' || return 1
