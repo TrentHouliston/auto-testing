@@ -44,6 +44,8 @@ RESERVED_PROBE_KEY = ".rustfs-table/warehouses/default/tbl114-probe"
 RESERVED_REJECTION_CODES = ("AccessDenied", "InvalidRequest", "ReservedCatalogObject")
 PENDING_FIELD = "enablement-pending"
 CHUNK = 64 * 1024
+# Strict servers accept catalog requests only when they are signed for this service.
+CATALOG_SERVICE = "s3tables"
 
 
 def chunk(index):
@@ -130,7 +132,7 @@ def check_reserved(endpoints, bucket, label):
 def wait_phase(primary, writer, endpoints, rest, bucket, label, puts):
     put = start_put(writer, bucket, WAIT_HOLD, puts)
     enable_started_at = time.monotonic()
-    enable = primary.request("PUT", f"{rest}/v1/buckets/{bucket}")
+    enable = primary.request("PUT", f"{rest}/v1/buckets/{bucket}", service=CATALOG_SERVICE)
     enabled_at = time.monotonic()
     finish(put, label)
     require_status(enable, 200, f"{label}: enable table bucket while an ordinary write is in flight")
@@ -148,7 +150,7 @@ def wait_phase(primary, writer, endpoints, rest, bucket, label, puts):
 
 def pending_phase(primary, writer, endpoints, rest, bucket, label, puts):
     def pending():
-        response = primary.request("GET", f"{rest}/v1/buckets/{bucket}")
+        response = primary.request("GET", f"{rest}/v1/buckets/{bucket}", service=CATALOG_SERVICE)
         require_status(response, 200, "GET table bucket")
         if PENDING_FIELD not in response.json():
             raise CaseFailed(f"the table-bucket response has no {PENDING_FIELD!r} field")
@@ -156,10 +158,10 @@ def pending_phase(primary, writer, endpoints, rest, bucket, label, puts):
 
     def create_namespace():
         return primary.request("POST", f"{rest}/v1/{bucket}/namespaces", headers={"Content-Type": "application/json"},
-                               body=json.dumps({"namespace": [NAMESPACE]}).encode())
+                               body=json.dumps({"namespace": [NAMESPACE]}).encode(), service=CATALOG_SERVICE)
 
     put = start_put(writer, bucket, PENDING_HOLD, puts)
-    enable = primary.request("PUT", f"{rest}/v1/buckets/{bucket}")
+    enable = primary.request("PUT", f"{rest}/v1/buckets/{bucket}", service=CATALOG_SERVICE)
     require_status(enable, 202, f"{label}: enable table bucket while an ordinary write outlasts the drain")
     if pending() is not True:
         raise CaseFailed(f"the table bucket must report {PENDING_FIELD}: true while the earlier write is in flight")
@@ -211,7 +213,8 @@ def run(primary, peer, rest, bucket_prefix):
             paths += [f"{rest}/v1/{bucket}/namespaces/{NAMESPACE}", f"{rest}/v1/buckets/{bucket}", f"/{bucket}"]
             for path in paths if created else []:
                 try:
-                    status = primary.request("DELETE", path).status
+                    service = CATALOG_SERVICE if path.startswith(f"{rest}/") else None
+                    status = primary.request("DELETE", path, service=service).status
                 except EndpointUnavailable as exc:
                     status = exc
                 if path == f"/{bucket}" and status not in (204, 404):

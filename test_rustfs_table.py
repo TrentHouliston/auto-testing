@@ -430,13 +430,17 @@ class TableEnableInflightWriteTests(unittest.TestCase):
     """TBL-114 against two fake serving endpoints that share one bucket namespace."""
 
     def run_case(self, enable_waits=True, reports_pending=True, pending_value=None, existing=()):
-        state = {"done": threading.Event(), "pending": False, "objects": {}, "buckets": set(existing), "deletes": []}
+        state = {"done": threading.Event(), "pending": False, "objects": {}, "buckets": set(existing), "deletes": [],
+                 "missigned": []}
 
         class Handler(BaseHTTPRequestHandler):
             # HTTP/1.1 makes the handler answer Expect: 100-continue before the body.
             protocol_version = "HTTP/1.1"
 
             def reply(self, status, body=b"", length=None):
+                service = "s3tables" if self.path.startswith("/iceberg/") else "s3"
+                if f"/{service}/aws4_request" not in self.headers.get("Authorization", ""):
+                    state["missigned"].append(f"{self.command} {self.path}")
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(body) if length is None else length))
                 self.end_headers()
@@ -506,6 +510,7 @@ class TableEnableInflightWriteTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
         self.assertEqual(state["objects"], {}, "the case must clean up")
+        self.assertEqual(state["missigned"], [], "catalog requests sign for s3tables, others for s3")
         return result, state["deletes"]
 
     def test_waiting_and_pending_enablement_passes(self):
