@@ -1109,7 +1109,7 @@ S3_COMPAT_REGRESSION_ENTRIES=(
 
 s3_compat_regression_case() {
   RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" AWS_DEFAULT_REGION="${REGION}" \
-    python3 "${SCRIPT_DIR}/scripts/s3_compat_regressions.py" --endpoint "${ENDPOINT}" --case "$1"
+    python3 "${SCRIPT_DIR}/scripts/s3_compat_regressions.py" --endpoint "${ENDPOINT}" --case "$1" --verify-rustfs-defaults
 }
 
 test_s3c1408() { s3_compat_regression_case S3C-1408; }
@@ -1164,6 +1164,7 @@ run_all_tests() {
   run_test S3C-214 "BulkDeleteDuplicateKeys" test_s3c214
   run_test S3C-215 "BulkDeleteMixedDuplicateAndExplicitVersion" test_s3c215
   run_test S3C-216 "BulkDeleteDirAndNullVersionBothOrders" test_s3c216
+  run_test S3C-217 "ConcurrentDeleteObjectsAcrossBuckets" test_s3c217
   run_test S3C-301 "MultipartFullFlow"       test_s3c301
   run_test S3C-302 "UploadPartCopy"          test_s3c302
   run_test S3C-303 "ListPartsAndUploads"     test_s3c303
@@ -1796,6 +1797,50 @@ test_s3c208() {
   printf '%s' "${AWS_OUT}" | jq -e '[.Contents[]?.Key] == ["prefix/o4","prefix/o5"]' >/dev/null \
     || { echo "unexpected remaining keys: ${AWS_OUT}"; return 1; }
   rm_bucket "s3c208-b1"
+}
+
+test_s3c217() {
+  local dir="${TEST_TMP}/s3c217" bucket i batch pid failed=0
+  local -a pids=()
+  mkdir -p "${dir}" || return 1
+  for ((i=0; i<64; i++)); do
+    printf 'payload-%s\n' "${i}" > "${dir}/key-${i}" || return 1
+  done
+  batch="$(jq -cn '{Objects: [range(64) | {Key: ("key-" + tostring)}]}')" || return 1
+  for bucket in s3c217-b1 s3c217-b2; do
+    new_bucket "${bucket}" || return 1
+    aws_run s3 cp "${dir}/" "s3://${bucket}/" --recursive --only-show-errors
+    assert_aws_ok "seed ${bucket}" || return 1
+    aws_run s3api list-objects-v2 --bucket "${bucket}"
+    assert_aws_ok "verify seed ${bucket}" || return 1
+    jq -e --argjson request "${batch}" '
+      ([.Contents[]?.Key] | sort) == ([$request.Objects[].Key] | sort)
+    ' <<< "${AWS_OUT}" >/dev/null || { echo "missing seed objects in ${bucket}"; return 1; }
+  done
+
+  # Each client must inspect the per-key results even on HTTP 200 (rustfs/rustfs#10775).
+  for bucket in s3c217-b1 s3c217-b2; do
+    (
+      AWS_MAX_ATTEMPTS=1 aws_run s3api delete-objects --bucket "${bucket}" --delete "${batch}" --cli-read-timeout 30
+      assert_aws_ok "delete ${bucket}" || exit 1
+      jq -e --argjson request "${batch}" '
+        ((.Errors // []) | length == 0) and
+        ([.Deleted[]?.Key] | sort) == ([$request.Objects[].Key] | sort)
+      ' <<< "${AWS_OUT}" >/dev/null || { echo "incomplete delete for ${bucket}: ${AWS_OUT}"; exit 1; }
+    ) &
+    pids+=("$!")
+  done
+  for pid in "${pids[@]}"; do
+    wait "${pid}" || failed=1
+  done
+  for bucket in s3c217-b1 s3c217-b2; do
+    aws_run s3api list-objects-v2 --bucket "${bucket}"
+    assert_aws_ok "list ${bucket}" && jq -e '(.Contents // []) | length == 0' <<< "${AWS_OUT}" >/dev/null \
+      || { echo "unexpected inventory for ${bucket}: ${AWS_OUT}"; failed=1; }
+    rm_bucket "${bucket}"
+    assert_aws_ok "remove ${bucket}" || failed=1
+  done
+  return "${failed}"
 }
 
 # Dates bracket the Last-Modified time of the source just written by the case.
@@ -2626,17 +2671,40 @@ test_s3c604() {
   rm_bucket "${bucket}"
 }
 
+s3c605_reject_lock() {
+  local path="$1" body="$2" expected="$3" md5 code
+  shift 3
+  md5="$(openssl dgst -md5 -binary "${body}" | openssl base64 -A)" || return 1
+  code="$(s3_signed_curl PUT "${path}" -H "Content-MD5: ${md5}" "$@" --data "${body}")" || return 1
+  [ "${code}" = 400 ] && grep -Fq "<Code>${expected}</Code>" "${TEST_TMP}/curl.out" \
+    || { echo "${path}: expected ${expected} (HTTP ${code})"; return 1; }
+}
+
 test_s3c605() {
   local bucket="s3c605-lk-${RANDOM}-$$" vid marker
   aws_run s3api create-bucket --bucket "${bucket}" --object-lock-enabled-for-bucket
   assert_aws_ok || return 1
   make_test_file "${TEST_TMP}/s3c-v" 512
+  local until="2099-01-01T00:00:00Z" xml="${TEST_TMP}/s3c605.xml" key code
+  s3c605_reject_lock "/${bucket}/invalid-mode" "${TEST_TMP}/s3c-v" InvalidArgument \
+    -H 'x-amz-object-lock-mode: ARCHIVE' -H "x-amz-object-lock-retain-until-date: ${until}" || return 1
+  s3c605_reject_lock "/${bucket}/invalid-hold" "${TEST_TMP}/s3c-v" InvalidArgument \
+    -H 'x-amz-object-lock-legal-hold: on' || return 1
+  for key in invalid-mode invalid-hold; do
+    code="$(s3_signed_curl HEAD "/${bucket}/${key}")" || return 1
+    [ "${code}" = 404 ] || { echo "expected ${key} to be absent (HTTP ${code})"; return 1; }
+  done
+
   aws_run s3api put-object --bucket "${bucket}" --key f --body "${TEST_TMP}/s3c-v"
   assert_aws_ok || return 1
   vid="$(printf '%s' "${AWS_OUT}" | jq -r '.VersionId // empty')"
   [ -n "${vid}" ] && [ "${vid}" != "null" ] || { echo "put-object returned no VersionId"; return 1; }
   aws_run s3api put-object-legal-hold --bucket "${bucket}" --key f --version-id "${vid}" --legal-hold Status=ON
   assert_aws_ok || return 1
+  printf '<LegalHold><Status>on</Status></LegalHold>' > "${xml}" || return 1
+  s3c605_reject_lock "/${bucket}/f?legal-hold" "${xml}" MalformedXML -H 'Content-Type: application/xml' || return 1
+  printf '<Retention><Mode>ARCHIVE</Mode><RetainUntilDate>%s</RetainUntilDate></Retention>' "${until}" > "${xml}" || return 1
+  s3c605_reject_lock "/${bucket}/f?retention" "${xml}" MalformedXML -H 'Content-Type: application/xml' || return 1
   assert_object_lock_protects_version "${bucket}" f "${vid}" "${TEST_TMP}/s3c-v" || return 1
   # Simple delete without --version-id only creates a delete marker (allowed).
   aws_run s3api delete-object --bucket "${bucket}" --key f
@@ -2735,16 +2803,17 @@ test_s3c704() {
     || { echo "lifecycle rule mismatch: ${AWS_OUT}"; return 1; }
 
   local previous="${AWS_OUT}" code
-  _s3c704_put_rule() {
-    local id="$1" filter="$2" expiration="$3" md5
-    printf '<LifecycleConfiguration><Rule><ID>%s</ID><Status>Enabled</Status>%s<Expiration>%s</Expiration></Rule></LifecycleConfiguration>' \
-      "${id}" "${filter}" "${expiration}" > "${TEST_TMP}/s3c704.xml" || return 1
+  _s3c704_put_document() {
+    local md5
+    printf '%s' "$1" > "${TEST_TMP}/s3c704.xml" || return 1
     md5="$(openssl dgst -md5 -binary "${TEST_TMP}/s3c704.xml" | openssl base64 -A)" || return 1
     s3_signed_curl PUT "/s3c704-b1?lifecycle" -H 'Content-Type: application/xml' -H "Content-MD5: ${md5}" --data "${TEST_TMP}/s3c704.xml"
   }
-  _s3c704_reject_rule() {
-    local id="$1" expected="$2" code
-    code="$(_s3c704_put_rule "${id}" "$3" "$4")" || return 1
+  _s3c704_put_rule() {
+    _s3c704_put_document "<LifecycleConfiguration><Rule><ID>$1</ID><Status>Enabled</Status>$2<Expiration>$3</Expiration></Rule></LifecycleConfiguration>"
+  }
+  _s3c704_assert_rejected() {
+    local id="$1" expected="$2" code="$3"
     [ "${code}" = 400 ] && grep -Fq "<Code>${expected}</Code>" "${TEST_TMP}/curl.out" \
       || { echo "${id} did not return ${expected} (HTTP ${code})"; return 1; }
     aws_run s3api get-bucket-lifecycle-configuration --bucket "s3c704-b1"
@@ -2752,7 +2821,20 @@ test_s3c704() {
     jq -e --argjson previous "${previous}" '.Rules == $previous.Rules' <<<"${AWS_OUT}" >/dev/null \
       || { echo "${id}: rejected PUT changed lifecycle rules"; return 1; }
   }
+  _s3c704_reject_rule() {
+    local result
+    result="$(_s3c704_put_rule "$1" "$3" "$4")" || return 1
+    _s3c704_assert_rejected "$1" "$2" "${result}"
+  }
+  code="$(_s3c704_put_document '')" || return 1
+  _s3c704_assert_rejected empty-body MissingRequestBodyError "${code}" || return 1
+  code="$(_s3c704_put_document '<LifecycleConfiguration/>')" || return 1
+  _s3c704_assert_rejected no-rules MalformedXML "${code}" || return 1
   _s3c704_reject_rule missing MalformedXML '' '<Days>7</Days>' || return 1
+  _s3c704_reject_rule no-tag-key MalformedXML '<Filter><Tag><Value>prod</Value></Tag></Filter>' '<Days>7</Days>' || return 1
+  _s3c704_reject_rule empty-tag-key InvalidArgument '<Filter><Tag><Key/><Value>prod</Value></Tag></Filter>' '<Days>7</Days>' || return 1
+  _s3c704_reject_rule no-and-tag-key MalformedXML '<Filter><And><Prefix>logs/</Prefix><Tag><Value>prod</Value></Tag></And></Filter>' '<Days>7</Days>' || return 1
+  _s3c704_reject_rule empty-and-tag-key InvalidArgument '<Filter><And><Prefix>logs/</Prefix><Tag><Key/><Value>prod</Value></Tag></And></Filter>' '<Days>7</Days>' || return 1
   _s3c704_reject_rule fractional-days InvalidArgument '<Filter/>' '<Days>30.5</Days>' || return 1
   _s3c704_reject_rule split-days InvalidArgument '<Filter/>' '<Days>30<![CDATA[.5]]></Days>' || return 1
   _s3c704_reject_rule size-unit InvalidArgument '<Filter><ObjectSizeGreaterThan>1KiB</ObjectSizeGreaterThan></Filter>' '<Days>30</Days>' || return 1
@@ -3287,9 +3369,11 @@ test_s3c1002() {
   s3cmd --host "${ENDPOINT#http://}" --host-bucket "" --access_key="${ACCESS_KEY}" --secret_key="${SECRET_KEY}" \
     --no-ssl --signature-v2 put ${TEST_TMP}/s3c-v "s3://s3c1002-b1/f" >/dev/null 2>&1
   local rc=$?
-  [ "${rc}" -eq 0 ] || { echo "s3cmd SigV2 put failed (exit ${rc})"; return 1; }
+  [ "${rc}" -eq 0 ] || { echo "s3cmd SigV2 put failed (exit ${rc})"; rm_bucket "s3c1002-b1"; return 1; }
   aws_run s3api head-object --bucket "s3c1002-b1" --key f
-  assert_aws_ok || return 1
+  assert_aws_ok || { rm_bucket "s3c1002-b1"; return 1; }
+  "${S3_BULK_PYTHON}" -B "${SCRIPT_DIR}/scripts/s3_sigv2_delete.py" \
+    "${ENDPOINT}" "${REGION}" "s3c1002-b1" "${TEST_TMP}/s3c-v" || { rm_bucket "s3c1002-b1"; return 1; }
   rm_bucket "s3c1002-b1"
 }
 

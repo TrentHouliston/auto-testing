@@ -115,6 +115,10 @@ uninterrupted availability between samples and rollback need dedicated runs.
 
 Use the [upgrade and expansion matrix](docs/upgrade-expansion-validation.md) to run a version pair through hot and cold pool expansion, with and without Rebalance, on auto-testing and a separate Aliyun ECS host.
 
+## Codec streaming GET padding
+
+Run `scripts/codec_streaming_padding.sh /path/to/rustfs` with Bash, OpenSSL and curl 7.75+ on a disposable local test host. The script creates 16 temporary drive directories (EC 12+4), writes a 4 MiB + 127 byte object, then compares full GET bodies before and after enabling codec streaming on restart. It checks the legacy duplex debug marker to catch fallback and removes its temporary data on exit. Covers rustfs/rustfs#10777.
+
 ## UploadPart client-read timeout
 
 Run the `upload-part-client-read-timeout` case with `python3 scripts/s3_upload_part_timeout.py --rustfs-bin /absolute/path/to/rustfs` with Python 3 and `boto3>=1.36,<2`. The runner starts one RustFS process on loopback with a temporary volume and a two-second request-body idle timeout. A signed UploadPart sends a prefix and keeps the connection open until the server answers HTTP 400 with S3 code `RequestTimeout`. A complete HTTP request carrying fewer S3 bytes than declared must return HTTP 400 with `IncompleteBody`. ListParts checks that the timeout left the slot empty and the short overwrite preserved the retry's ETag and size. Completing the upload and reading the object verifies the retry bytes.
@@ -128,6 +132,10 @@ Run `python3 scripts/s3_delete_recovery_discovery.py --rustfs-bin /absolute/path
 For the scoped heal path in [rustfs/rustfs#9853](https://github.com/rustfs/rustfs/issues/9853), run `scripts/run-heal-pressure-regressions.sh RUSTFS_CHECKOUT CANDIDATE_SHA raw-discovery-admission`. This native case occupies the disk's background slot, asserts raw discovery waits, cancels that blocked request, and checks a fresh page can proceed after the slot is released. It records native disk admission evidence. A fleet run is needed to measure the effect of a cancelled bucket heal on active peer RPCs and foreground latency.
 
 Run `python3 -B -m unittest test_s3_delete_recovery_discovery.py` to check the log oracle without a RustFS process.
+
+## Versioned PUT recovery
+
+Run `scripts/s3_versioned_put_recovery.sh <local-linux-rustfs-candidate-image>` with Docker, OpenSSL and SigV4-capable curl for [rustfs/rustfs#10820](https://github.com/rustfs/rustfs/issues/10820). The probe truncates a single-drive object’s `xl.meta` in a disposable bind mount, checks that GET fails, then requires PUT to return a fresh version ID. Both latest and version-specific GET must return the replacement bytes. This checks recovery of the key and makes no claim about recovery of earlier versions.
 
 ## Delete-log restart durability
 
@@ -153,7 +161,11 @@ Run `scripts/validation_capacity/degraded_capacity.sh <locally available Linux R
 
 Leave `RUSTFS_S3_STRICT_CHECKS` unset for the standard compatibility run. Set a comma-separated subset of `region,payload-sha256,catalog-service,paths` for a strict run. The S3 and table launchers pass the selection to their test nodes. When targeting an existing endpoint, use the same selection as the server.
 
-S3C-1409 checks empty signing regions, S3C-1411 checks ambiguous keys, operation hints and multi-delete, and S3C-1412 distinguishes payload digests from checksums. Rejected mutations must preserve the original bytes. TBL-106 exercises both catalog prefixes with `s3tables` and checks whether `s3` is still accepted.
+S3C-1409 checks a custom region and empty regions in signed headers, presigned URLs and browser forms. S3C-1411 checks ambiguous keys, operation hints and multi-delete. Run it directly and through the client-facing proxy to catch proxies that normalize repeated slashes on reads or writes. S3C-1412 distinguishes payload digests from checksums. Rejected mutations must preserve the original bytes.
+
+TBL-103 submits an Iceberg namespace write with a Base64 payload digest on both catalog prefixes. It reads the namespace back with `catalog-service` alone and verifies that a rejected write leaves it absent with `payload-sha256` enabled. TBL-106 checks the signing service and temporary credentials separately.
+
+The RustFS launcher also checks that clients can still write and read back data with empty signing regions and Base64 payload declarations while the corresponding checks are off. To request these RustFS-specific assertions against a running server, use `python3 scripts/s3_compat_regressions.py --case S3C-1409,S3C-1411,S3C-1412 --verify-rustfs-defaults` with the endpoint and credentials configured. Omit the flag for other S3 implementations. Both RustFS modes verify that copying the literal key `a%2Fb` and rejecting a write to `a//b` leave `a/b` intact.
 
 ## S3 request ID parity
 

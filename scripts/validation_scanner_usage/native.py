@@ -12,6 +12,11 @@ from .client import ProbeError, run_command, sha256
 from .contracts import assertion_id
 
 
+NATIVE_ASSERTION_TESTS = {
+    "USAGE-11-A03": "data_usage::tests::persisted_bucket_usage_rejects_stale_bucket_incarnation",
+    "USAGE-11-A04": "prefix_usage::tests::bucket_prefix_usage_reads_live_disk_incarnation_and_fails_closed",
+}
+
 NATIVE_TEST_BINDINGS = {
     "USAGE-24": {
         "crate": "rustfs-scanner",
@@ -39,8 +44,12 @@ def expected_native_test(case) -> str | None:
     return None if binding is None else binding["test"]
 
 
-def validate_native_binding(case, name: str) -> None:
+def validate_native_binding(case, name: str, assertions=()) -> None:
     """Ensure a pinned native case binds to its required candidate test symbol."""
+    for identifier in assertions:
+        required = NATIVE_ASSERTION_TESTS.get(identifier)
+        if required is not None and name != required:
+            raise ProbeError(f"{identifier} requires native test {required}, got {name}", "UNSUPPORTED")
     expected = expected_native_test(case)
     if expected is None:
         return
@@ -54,6 +63,23 @@ def validate_native_binding(case, name: str) -> None:
 
 def evaluate_native_assertion(case, identifier: str, evidence: dict) -> None:
     """Evaluate case-specific oracle invariants on structured native assertion evidence."""
+    if identifier == "USAGE-11-A03":
+        # Only an explicit null proves the lookup returned None. Zero is an
+        # actual quota value, and missing evidence is not a rejection.
+        if not (
+            evidence.get("disk_lookup_failed") is True
+            and type(evidence.get("matching_bytes")) is int and evidence["matching_bytes"] > 0
+            and "stale_bytes" in evidence and evidence["stale_bytes"] is None
+            and "after_corruption_bytes" in evidence and evidence["after_corruption_bytes"] is None
+        ):
+            raise ProbeError("USAGE-11 quota usage did not fail closed on disk identity loss", "FAIL", cleanup_status="FAIL")
+    if identifier == "USAGE-11-A04":
+        if not (
+            evidence.get("incarnation_changed") is True
+            and all(type(evidence.get(key)) is int and evidence[key] > 0 for key in ("previous_bytes", "legacy_bytes"))
+            and all(type(evidence.get(key)) is int and evidence[key] == 0 for key in ("sets_reporting", "objects", "bytes"))
+        ):
+            raise ProbeError("USAGE-11 prefix usage did not isolate the recreated bucket", "FAIL", cleanup_status="FAIL")
     if case.design_id == "USAGE-24" and identifier == "USAGE-24-A01":
         hard_failures = evidence.get("hard_failures")
         if (
@@ -163,12 +189,12 @@ def _run_native_test(case, spec, evidence, timeout):
     name = spec.get("test")
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_:]+", name):
         raise ProbeError("Native manifest must name one exact libtest test")
-    validate_native_binding(case, name)
     known = {assertion_id(case, index) for index in range(len(case.assertions))}
     declared = spec.get("assertions")
     if (not isinstance(declared, list) or not all(isinstance(item, str) for item in declared) or len(set(declared)) != len(declared)
             or not declared or not set(declared) <= known):
         raise ProbeError("Native manifest declares empty or unknown assertion IDs")
+    validate_native_binding(case, name, declared)
     inventory = run_command(native_test_command(binary, name, list_only=True), min(timeout, 30))
     inventory_path = evidence.save("native-inventory", inventory)
     tests = [line[:-6] for line in inventory["stdout"].splitlines() if line.endswith(": test")]

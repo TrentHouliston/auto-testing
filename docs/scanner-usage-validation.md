@@ -105,6 +105,15 @@ The case starts the standalone chart's pod spec in a new namespace. An init cont
 
 The [seed archive](../testdata/scanner-usage/paged-checkpoint-1.0.7.tgz) was written by RustFS 1.0.7. To rebuild it, append the [fixture generator](../testdata/scanner-usage/generate_checkpoint.rs) to `crates/scanner/src/scanner/tests/paged_checkpoint.rs` in a scratch checkout of that tag. Set `USAGE_22_OUTPUT` to a new directory and run `cargo test --locked -p rustfs-scanner --lib -- scanner::tests::paged_checkpoint::seed_helm_checkpoint_restore --exact --nocapture`. From `$USAGE_22_OUTPUT/pool0/disk0`, archive only `.rustfs.sys/format.json`, `.rustfs.sys/pool.bin`, `.rustfs.sys/pool.bin.identity`, `.rustfs.sys/buckets/bucket` and `bucket/item`. Each new fixture has its own disk and bucket identities. When replacing the archive, update its SHA-256 in `scripts/validation_scanner_usage/helm_checkpoint.py` and rerun both charts.
 
+## Same-name bucket recreation (USAGE-11)
+
+Keep the public S3 recreation check (A01) and the existing carry, overlay, certificate and ACK check (A02). Add two separate entries to the same candidate's `cases.USAGE-11.tests` native manifest. Each test uses its own temporary disks and emits its assertion and cleanup milestones. No fault is injected into the configured endpoint.
+
+- Bind `USAGE-11-A03` to `data_usage::tests::persisted_bucket_usage_rejects_stale_bucket_incarnation` in `rustfs-ecstore`. The matching snapshot must yield positive bytes. Both the stale snapshot and the lookup after corrupting the sidecar with the matching identity cached must yield explicit JSON null. An independent disk lookup must fail.
+- Bind `USAGE-11-A04` to `prefix_usage::tests::bucket_prefix_usage_reads_live_disk_incarnation_and_fails_closed` in `rustfs-scanner`. After deletion and recreation, the UUID must change and an identity-less set cache must contribute zero sets, objects and bytes. Require positive controls for the previous incarnation and for a live legacy bucket without a sidecar.
+
+Run `--cases USAGE-11` with the candidate and native manifests. A single PR build may expose just one of these hooks. Preserve partial evidence and leave missing coverage unsupported. Never combine binaries built from different source revisions into a single candidate report.
+
 ## Usage reset recovery (USAGE-25)
 
 USAGE-25 combines a public reset recovery probe with a candidate-native assertion. The public probe creates and seeds its own bucket, waits for exact certified usage, then needs Admin credentials allowed to `POST /rustfs/admin/v3/scanner/usage-state/reset` with `{"mode":"full-rebuild"}`. It requires the reset response to report `status=reset`, `mode=full-rebuild`, `usage_state=bootstrap-pending`, a `leader_epoch` above the previously published scanner epoch, a `next_cycle` above the previously published cycle, and only scanner usage-state reset paths including the primary `buckets/.usage.v2.json` slot. It then waits for the scanner to publish converged usage with `scanner_epoch >= leader_epoch` and `scanner_cycle >= next_cycle`, matching the independent S3 inventory. Because the reset applies to the whole deployment's scanner usage state, schedule this public probe only on an isolated validation deployment.
@@ -203,7 +212,7 @@ The public-probe column identifies executable probes in this repository. USAGE-0
 | USAGE-08 | Unique absent bucket and eventual exactness | Cold cluster, no LKG, legacy primary/quota isolation |
 | USAGE-09 | Carried/observed metadata sampling | Multi-round timestamps, source mixing and certificate provenance |
 | USAGE-10 | None | Crash before/after EOF CAS and successor fencing |
-| USAGE-11 | Same-name owned bucket recreation and exact successor | Old-incarnation carry/overlay/ACK rejection |
+| USAGE-11 | Same-name owned bucket recreation and exact successor | Old-incarnation carry/overlay/ACK rejection, stamped quota and prefix cache isolation |
 | USAGE-12 | None | Watch gaps, install race, expiry, restart, overflow and ABA |
 | USAGE-13 | None | Lease/CAS/companion failure and budget/terminal/drain races |
 | USAGE-14 | None | Lost/reordered/duplicate ACK and post-walk mutation |
