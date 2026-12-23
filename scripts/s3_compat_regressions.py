@@ -857,29 +857,55 @@ def case_s3c_1415(ctx: S3CompatContext) -> dict[str, Any]:
 
 
 def _check_cors_preflights(client: SigV4Client, bucket: str) -> None:
-    for label, fields, expected in [
-        ("wildcard", ["X-Amz-Acl, x-amz-meta-a"], 200),
-        ("mixed", ["X-Amz-Acl, x-other"], 403),
-        ("repeated", ["X-Amz-Acl", "x-amz-meta-a"], 403),
+    origin = "https://app.example.com"
+    names = "X-Amz-Acl, x-amz-meta-a"
+    for label, origins, methods, fields, expected in [
+        ("wildcard", [origin], ["PUT"], [names], 200),
+        ("blank", [origin], ["PUT"], [""], 200),
+        ("headerless", [], [], [], 400),
+        ("missing origin", [], ["PUT"], [], 400),
+        ("missing method", [origin], [], [], 400),
+        ("duplicate origin", [origin, origin], ["PUT"], [names], 403),
+        ("duplicate method", [origin], ["PUT", "PUT"], [names], 403),
+        ("invalid origin", [origin + " " + origin], ["PUT"], [names], 403),
+        ("mixed", [origin], ["PUT"], ["X-Amz-Acl, x-other"], 403),
+        ("repeated", [origin], ["PUT"], ["X-Amz-Acl", "x-amz-meta-a"], 403),
     ]:
-        # A mapping would collapse two field lines into one and miss the repeated-field case.
+        # Send separate field lines. A mapping would hide duplicates.
         conn = client._connection()
         try:
             conn.putrequest("OPTIONS", f"/{bucket}/cors.txt")
-            conn.putheader("Origin", "https://app.example.com")
-            conn.putheader("Access-Control-Request-Method", "PUT")
+            for value in origins:
+                conn.putheader("Origin", value)
+            for value in methods:
+                conn.putheader("Access-Control-Request-Method", value)
             for value in fields:
                 conn.putheader("Access-Control-Request-Headers", value)
             conn.endheaders()
             response = conn.getresponse()
-            response.read()
+            body = response.read()
             if response.status != expected:
                 raise CaseFailed(f"{label} preflight: expected HTTP {expected}, got {response.status}")
-            echo = response.headers.get_all("Access-Control-Allow-Headers", [])
-            if expected == 200 and echo != fields:
-                raise CaseFailed(f"preflight echo: expected {fields!r}, got {echo!r}")
-            if expected == 403 and echo:
-                raise CaseFailed(f"{label} denied preflight returned Access-Control-Allow-Headers")
+            if expected == 200:
+                if response.headers.get_all("Access-Control-Allow-Origin") != origins:
+                    raise CaseFailed(f"{label} preflight grant: missing or incorrect origin")
+                echo = response.headers.get_all("Access-Control-Allow-Headers", [])
+                wanted = [value for value in fields if value]
+                if echo != wanted:
+                    raise CaseFailed(f"{label} preflight echo: expected {wanted!r}, got {echo!r}")
+                continue
+            if any(key.lower().startswith("access-control-") for key in response.headers):
+                raise CaseFailed(f"{label} denied preflight returned CORS grants")
+            try:
+                error = ET.fromstring(body)
+            except ET.ParseError as exc:
+                raise CaseFailed(f"{label} preflight: invalid XML") from exc
+            expected_code = "BadRequest" if expected == 400 else "AccessForbidden"
+            if error.tag.split("}")[-1] != "Error" or error.findtext("{*}Code") != expected_code:
+                raise CaseFailed(f"{label} preflight: expected {expected_code}")
+            request_id = error.findtext("{*}RequestId")
+            if not request_id or response.headers.get_all("x-amz-request-id") != [request_id]:
+                raise CaseFailed(f"{label} preflight: missing or inconsistent request ID")
         except (OSError, http.client.HTTPException) as exc:
             raise EndpointUnavailable(f"{label} preflight failed: {exc}") from exc
         finally:

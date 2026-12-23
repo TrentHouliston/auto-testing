@@ -109,16 +109,36 @@ def _make_handler(state: _MockS3State):
 
         def do_OPTIONS(self):
             bucket, key, _, _ = self._parse()
-            if (
-                key != "cors.txt"
-                or not state.buckets.get(bucket, {}).get("cors_put_wildcard")
-                or self.headers.get("Origin") != "https://app.example.com"
-                or self.headers.get("Access-Control-Request-Method") != "PUT"
-            ):
+            if key != "cors.txt" or not state.buckets.get(bucket, {}).get("cors_put_wildcard"):
                 self._send(400)
                 return
+            origin = "https://app.example.com"
+            origins = self.headers.get_all("Origin", [])
+            methods = self.headers.get_all("Access-Control-Request-Method", [])
             fields = self.headers.get_all("Access-Control-Request-Headers", [])
-            if fields == ["X-Amz-Acl", "x-amz-meta-a"]:
+            if not origins or not methods:
+                if state.defect == "cors_empty_error" and not origins and not methods:
+                    self._send(400)
+                    return
+                code = "BadRequest"
+                if state.defect == "cors_missing_method_code" and origins:
+                    code = "AccessForbidden"
+                request_id = "req-2" if state.defect == "cors_missing_origin_id" and methods else "req-1"
+                body = f"<Error><Code>{code}</Code><RequestId>{request_id}</RequestId></Error>".encode()
+                self._send(400, body, {"x-amz-request-id": "req-1"})
+                return
+            if origins == [origin, origin]:
+                allowed = state.defect == "cors_allow_duplicate_origin"
+            elif origins == [origin + " " + origin]:
+                allowed = state.defect == "cors_allow_bad_origin"
+            elif methods == ["PUT", "PUT"]:
+                allowed = state.defect == "cors_allow_duplicate_method"
+            elif origins != [origin] or methods != ["PUT"]:
+                self._send(400)
+                return
+            elif fields == [""]:
+                allowed = state.defect != "cors_reject_blank"
+            elif fields == ["X-Amz-Acl", "x-amz-meta-a"]:
                 allowed = state.defect == "cors_allow_repeated"
             elif fields == ["X-Amz-Acl, x-other"]:
                 allowed = state.defect == "cors_allow_mixed"
@@ -127,9 +147,24 @@ def _make_handler(state: _MockS3State):
             else:
                 self._send(400)
                 return
-            echo = fields[0].lower() if state.defect == "cors_lowercase_echo" else fields[0]
-            headers = {"Access-Control-Allow-Headers": echo} if allowed or state.defect == "cors_echo_denied" else {}
-            self._send(200 if allowed else 403, headers=headers)
+            if allowed:
+                echo = fields[0].lower() if state.defect == "cors_lowercase_echo" else fields[0]
+                headers = {"Access-Control-Allow-Headers": echo} if echo or state.defect == "cors_echo_blank" else {}
+                if state.defect != "cors_missing_grant":
+                    headers["Access-Control-Allow-Origin"] = origin
+                self._send(200, headers=headers)
+                return
+            headers = {"x-amz-request-id": "req-1"}
+            if state.defect == "cors_echo_denied":
+                headers["Access-Control-Allow-Headers"] = fields[0]
+            if state.defect == "cors_grant_denied":
+                headers["Access-Control-Allow-Origin"] = origin
+            if state.defect == "cors_missing_id":
+                del headers["x-amz-request-id"]
+            code = "AccessDenied" if state.defect == "cors_wrong_code" else "AccessForbidden"
+            request_id = "req-2" if state.defect == "cors_wrong_id" else "req-1"
+            body = f"<Error><Code>{code}</Code><RequestId>{request_id}</RequestId></Error>".encode()
+            self._send(403, b"<Error>" if state.defect == "cors_malformed_xml" else body, headers)
 
         def do_PUT(self):
             if not self._check_amz_date():
@@ -1134,11 +1169,25 @@ class S3CompatRegressionsTest(unittest.TestCase):
 
     def test_s3c_1416_preflight_failures(self):
         for defect, expected in [
+            ("cors_empty_error", "headerless preflight: invalid XML"),
+            ("cors_missing_method_code", "missing method preflight: expected BadRequest"),
+            ("cors_missing_origin_id", "missing origin preflight: missing or inconsistent request ID"),
             ("cors_reject_wildcard", "wildcard preflight"),
             ("cors_lowercase_echo", "preflight echo"),
             ("cors_allow_mixed", "mixed preflight"),
             ("cors_allow_repeated", "repeated preflight"),
             ("cors_echo_denied", "denied preflight"),
+            ("cors_allow_duplicate_origin", "duplicate origin preflight"),
+            ("cors_allow_duplicate_method", "duplicate method preflight"),
+            ("cors_allow_bad_origin", "invalid origin preflight"),
+            ("cors_reject_blank", "blank preflight"),
+            ("cors_echo_blank", "preflight echo"),
+            ("cors_missing_grant", "preflight grant"),
+            ("cors_grant_denied", "denied preflight"),
+            ("cors_wrong_code", "AccessForbidden"),
+            ("cors_malformed_xml", "invalid XML"),
+            ("cors_wrong_id", "request ID"),
+            ("cors_missing_id", "request ID"),
         ]:
             with self.subTest(defect=defect), self.assertRaisesRegex(CaseFailed, expected):
                 self._run_with_stub("S3C-1416", defect=defect)
