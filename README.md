@@ -163,6 +163,8 @@ Leave `RUSTFS_S3_STRICT_CHECKS` unset for the standard compatibility run. Set a 
 
 S3C-1409 checks empty signing regions, S3C-1411 checks ambiguous keys, operation hints and multi-delete, and S3C-1412 distinguishes payload digests from checksums. Rejected mutations must preserve the original bytes. TBL-106 exercises both catalog prefixes with `s3tables` and checks whether `s3` is still accepted.
 
+The RustFS launcher also checks that clients can still write and read back data with empty signing regions and Base64 payload declarations while the corresponding checks are off. To request these RustFS-specific assertions against a running server, use `python3 scripts/s3_compat_regressions.py --case S3C-1409,S3C-1411,S3C-1412 --verify-rustfs-defaults` with the endpoint and credentials configured. Omit the flag for other S3 implementations. Both RustFS modes verify that copying the literal key `a%2Fb` and rejecting a write to `a//b` leave `a/b` intact.
+
 ## S3 request ID parity
 
 Run `python3 scripts/s3_request_id_parity.py --rustfs-bin /absolute/path/to/rustfs` with Python 3.10+ and boto3. The case checks the two request ID headers on a successful GET and a missing object, the ID in the error XML, and the matching HTTP completion event for each request.

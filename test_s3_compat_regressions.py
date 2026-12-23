@@ -137,8 +137,25 @@ def _make_handler(state: _MockS3State):
             bucket, key, q, _ = self._parse()
             body = self._read_body()
             with state.lock:
+                credential = q.get("X-Amz-Credential", self.headers.get("Authorization", ""))
+                if "//s3/aws4_request" in credential:
+                    mode = "query" if "X-Amz-Credential" in q else "header"
+                    if state.defect == f"reject_legacy_{mode}":
+                        self._xml_err(400, "InvalidRequest")
+                        return
+                if len(self.headers.get("x-amz-content-sha256", "")) == 44:
+                    if state.defect == "reject_legacy_digest":
+                        self._xml_err(400, "InvalidRequest")
+                        return
+                    if state.defect == "discard_legacy_write":
+                        self._send(200)
+                        return
+                if ("//" in key or (state.strict and key.startswith("/"))) and state.defect != "folded_path":
+                    self._xml_err(400, "InvalidArgument")
+                    return
+                if state.defect == "alias_literal_percent":
+                    key = urllib.parse.unquote(key)
                 if state.strict:
-                    credential = q.get("X-Amz-Credential", self.headers.get("Authorization", ""))
                     if "//s3/aws4_request" in credential and state.defect != "empty_region":
                         code = "AuthorizationQueryParametersError" if "X-Amz-Credential" in q else "AuthorizationHeaderMalformed"
                         self._xml_err(400, code)
@@ -148,9 +165,6 @@ def _make_handler(state: _MockS3State):
                         return
                     if len(self.headers.get("x-amz-content-sha256", "")) == 44 and state.defect != "base64_payload":
                         self._xml_err(400, "InvalidRequest")
-                        return
-                    if (key.startswith("/") or "//" in key) and state.defect != "folded_path":
-                        self._xml_err(400, "InvalidArgument")
                         return
                     if "x-id" in q and ("tagging" in q or self.path.count("x-id=") > 1) and state.defect != "x_id":
                         self._xml_err(400, "InvalidRequest")
@@ -1020,7 +1034,7 @@ class _QuietHTTPServer(ThreadingHTTPServer):
 
 
 class S3CompatRegressionsTest(unittest.TestCase):
-    def _run_with_stub(self, case_id: str, defect: str | None = None, *, strict: bool = False):
+    def _run_with_stub(self, case_id: str, defect: str | None = None, *, strict: bool = False, verify_rustfs_defaults: bool = True):
         state = _MockS3State(defect=defect)
         state.strict = strict
         server = _QuietHTTPServer(("127.0.0.1", 0), _make_handler(state))
@@ -1038,6 +1052,7 @@ class S3CompatRegressionsTest(unittest.TestCase):
                 mpu_part1_bytes=4096,
                 table_list_keys=3,
                 strict_checks=frozenset({"paths", "region", "payload-sha256"}) if strict else frozenset(),
+                verify_rustfs_defaults=verify_rustfs_defaults,
             )
             _, fn = mod.CASES[case_id]
             return fn(ctx)
@@ -1045,6 +1060,24 @@ class S3CompatRegressionsTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
+
+    def test_compatibility_defaults(self):
+        for case, defect in [
+            ("S3C-1409", "reject_legacy_header"),
+            ("S3C-1409", "reject_legacy_query"),
+            ("S3C-1411", "alias_literal_percent"),
+            ("S3C-1411", "folded_path"),
+            ("S3C-1411", "double_decode_copy"),
+            ("S3C-1412", "reject_legacy_digest"),
+            ("S3C-1412", "discard_legacy_write"),
+        ]:
+            with self.subTest(case=case, defect=defect), self.assertRaises(mod.CaseFailed):
+                self._run_with_stub(case, defect)
+
+    def test_other_s3_endpoints_do_not_require_rustfs_defaults(self):
+        self._run_with_stub("S3C-1409", "reject_legacy_header", verify_rustfs_defaults=False)
+        self._run_with_stub("S3C-1411", "folded_path", verify_rustfs_defaults=False)
+        self._run_with_stub("S3C-1412", "reject_legacy_digest", verify_rustfs_defaults=False)
 
     def test_strict_compatibility_checks(self):
         for case, defects in [

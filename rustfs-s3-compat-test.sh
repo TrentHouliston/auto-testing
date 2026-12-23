@@ -1109,7 +1109,7 @@ S3_COMPAT_REGRESSION_ENTRIES=(
 
 s3_compat_regression_case() {
   RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" AWS_DEFAULT_REGION="${REGION}" \
-    python3 "${SCRIPT_DIR}/scripts/s3_compat_regressions.py" --endpoint "${ENDPOINT}" --case "$1"
+    python3 "${SCRIPT_DIR}/scripts/s3_compat_regressions.py" --endpoint "${ENDPOINT}" --case "$1" --verify-rustfs-defaults
 }
 
 test_s3c1408() { s3_compat_regression_case S3C-1408; }
