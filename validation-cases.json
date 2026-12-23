@@ -5713,6 +5713,32 @@
           }
         },
         {
+          "id": "s3.compatibility.s3c-217",
+          "source_status": "procedure-ready",
+          "priority": "P1",
+          "channels": [
+            "s3-api"
+          ],
+          "assertions": [
+            "Concurrent DeleteObjects clients in distinct buckets each acknowledge all 64 requested keys with no per-key errors before the client read timeout.",
+            "Both buckets list empty after the requests and can be removed."
+          ],
+          "probes": {
+            "sourceCase": "S3C-217",
+            "executionMode": "configured-endpoint",
+            "runner": "rustfs-s3-compat-test.sh",
+            "topology": "single-1disk"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-s3-compat-test.sh"
+            ],
+            "case_ids": [
+              "S3C-217"
+            ]
+          }
+        },
+        {
           "id": "s3.compatibility.s3c-301",
           "source_status": "procedure-ready",
           "priority": "P1",
