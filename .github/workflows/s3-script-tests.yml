@@ -15,6 +15,7 @@ on:
       - scripts/s3_conformance_runner.py
       - test_s3_conformance_runner.py
       - scripts/s3_bulk_delete_regressions.py
+      - scripts/s3_sigv2_delete.py
       - scripts/s3_bulk_delete_keys.py
       - scripts/performance_s3.py
       - scripts/local_rustfs.py
@@ -64,6 +65,7 @@ on:
       - scripts/s3_conformance_runner.py
       - test_s3_conformance_runner.py
       - scripts/s3_bulk_delete_regressions.py
+      - scripts/s3_sigv2_delete.py
       - scripts/s3_bulk_delete_keys.py
       - scripts/performance_s3.py
       - scripts/local_rustfs.py

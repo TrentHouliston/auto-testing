@@ -6,6 +6,7 @@ on:
       - validation-cases.json
       - validation-migration-review.json
       - rustfs-s3-compat-test.sh
+      - scripts/s3_sigv2_delete.py
       - scripts/macos_overwrite_restart.py
       - scripts/storage_cleanup_regressions.py
       - scripts/test_storage_companions.py
@@ -114,6 +115,7 @@ on:
       - validation-cases.json
       - validation-migration-review.json
       - rustfs-s3-compat-test.sh
+      - scripts/s3_sigv2_delete.py
       - scripts/macos_overwrite_restart.py
       - scripts/storage_cleanup_regressions.py
       - scripts/test_storage_companions.py

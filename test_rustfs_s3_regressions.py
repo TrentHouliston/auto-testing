@@ -471,6 +471,73 @@ test_s3c1206
                       SCRIPT.read_text())
         self.assertIn('run_test S3C-212 "ReservedStorageNames"    test_s3c212', SCRIPT.read_text())
 
+    def test_sigv2_delete_keeps_failure_visible_after_cleanup(self):
+        body = r"""
+source "$RUNNER"
+s3cmd() { return 0; }
+new_bucket() { return 0; }
+make_test_file() { return 0; }
+aws_run() { return 0; }
+assert_aws_ok() { return 0; }
+rm_bucket() { echo "cleanup $1"; }
+probe() {
+  [[ "$2" == */scripts/s3_sigv2_delete.py && "$5" == s3c1002-b1 && "$6" == "$TEST_TMP/s3c-v" ]] || return 3
+  echo "delete checked"
+  return "$PROBE_EXIT"
+}
+S3_BULK_PYTHON=probe
+ENDPOINT=http://localhost
+test_s3c1002
+"""
+        for status in (0, 1, 2):
+            with self.subTest(status=status):
+                result = subprocess.run(["bash", "-c", body], env=dict(os.environ, RUNNER=str(SCRIPT), PROBE_EXIT=str(status)),
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.stdout.splitlines(), ["delete checked", "cleanup s3c1002-b1"])
+                self.assertEqual(result.returncode, 1 if status else 0)
+
+    def test_sigv2_delete_needs_an_intact_object_and_a_successful_retry(self):
+        from unittest.mock import Mock, call, patch
+        from scripts import s3_sigv2_delete as case
+
+        def response(status, body):
+            return case.Response(status, "", {}, [], body, 0)
+
+        good = [
+            response(400, b"<Error><Code>MissingContentMD5</Code></Error>"),
+            response(200, b"original"),
+            response(200, b"<DeleteResult><Deleted><Key>f</Key></Deleted></DeleteResult>"),
+            response(404, b"<Error><Code>NoSuchKey</Code></Error>"),
+        ]
+
+        def run(steps):
+            client = Mock()
+            client.request.side_effect = steps[1::2]
+            with patch.object(case, "delete", side_effect=steps[::2]) as delete:
+                case.check(client, "bucket", b"original")
+                self.assertEqual(delete.call_args_list, [
+                    call(client, "bucket", with_md5=False), call(client, "bucket", with_md5=True),
+                ])
+                self.assertEqual(client.request.call_args_list, [call("GET", "/bucket/f")] * 2)
+
+        run(good)
+        for index, bad in (
+            (0, response(400, b"<Error><Code>InvalidRequest</Code></Error>")),
+            (0, response(400, b"<Error><Code>MissingContent</Code></Error>")),
+            (0, response(200, b"<DeleteResult/>")),
+            (1, response(200, b"changed")),
+            (1, good[3]),
+            (2, response(200, b"<DeleteResult><Error><Key>f</Key></Error></DeleteResult>")),
+            (2, response(200, b"<DeleteResult><Deleted><Key>g</Key></Deleted></DeleteResult>")),
+            (3, good[1]),
+            (3, response(404, b"<Error><Code>NoSuchBucket</Code></Error>")),
+        ):
+            with self.subTest(index=index, status=bad.status, body=bad.body):
+                steps = good.copy()
+                steps[index] = bad
+                with self.assertRaises(case.CaseFailed):
+                    run(steps)
+
     def test_audit_hardened_s3c_cases_enforce_strict_semantics(self):
         # S3C-305: fails if server accepts out-of-order or small non-final part with 200 OK
         def run_bash(body):

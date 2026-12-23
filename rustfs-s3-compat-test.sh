@@ -3287,9 +3287,11 @@ test_s3c1002() {
   s3cmd --host "${ENDPOINT#http://}" --host-bucket "" --access_key="${ACCESS_KEY}" --secret_key="${SECRET_KEY}" \
     --no-ssl --signature-v2 put ${TEST_TMP}/s3c-v "s3://s3c1002-b1/f" >/dev/null 2>&1
   local rc=$?
-  [ "${rc}" -eq 0 ] || { echo "s3cmd SigV2 put failed (exit ${rc})"; return 1; }
+  [ "${rc}" -eq 0 ] || { echo "s3cmd SigV2 put failed (exit ${rc})"; rm_bucket "s3c1002-b1"; return 1; }
   aws_run s3api head-object --bucket "s3c1002-b1" --key f
-  assert_aws_ok || return 1
+  assert_aws_ok || { rm_bucket "s3c1002-b1"; return 1; }
+  "${S3_BULK_PYTHON}" -B "${SCRIPT_DIR}/scripts/s3_sigv2_delete.py" \
+    "${ENDPOINT}" "${REGION}" "s3c1002-b1" "${TEST_TMP}/s3c-v" || { rm_bucket "s3c1002-b1"; return 1; }
   rm_bucket "s3c1002-b1"
 }
 
