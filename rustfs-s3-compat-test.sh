@@ -2626,17 +2626,40 @@ test_s3c604() {
   rm_bucket "${bucket}"
 }
 
+s3c605_reject_lock() {
+  local path="$1" body="$2" expected="$3" md5 code
+  shift 3
+  md5="$(openssl dgst -md5 -binary "${body}" | openssl base64 -A)" || return 1
+  code="$(s3_signed_curl PUT "${path}" -H "Content-MD5: ${md5}" "$@" --data "${body}")" || return 1
+  [ "${code}" = 400 ] && grep -Fq "<Code>${expected}</Code>" "${TEST_TMP}/curl.out" \
+    || { echo "${path}: expected ${expected} (HTTP ${code})"; return 1; }
+}
+
 test_s3c605() {
   local bucket="s3c605-lk-${RANDOM}-$$" vid marker
   aws_run s3api create-bucket --bucket "${bucket}" --object-lock-enabled-for-bucket
   assert_aws_ok || return 1
   make_test_file "${TEST_TMP}/s3c-v" 512
+  local until="2099-01-01T00:00:00Z" xml="${TEST_TMP}/s3c605.xml" key code
+  s3c605_reject_lock "/${bucket}/invalid-mode" "${TEST_TMP}/s3c-v" InvalidArgument \
+    -H 'x-amz-object-lock-mode: ARCHIVE' -H "x-amz-object-lock-retain-until-date: ${until}" || return 1
+  s3c605_reject_lock "/${bucket}/invalid-hold" "${TEST_TMP}/s3c-v" InvalidArgument \
+    -H 'x-amz-object-lock-legal-hold: on' || return 1
+  for key in invalid-mode invalid-hold; do
+    code="$(s3_signed_curl HEAD "/${bucket}/${key}")" || return 1
+    [ "${code}" = 404 ] || { echo "expected ${key} to be absent (HTTP ${code})"; return 1; }
+  done
+
   aws_run s3api put-object --bucket "${bucket}" --key f --body "${TEST_TMP}/s3c-v"
   assert_aws_ok || return 1
   vid="$(printf '%s' "${AWS_OUT}" | jq -r '.VersionId // empty')"
   [ -n "${vid}" ] && [ "${vid}" != "null" ] || { echo "put-object returned no VersionId"; return 1; }
   aws_run s3api put-object-legal-hold --bucket "${bucket}" --key f --version-id "${vid}" --legal-hold Status=ON
   assert_aws_ok || return 1
+  printf '<LegalHold><Status>on</Status></LegalHold>' > "${xml}" || return 1
+  s3c605_reject_lock "/${bucket}/f?legal-hold" "${xml}" MalformedXML -H 'Content-Type: application/xml' || return 1
+  printf '<Retention><Mode>ARCHIVE</Mode><RetainUntilDate>%s</RetainUntilDate></Retention>' "${until}" > "${xml}" || return 1
+  s3c605_reject_lock "/${bucket}/f?retention" "${xml}" MalformedXML -H 'Content-Type: application/xml' || return 1
   assert_object_lock_protects_version "${bucket}" f "${vid}" "${TEST_TMP}/s3c-v" || return 1
   # Simple delete without --version-id only creates a delete marker (allowed).
   aws_run s3api delete-object --bucket "${bucket}" --key f

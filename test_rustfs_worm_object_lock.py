@@ -17,6 +17,20 @@ PUTS=0
 V1_DELETED=0
 STORED_V1=""
 STORED_V2=""
+s3_signed_curl() {
+  printf 'curl %s\n' "$*" >> "$CALL_LOG"
+  local error=InvalidArgument
+  case "$1:$2" in
+    HEAD:*/invalid-*) [ "$SCENARIO" = "stored-${2##*-}" ] && echo 200 || echo 404; return ;;
+    PUT:*/invalid-mode) [ "$SCENARIO" != bad-mode ] || error=MalformedXML ;;
+    PUT:*/invalid-hold) [ "$SCENARIO" != bad-hold ] || error=MalformedXML ;;
+    PUT:*/f\?legal-hold|PUT:*/f\?retention)
+      [ "$SCENARIO" = "bad-${2##*\?}" ] || error=MalformedXML ;;
+    *) return 1 ;;
+  esac
+  printf '<Error><Code>%s</Code></Error>' "$error" > "${TEST_TMP}/curl.out"
+  [ "$SCENARIO" = wrong-status ] && echo 403 || echo 400
+}
 aws_run() {
   printf '%s\n' "$*" >> "$CALL_LOG"
   local method="${2:-}" vid="" body="" bypass=0 arg prev="" dest="" src="" deny=0
@@ -181,6 +195,18 @@ class WormObjectLockOracleTest(unittest.TestCase):
         bypass = [line for line in lines if "--bypass-governance-retention" in line and "--version-id v1" in line]
         self.assertEqual(len(bypass), 1)
         self.assertIn("COMPLIANCE", next(line for line in lines if operation(line) == "put-object-retention"))
+
+    def test_lock_errors_depend_on_where_the_value_was_sent(self):
+        calls = self.assert_case(605, "success", True)
+        for suffix in ("invalid-mode", "invalid-hold"):
+            self.assertIn(f"/{suffix} ", calls)
+            self.assertRegex(calls, rf"curl HEAD /[^/]+/{suffix}\n")
+        for resource in ("legal-hold", "retention"):
+            self.assertIn(f"/f?{resource} ", calls)
+        for scenario in ("bad-mode", "bad-hold", "bad-legal-hold", "bad-retention",
+                         "stored-mode", "stored-hold", "wrong-status"):
+            with self.subTest(scenario=scenario):
+                self.assert_case(605, scenario, False)
 
     def test_legal_hold_blocks_delete_until_it_is_cleared(self):
         calls = self.assert_case(605, "success", True)
