@@ -2735,16 +2735,17 @@ test_s3c704() {
     || { echo "lifecycle rule mismatch: ${AWS_OUT}"; return 1; }
 
   local previous="${AWS_OUT}" code
-  _s3c704_put_rule() {
-    local id="$1" filter="$2" expiration="$3" md5
-    printf '<LifecycleConfiguration><Rule><ID>%s</ID><Status>Enabled</Status>%s<Expiration>%s</Expiration></Rule></LifecycleConfiguration>' \
-      "${id}" "${filter}" "${expiration}" > "${TEST_TMP}/s3c704.xml" || return 1
+  _s3c704_put_document() {
+    local md5
+    printf '%s' "$1" > "${TEST_TMP}/s3c704.xml" || return 1
     md5="$(openssl dgst -md5 -binary "${TEST_TMP}/s3c704.xml" | openssl base64 -A)" || return 1
     s3_signed_curl PUT "/s3c704-b1?lifecycle" -H 'Content-Type: application/xml' -H "Content-MD5: ${md5}" --data "${TEST_TMP}/s3c704.xml"
   }
-  _s3c704_reject_rule() {
-    local id="$1" expected="$2" code
-    code="$(_s3c704_put_rule "${id}" "$3" "$4")" || return 1
+  _s3c704_put_rule() {
+    _s3c704_put_document "<LifecycleConfiguration><Rule><ID>$1</ID><Status>Enabled</Status>$2<Expiration>$3</Expiration></Rule></LifecycleConfiguration>"
+  }
+  _s3c704_assert_rejected() {
+    local id="$1" expected="$2" code="$3"
     [ "${code}" = 400 ] && grep -Fq "<Code>${expected}</Code>" "${TEST_TMP}/curl.out" \
       || { echo "${id} did not return ${expected} (HTTP ${code})"; return 1; }
     aws_run s3api get-bucket-lifecycle-configuration --bucket "s3c704-b1"
@@ -2752,6 +2753,15 @@ test_s3c704() {
     jq -e --argjson previous "${previous}" '.Rules == $previous.Rules' <<<"${AWS_OUT}" >/dev/null \
       || { echo "${id}: rejected PUT changed lifecycle rules"; return 1; }
   }
+  _s3c704_reject_rule() {
+    local result
+    result="$(_s3c704_put_rule "$1" "$3" "$4")" || return 1
+    _s3c704_assert_rejected "$1" "$2" "${result}"
+  }
+  code="$(_s3c704_put_document '')" || return 1
+  _s3c704_assert_rejected empty-body MissingRequestBodyError "${code}" || return 1
+  code="$(_s3c704_put_document '<LifecycleConfiguration/>')" || return 1
+  _s3c704_assert_rejected no-rules MalformedXML "${code}" || return 1
   _s3c704_reject_rule missing MalformedXML '' '<Days>7</Days>' || return 1
   _s3c704_reject_rule fractional-days InvalidArgument '<Filter/>' '<Days>30.5</Days>' || return 1
   _s3c704_reject_rule split-days InvalidArgument '<Filter/>' '<Days>30<![CDATA[.5]]></Days>' || return 1
