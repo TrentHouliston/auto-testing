@@ -173,6 +173,9 @@ def _make_handler(state: _MockS3State):
             body = self._read_body()
             with state.lock:
                 credential = q.get("X-Amz-Credential", self.headers.get("Authorization", ""))
+                if "/rustfs-local/s3/aws4_request" in credential and state.defect == "reject_custom_region":
+                    self._xml_err(400, "AuthorizationHeaderMalformed")
+                    return
                 if "//s3/aws4_request" in credential:
                     mode = "query" if "X-Amz-Credential" in q else "header"
                     if state.defect == f"reject_legacy_{mode}":
@@ -390,6 +393,10 @@ def _make_handler(state: _MockS3State):
                 # POST Object multipart form upload (#9259)
                 if not key and "multipart/form-data" in (self.headers.get("Content-Type") or ""):
                     text = body.decode("utf-8", errors="replace")
+                    if "//s3/aws4_request" in text:
+                        if state.defect == "reject_legacy_form" or (state.strict and state.defect != "accept_empty_form"):
+                            self._xml_err(400, "AuthorizationHeaderMalformed")
+                            return
                     key_name = "post space/file.txt"
                     if "name=\"key\"\r\n\r\n" in text:
                         key_name = text.split("name=\"key\"\r\n\r\n", 1)[1].split("\r\n", 1)[0]
@@ -575,6 +582,11 @@ def _make_handler(state: _MockS3State):
                 return
             bucket, key, q, _ = self._parse()
             with state.lock:
+                if "//" in key:
+                    if state.defect != "folded_get":
+                        self._xml_err(400, "InvalidArgument")
+                        return
+                    key = key.replace("//", "/")
                 # Bucket listings
                 if not key:
                     if bucket == "health" and state.defect == "health_bucket_hijacked":
@@ -1100,7 +1112,10 @@ class S3CompatRegressionsTest(unittest.TestCase):
         for case, defect in [
             ("S3C-1409", "reject_legacy_header"),
             ("S3C-1409", "reject_legacy_query"),
+            ("S3C-1409", "reject_custom_region"),
+            ("S3C-1409", "reject_legacy_form"),
             ("S3C-1411", "alias_literal_percent"),
+            ("S3C-1411", "folded_get"),
             ("S3C-1411", "folded_path"),
             ("S3C-1411", "double_decode_copy"),
             ("S3C-1412", "reject_legacy_digest"),
@@ -1116,8 +1131,8 @@ class S3CompatRegressionsTest(unittest.TestCase):
 
     def test_strict_compatibility_checks(self):
         for case, defects in [
-            ("S3C-1409", ["empty_region"]),
-            ("S3C-1411", ["folded_path", "x_id", "delete_alias", "double_decode_copy"]),
+            ("S3C-1409", ["empty_region", "accept_empty_form", "reject_custom_region"]),
+            ("S3C-1411", ["folded_path", "folded_get", "x_id", "delete_alias", "double_decode_copy"]),
             ("S3C-1412", ["base64_payload", "base64_query"]),
         ]:
             with self.subTest(case=case):

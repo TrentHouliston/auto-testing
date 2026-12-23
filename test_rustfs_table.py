@@ -71,6 +71,56 @@ signed_rest GET /iceberg/v1/config "" s3
                     else:
                         self.assertNotEqual(result.returncode, 0)
 
+    def test_tbl103_checks_base64_writes_on_both_prefixes(self):
+        script = r'''source "$SUITE"
+signed_rest() {
+  echo "$1 $2 ${4:-} ${5:-}" >>"$LOG"
+  case "$1" in
+    POST)
+      if [[ "$MODE" == accept ]]; then
+        printf '200\n{"namespace":["probe"]}'
+      elif [[ "$MODE" == unrelated ]]; then
+        printf '400\n{"error":{"code":400,"type":"BadRequestException","message":"Invalid namespace"}}'
+      else
+        printf '400\n{"error":{"code":400,"type":"%s","message":"Invalid x-amz-content-sha256 digest"}}' "$ERROR_TYPE"
+      fi ;;
+    GET)
+      if [[ "$MODE" == accept || "$MODE" == leaked ]]; then
+        printf '200\n{"namespace":["probe"]}'
+      else
+        printf '404\n{"error":{"type":"NoSuchNamespaceException"}}'
+      fi ;;
+    DELETE) printf '204' ;;
+  esac
+}
+bucket=warehouse
+check_catalog_payloads probe
+'''
+        for checks, mode, error, ok in [
+            ("catalog-service", "accept", "BadRequestException", True),
+            ("", "reject", "BadRequestException", False),
+            ("payload-sha256", "accept", "BadRequestException", False),
+            ("catalog-service,payload-sha256", "reject", "BadRequestException", True),
+            ("payload-sha256", "reject", "Other", False),
+            ("payload-sha256", "unrelated", "BadRequestException", False),
+            ("payload-sha256", "leaked", "BadRequestException", False),
+        ]:
+            with self.subTest(checks=checks, mode=mode, error=error), tempfile.TemporaryDirectory() as tmp:
+                log = Path(tmp) / "requests"
+                result = subprocess.run(
+                    ["bash", "-c", script], capture_output=True, text=True, timeout=12,
+                    env={**os.environ, "SUITE": str(ROOT / "rustfs-table-test.sh"), "MODE": mode,
+                         "ERROR_TYPE": error, "LOG": str(log), "RUSTFS_S3_STRICT_CHECKS": checks},
+                )
+                self.assertEqual(result.returncode == 0, ok, result.stderr + result.stdout)
+                if ok:
+                    requests = log.read_text().splitlines()
+                    for prefix in ("/iceberg", "/_iceberg"):
+                        path = f"{prefix}/v1/warehouse/namespaces"
+                        self.assertIn(f"POST {path} s3tables base64", requests)
+                        self.assertTrue(any(line.startswith(f"GET {path}/probe ") for line in requests))
+                    self.assertEqual(sum(line.startswith("DELETE ") for line in requests), 2 if mode == "accept" else 0)
+
     def test_tbl106_checks_both_catalog_signing_modes(self):
         script = r'''source "$SUITE"
 signed_rest() {

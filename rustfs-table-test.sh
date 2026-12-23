@@ -159,7 +159,7 @@ aws_run() {
 }
 aws_code_of() { printf '%s' "$1" | grep -oE 'HTTP [0-9]{3}' | tail -1 | grep -oE '[0-9]+' || true; }
 
-# signed_rest <method> <path> [body-json] [signing-service]
+# signed_rest <method> <path> [body-json] [signing-service] [digest-encoding]
 # The same helper signs ordinary S3 probes and Iceberg REST requests.
 signed_rest() {
   local method="$1" path="$2" body="${3:-}" service="${4:-}"
@@ -171,8 +171,8 @@ signed_rest() {
   fi
   # shellcheck disable=SC2016
   RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" RUSTFS_REGION="${REGION}" \
-    python3 - "$method" "${API_ENDPOINT}${path}" "${body}" "${service}" <<'PYEOF'
-import sys, datetime, hashlib, hmac, os, urllib.request, urllib.error
+    python3 - "$method" "${API_ENDPOINT}${path}" "${body}" "${service}" "${5:-hex}" <<'PYEOF'
+import base64, sys, datetime, hashlib, hmac, os, urllib.request, urllib.error
 method, url, body = sys.argv[1], sys.argv[2], sys.argv[3]
 ak, sk, region = os.environ["RUSTFS_ACCESS_KEY"], os.environ["RUSTFS_SECRET_KEY"], os.environ["RUSTFS_REGION"]
 service = sys.argv[4]
@@ -180,14 +180,17 @@ def _b(x): return x if isinstance(x, bytes) else x.encode("utf-8")
 def csign(key, msg): return hmac.new(_b(key), _b(msg), hashlib.sha256).digest()
 t = datetime.datetime.now(datetime.timezone.utc)
 amzdate, datestamp = t.strftime("%Y%m%dT%H%M%SZ"), t.strftime("%Y%m%d")
-payload_hash = hashlib.sha256(body.encode() if body else b"").hexdigest()
+digest = hashlib.sha256(body.encode())
+payload_hash = digest.hexdigest()
+# Iceberg clients can send a Base64 header while signing a hex payload hash.
+header_hash = base64.b64encode(digest.digest()).decode("ascii") if sys.argv[5] == "base64" else payload_hash
 from urllib.parse import urlparse, urlsplit, parse_qsl, urlencode, quote
 p = urlsplit(url)
 # canonical path must keep the URL-encoded segments exactly as sent
 canonical_path = p.path
 host = p.netloc
 canonical_query = urlencode(sorted(parse_qsl(p.query)))
-canonical_headers = f"host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amzdate}\n"
+canonical_headers = f"host:{host}\nx-amz-content-sha256:{header_hash}\nx-amz-date:{amzdate}\n"
 signed_headers = "host;x-amz-content-sha256;x-amz-date"
 canonical_request = "\n".join([method, canonical_path, canonical_query, canonical_headers, signed_headers, payload_hash])
 scope = f"{datestamp}/{region}/{service}/aws4_request"
@@ -198,7 +201,7 @@ auth = (f"AWS4-HMAC-SHA256 Credential={ak}/{scope}, SignedHeaders={signed_header
 req = urllib.request.Request(url, data=(body.encode() if body else (None if method in ("GET","HEAD","DELETE") else b"")), method=method)
 req.add_header("Authorization", auth)
 req.add_header("x-amz-date", amzdate)
-req.add_header("x-amz-content-sha256", payload_hash)
+req.add_header("x-amz-content-sha256", header_hash)
 if body: req.add_header("Content-Type", "application/json")
 try:
     with urllib.request.urlopen(req, timeout=20) as resp:
@@ -442,7 +445,31 @@ check_warehouse_head() {
   check_warehouse_read_versions "${request_id}"
 }
 
+check_catalog_payloads() {
+  local name="$1" prefix path
+  for prefix in "$REST_PATH" "$COMPAT_PATH"; do
+    path="${prefix%/}/v1/${bucket}/namespaces"
+    REST_OUT="$(signed_rest POST "$path" "{\"namespace\":[\"$name\"]}" s3tables base64)"
+    if [[ ",${RUSTFS_S3_STRICT_CHECKS:-}," == *,payload-sha256,* ]]; then
+      [[ "$(rest_code)" == 400 ]] && rest_body | jq -e \
+        '.error | .code == 400 and .type == "BadRequestException" and (.message | contains("x-amz-content-sha256"))' >/dev/null \
+        || { echo "unexpected Base64 rejection at $prefix: HTTP $(rest_code)"; return 1; }
+      REST_OUT="$(signed_rest GET "$path/$name")"
+      [[ "$(rest_code)" == 404 ]] && rest_body | jq -e '.error.type == "NoSuchNamespaceException"' >/dev/null \
+        || { echo "rejected namespace must be absent at $prefix"; return 1; }
+    else
+      [[ "$(rest_code)" == 200 ]] || { echo "Base64 namespace write at $prefix: HTTP $(rest_code)"; return 1; }
+      REST_OUT="$(signed_rest GET "$path/$name")"
+      [[ "$(rest_code)" == 200 ]] && rest_body | jq -e --arg name "$name" '.namespace == [$name]' >/dev/null \
+        || { echo "cannot read back Base64 namespace at $prefix"; return 1; }
+      REST_OUT="$(signed_rest DELETE "$path/$name")"
+      [[ "$(rest_code)" == 204 ]] || { echo "cannot remove Base64 namespace at $prefix"; return 1; }
+    fi
+  done
+}
+
 test_tbl103() {
+  check_catalog_payloads "${ns}digest" || return 1
   local ns_path="${REST_PATH}/v1/${bucket}/namespaces"
   REST_OUT="$(signed_rest POST "${ns_path}" '{"namespace":["'"${ns}"'"]}')" 
   [ "$(rest_code)" = "200" ] || { echo "create namespace HTTP $(rest_code): $(rest_body)"; return 1; }

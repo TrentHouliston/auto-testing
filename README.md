@@ -161,7 +161,9 @@ Run `scripts/validation_capacity/degraded_capacity.sh <locally available Linux R
 
 Leave `RUSTFS_S3_STRICT_CHECKS` unset for the standard compatibility run. Set a comma-separated subset of `region,payload-sha256,catalog-service,paths` for a strict run. The S3 and table launchers pass the selection to their test nodes. When targeting an existing endpoint, use the same selection as the server.
 
-S3C-1409 checks empty signing regions, S3C-1411 checks ambiguous keys, operation hints and multi-delete, and S3C-1412 distinguishes payload digests from checksums. Rejected mutations must preserve the original bytes. TBL-106 exercises both catalog prefixes with `s3tables` and checks whether `s3` is still accepted.
+S3C-1409 checks a custom region and empty regions in signed headers, presigned URLs and browser forms. S3C-1411 checks ambiguous keys, operation hints and multi-delete. Run it directly and through the client-facing proxy to catch proxies that normalize repeated slashes on reads or writes. S3C-1412 distinguishes payload digests from checksums. Rejected mutations must preserve the original bytes.
+
+TBL-103 submits an Iceberg namespace write with a Base64 payload digest on both catalog prefixes. It reads the namespace back with `catalog-service` alone and verifies that a rejected write leaves it absent with `payload-sha256` enabled. TBL-106 checks the signing service and temporary credentials separately.
 
 The RustFS launcher also checks that clients can still write and read back data with empty signing regions and Base64 payload declarations while the corresponding checks are off. To request these RustFS-specific assertions against a running server, use `python3 scripts/s3_compat_regressions.py --case S3C-1409,S3C-1411,S3C-1412 --verify-rustfs-defaults` with the endpoint and credentials configured. Omit the flag for other S3 implementations. Both RustFS modes verify that copying the literal key `a%2Fb` and rejecting a write to `a//b` leave `a/b` intact.
 

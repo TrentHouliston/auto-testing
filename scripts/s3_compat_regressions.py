@@ -231,6 +231,59 @@ def case_s3c_1408(ctx: S3CompatContext) -> dict[str, Any]:
         _cleanup_bucket(client, bucket)
 
 
+def _post_policy_file(client: SigV4Client, bucket: str, key: str, content: bytes) -> Response:
+    dt = datetime.datetime.now(datetime.timezone.utc)
+    amz_date = dt.strftime("%Y%m%dT%H%M%SZ")
+    date_stamp = dt.strftime("%Y%m%d")
+    credential = f"{client.access_key}/{date_stamp}/{client.region}/s3/aws4_request"
+    policy_doc = json.dumps(
+        {
+            "expiration": (dt + datetime.timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "conditions": [
+                {"bucket": bucket},
+                ["eq", "$key", key],
+                {"success_action_status": "201"},
+                {"x-amz-algorithm": "AWS4-HMAC-SHA256"},
+                {"x-amz-credential": credential},
+                {"x-amz-date": amz_date},
+            ],
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    policy_b64 = base64.b64encode(policy_doc).decode("ascii")
+    k_date = hmac_sha256(f"AWS4{client.secret_key}".encode("utf-8"), date_stamp)
+    k_region = hmac_sha256(k_date, client.region)
+    k_service = hmac_sha256(k_region, "s3")
+    k_signing = hmac_sha256(k_service, "aws4_request")
+    post_sig = hmac_sha256(k_signing, policy_b64).hex()
+    boundary = "----RustfsPostBoundary1415"
+    form_fields = [
+        ("key", key),
+        ("success_action_status", "201"),
+        ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
+        ("X-Amz-Credential", credential),
+        ("X-Amz-Date", amz_date),
+        ("Policy", policy_b64),
+        ("X-Amz-Signature", post_sig),
+    ]
+    form_parts = [
+        f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{val}\r\n'
+        for name, val in form_fields
+    ]
+    file_header = (
+        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="file.txt"\r\n'
+        'Content-Type: text/plain\r\n\r\n'
+    )
+    form_body = ("".join(form_parts) + file_header).encode() + content + f"\r\n--{boundary}--\r\n".encode()
+    return client.request(
+        "POST",
+        f"/{bucket}",
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        body=form_body,
+        sign=False,
+    )
+
+
 def case_s3c_1409(ctx: S3CompatContext) -> dict[str, Any]:
     """Presigned PUT with hoisted x-amz-meta-* query parameters preserves metadata on HEAD (#9142)."""
     client = ctx.client
@@ -283,6 +336,17 @@ def case_s3c_1409(ctx: S3CompatContext) -> dict[str, Any]:
             else:
                 require_status(header, 200, "empty-region header PUT")
             _assert_object_bytes(client, target, payload if strict_region else b"header")
+            form_key = "region-form.txt"
+            form_path = f"/{bucket}/{form_key}"
+            custom = replace(client, region="rustfs-local")
+            require_status(custom.request("PUT", form_path, body=payload), 200, "custom-region PUT")
+            _assert_object_bytes(client, form_path, payload)
+            form = _post_policy_file(old, bucket, form_key, b"form")
+            if strict_region:
+                require_error(form, 400, ["AuthorizationHeaderMalformed"], "empty-region POST form")
+            else:
+                require_status(form, 201, "empty-region POST form")
+            _assert_object_bytes(client, form_path, payload if strict_region else b"form")
         return {"bucket": bucket, "owner": head_resp.header("x-amz-meta-owner")}
     finally:
         _cleanup_bucket(client, bucket)
@@ -351,6 +415,8 @@ def _check_literal_keys(client: SigV4Client, bucket: str, *, strict: bool) -> No
     # RustFS already refuses repeated internal slashes with the compatibility profile.
     refused = client.request("PUT", f"/{bucket}/a//b", body=b"new")
     require_error(refused, 400, ["InvalidArgument"], "repeated-slash PUT")
+    refused = client.request("GET", f"/{bucket}/a//b")
+    require_error(refused, 400, ["InvalidArgument"], "repeated-slash GET")
     _assert_object_bytes(client, literal, b"literal")
     _assert_object_bytes(client, target, original)
 
@@ -705,66 +771,14 @@ def case_s3c_1415(ctx: S3CompatContext) -> dict[str, Any]:
             raise CaseFailed(f"ListMultipartUploads did not URL-encode key with space: {lmu_keys}")
 
         # (f) POST Object URL-encoded absolute Location (#9259) using SigV4 POST form policy
-        dt = datetime.datetime.now(datetime.timezone.utc)
-        amz_date = dt.strftime("%Y%m%dT%H%M%SZ")
-        date_stamp = dt.strftime("%Y%m%d")
-        credential = f"{client.access_key}/{date_stamp}/{client.region}/s3/aws4_request"
-        policy_doc = json.dumps(
-            {
-                "expiration": (dt + datetime.timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "conditions": [
-                    {"bucket": bucket},
-                    ["eq", "$key", "post space/file.txt"],
-                    {"success_action_status": "201"},
-                    {"x-amz-algorithm": "AWS4-HMAC-SHA256"},
-                    {"x-amz-credential": credential},
-                    {"x-amz-date": amz_date},
-                ],
-            },
-            separators=(",", ":"),
-        ).encode("utf-8")
-        policy_b64 = base64.b64encode(policy_doc).decode("ascii")
-        k_date = hmac_sha256(f"AWS4{client.secret_key}".encode("utf-8"), date_stamp)
-        k_region = hmac_sha256(k_date, client.region)
-        k_service = hmac_sha256(k_region, "s3")
-        k_signing = hmac_sha256(k_service, "aws4_request")
-        post_sig = hmac_sha256(k_signing, policy_b64).hex()
-        boundary = "----RustfsPostBoundary1415"
-        form_fields = [
-            ("key", "post space/file.txt"),
-            ("success_action_status", "201"),
-            ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
-            ("X-Amz-Credential", credential),
-            ("X-Amz-Date", amz_date),
-            ("Policy", policy_b64),
-            ("X-Amz-Signature", post_sig),
-        ]
-        form_parts = [
-            f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{val}\r\n'
-            for name, val in form_fields
-        ]
-
-        def post_file(content: bytes) -> Response:
-            file_header = (
-                f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="file.txt"\r\n'
-                'Content-Type: text/plain\r\n\r\n'
-            )
-            form_body = ("".join(form_parts) + file_header).encode() + content + f"\r\n--{boundary}--\r\n".encode()
-            return client.request(
-                "POST",
-                f"/{bucket}",
-                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-                body=form_body,
-                sign=False,
-            )
-
-        post_resp = post_file(b"hello-post")
+        post_key = "post space/file.txt"
+        post_resp = _post_policy_file(client, bucket, post_key, b"hello-post")
         require_status(post_resp, (201, 204), "POST Object form upload")
         location = post_resp.header("location") or (xml_find_text(post_resp.xml(), "Location") if post_resp.body else None)
         if not location or not location.startswith(("http://", "https://")) or " " in location:
             raise CaseFailed(f"POST Object Location must be absolute and URL-encoded, got {location!r}")
 
-        post_path = f"/{bucket}/post space/file.txt"
+        post_path = f"/{bucket}/{post_key}"
         stored = client.request("GET", post_path)
         require_status(stored, 200, "GET after POST Object")
         if stored.body != b"hello-post":
@@ -777,7 +791,7 @@ def case_s3c_1415(ctx: S3CompatContext) -> dict[str, Any]:
             raise CaseFailed("POST Object version ID is missing or differs from GET")
 
         # Reuse the signed policy and key. A successful empty upload must replace the old bytes.
-        empty_post = post_file(b"")
+        empty_post = _post_policy_file(client, bucket, post_key, b"")
         require_status(empty_post, 201, "POST zero-byte file")
         empty = client.request("GET", post_path)
         require_status(empty, 200, "GET after empty POST")
