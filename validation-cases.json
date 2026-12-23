@@ -4621,7 +4621,9 @@
           ],
           "assertions": [
             "Deleting and recreating the suite-owned bucket converges to the successor's exact keys and bytes.",
-            "An old incarnation cannot contribute to carry, overlay, certification or ACK after recreation."
+            "An old incarnation cannot contribute to carry, overlay, certification or ACK after recreation.",
+            "Stamped quota usage rejects stale identities and becomes unavailable when the matching disk identity is corrupted.",
+            "A recreated bucket excludes identity-less prefix cache rows while a verified legacy bucket can still read them."
           ],
           "probes": {
             "designCode": "USAGE-11",

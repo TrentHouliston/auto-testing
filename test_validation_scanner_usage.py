@@ -1153,11 +1153,11 @@ class NativeTests(unittest.TestCase):
         self.name = "scanner::tests::usage_exact_fixture"
         self.ids = [assertion_id(self.case, index) for index in range(len(self.case.assertions))]
 
-    def manifest(self, *, missing=False, cleanup="PASS", zero=False, fail=False):
+    def manifest(self, *, missing=False, cleanup="PASS", zero=False, fail=False, evidence=None):
         binary = self.root / "native-test"
         output = ["running 1 test", f"test {self.name} ... ok"]
         output += ["usage_assertion: " + json.dumps({"case_id": self.case.design_id, "assertion_id": identifier,
-                    "status": "PASS", "evidence": {"test_double": True}}) for identifier in self.ids if not missing]
+                    "status": "PASS", "evidence": evidence or {"test_double": True}}) for identifier in self.ids if not missing]
         output += ["usage_cleanup: " + json.dumps({"case_id": self.case.design_id, "status": cleanup}),
                    "test result: ok. 1 passed; 0 failed; 0 ignored; 20 filtered out;"]
         if zero:
@@ -1182,6 +1182,33 @@ class NativeTests(unittest.TestCase):
             with self.subTest(values=values), self.assertRaises(ProbeError) as error:
                 self.run_native(self.manifest(**values))
             self.assertEqual(error.exception.cleanup_status, "FAIL")
+
+    def test_recreation_requires_separate_exact_quota_and_prefix_tests(self):
+        self.case, = select_cases("USAGE-11")
+        for identifier, name, evidence, bad in (
+            ("USAGE-11-A03", "data_usage::tests::persisted_bucket_usage_rejects_stale_bucket_incarnation",
+             {"matching_bytes": 4096, "stale_bytes": None, "disk_lookup_failed": True, "after_corruption_bytes": None},
+             {"matching_bytes": True, "stale_bytes": 4096, "disk_lookup_failed": False, "after_corruption_bytes": 0}),
+            ("USAGE-11-A04", "prefix_usage::tests::bucket_prefix_usage_reads_live_disk_incarnation_and_fails_closed",
+             {"incarnation_changed": True, "previous_bytes": 42, "legacy_bytes": 99, "sets_reporting": 0, "objects": 0, "bytes": 0},
+             {"incarnation_changed": False, "previous_bytes": 0, "legacy_bytes": 0, "sets_reporting": 1, "objects": False, "bytes": 42}),
+        ):
+            self.name = name
+            self.ids = [identifier]
+            manifest = self.manifest(evidence=evidence)
+            self.assertEqual(self.run_native(manifest)[identifier]["native_evidence"], [evidence])
+            manifest["cases"]["USAGE-11"]["tests"][0]["test"] = name.split("::")[-1]
+            with self.assertRaisesRegex(ProbeError, "requires native test"):
+                self.run_native(manifest)
+            with self.assertRaisesRegex(ProbeError, "omitted required assertion evidence"):
+                self.run_native(self.manifest(missing=True))
+            for key, value in bad.items():
+                incomplete = dict(evidence)
+                del incomplete[key]
+                for row in (incomplete, {**evidence, key: value}):
+                    with self.subTest(identifier=identifier, row=row), self.assertRaises(ProbeError) as error:
+                        evaluate_native_assertion(self.case, identifier, row)
+                    self.assertEqual(error.exception.verdict, "FAIL")
 
     def test_native_child_stack_uses_a_default_and_preserves_the_callers_setting(self):
         for inherited, expected in ((None, "4194304"), ("8388608", "8388608")):
