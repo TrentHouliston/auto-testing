@@ -131,7 +131,10 @@ aws_run() {
       fi
       ;;
     put-object)
-      if [ "$CASE" = 1407 ]; then
+      if [ "$CASE" = 401 ] && [[ "$key" = dir/* ]]; then
+        AWS_OUT="$(jq -nc --arg key "$key" '{ETag: $key}')"
+        [ "$SCENARIO" != missing-put-etag ] || AWS_OUT='{}'
+      elif [ "$CASE" = 1407 ]; then
         VERSION_PRESENT=1
         AWS_OUT='{"VersionId":"v1"}'
         [ "$SCENARIO" != missing-version ] || AWS_OUT='{}'
@@ -212,14 +215,17 @@ aws_run() {
         AWS_OUT='{"Contents":[{"Key":"source"}]}'
         [ "$SCENARIO" != leaked-object ] || AWS_OUT='{"Contents":[{"Key":"source"},{"Key":"xl.meta"}]}'
       else
-        AWS_OUT='{"Contents":[{"Key":"nested/xl.meta.txt"},{"Key":"obj-a"},{"Key":"obj-b"},{"Key":"obj-c"},{"Key":"obj-d"},{"Key":"obj-e"},{"Key":"xl.meta.txt"}]}'
+        AWS_OUT='{"Contents":[{"Key":"dir/a/one","ETag":"dir/a/one"},{"Key":"dir/b","ETag":"dir/b"},{"Key":"dir/c/two","ETag":"dir/c/two"},{"Key":"nested/xl.meta.txt"},{"Key":"obj-a"},{"Key":"obj-b"},{"Key":"obj-c"},{"Key":"obj-d"},{"Key":"obj-e"},{"Key":"xl.meta.txt"}]}'
         case "$SCENARIO:$method" in
           missing-v1:list-objects|missing-v2:list-objects-v2)
-            AWS_OUT='{"Contents":[{"Key":"obj-a"},{"Key":"obj-b"},{"Key":"obj-c"},{"Key":"obj-d"},{"Key":"obj-e"}]}' ;;
+            AWS_OUT="$(jq 'del(.Contents[3])' <<< "$AWS_OUT")" ;;
+          dropped-subtree:*) AWS_OUT="$(jq '.Contents[2] = {Key:"dir/c",ETag:"dir/b"}' <<< "$AWS_OUT")" ;;
+          shifted-etag-v1:list-objects|shifted-etag-v2:list-objects-v2)
+            AWS_OUT="$(jq '.Contents[2].ETag = .Contents[1].ETag' <<< "$AWS_OUT")" ;;
           malformed-list:*) AWS_OUT='not JSON' ;;
           list-failure:*) AWS_CODE=255; AWS_OUT='LIST failed' ;;
-          misordered:*) AWS_OUT='{"Contents":[{"Key":"xl.meta.txt"},{"Key":"obj-a"},{"Key":"obj-b"},{"Key":"obj-c"},{"Key":"obj-d"},{"Key":"obj-e"},{"Key":"nested/xl.meta.txt"}]}' ;;
-          leaked-sidecar:*) AWS_OUT='{"Contents":[{"Key":"nested/xl.meta.txt"},{"Key":"obj-a"},{"Key":"obj-b"},{"Key":"obj-c"},{"Key":"obj-d"},{"Key":"obj-e"},{"Key":"xl.meta"},{"Key":"xl.meta.txt"}]}' ;;
+          misordered:*) AWS_OUT="$(jq '.Contents[3:5] |= reverse' <<< "$AWS_OUT")" ;;
+          leaked-sidecar:*) AWS_OUT="$(jq '.Contents[-1:-1] = [{Key:"xl.meta"}]' <<< "$AWS_OUT")" ;;
         esac
       fi
       ;;
@@ -388,6 +394,7 @@ exit "$result"
 
     def test_listing_keeps_ordinary_keys_and_rejects_missing_or_extra_entries(self):
         for scenario in ("missing-v1", "missing-v2", "malformed-list", "list-failure",
+                         "missing-put-etag", "dropped-subtree", "shifted-etag-v1", "shifted-etag-v2",
                          "put-failure", "get-failure", "corrupt-body", "misordered", "leaked-sidecar"):
             with self.subTest(scenario=scenario):
                 self.assert_case(401, scenario, False)

@@ -2272,7 +2272,8 @@ test_s3c306() (
 
 test_s3c401() {
   new_bucket "s3c401-b1" || return 1
-  local i method key
+  local i method key mixed='[]'
+  local -a mixed_keys=(dir/a/one dir/b dir/c/two)
   printf 'user object, not internal metadata\n' > "${TEST_TMP}/s3c401-source"
   for i in a b c d e; do
     aws_run s3api put-object --bucket "s3c401-b1" --key "obj-${i}" --body "${TEST_TMP}/s3c401-source"
@@ -2284,12 +2285,24 @@ test_s3c401() {
     aws_run s3api put-object --bucket "s3c401-b1" --key "${key}" --body "${TEST_TMP}/s3c401-source"
     assert_aws_ok || return 1
   done
+  # A prefetched object between two plain directories must not shift the
+  # metadata batch or hide the following subtree (rustfs/rustfs#10978).
+  for key in "${mixed_keys[@]}"; do
+    printf '%s\n' "${key}" > "${TEST_TMP}/s3c401-mixed" || return 1
+    aws_run s3api put-object --bucket "s3c401-b1" --key "${key}" --body "${TEST_TMP}/s3c401-mixed"
+    assert_aws_ok "seed ${key}" || return 1
+    mixed="$(jq -ec --arg key "${key}" --argjson prior "${mixed}" '
+      .ETag | strings | select(length > 0) | $prior + [{Key: $key, ETag: .}]
+    ' <<< "${AWS_OUT}")" || { echo "missing PUT ETag for ${key}"; return 1; }
+  done
   for method in list-objects list-objects-v2; do
     aws_run s3api "${method}" --bucket "s3c401-b1"
     assert_aws_ok || return 1
-    printf '%s' "${AWS_OUT}" | jq -e '
-      [.Contents[]?.Key] == ["nested/xl.meta.txt","obj-a","obj-b","obj-c","obj-d","obj-e","xl.meta.txt"]
-    ' >/dev/null || { echo "${method} omitted or misordered user keys: ${AWS_OUT}"; return 1; }
+    jq -e --argjson mixed "${mixed}" '
+      ($mixed | length) as $n |
+      (.Contents[:$n] | map({Key, ETag})) == $mixed and
+      (.Contents[$n:] | map(.Key)) == ["nested/xl.meta.txt","obj-a","obj-b","obj-c","obj-d","obj-e","xl.meta.txt"]
+    ' <<< "${AWS_OUT}" >/dev/null || { echo "${method} returned incorrect keys, order or ETags: ${AWS_OUT}"; return 1; }
   done
   for key in xl.meta.txt nested/xl.meta.txt; do
     aws_run s3api get-object --bucket "s3c401-b1" --key "${key}" "${TEST_TMP}/s3c401-download"
@@ -2297,7 +2310,7 @@ test_s3c401() {
     cmp -s "${TEST_TMP}/s3c401-source" "${TEST_TMP}/s3c401-download" \
       || { echo "user key ${key} content mismatch"; return 1; }
   done
-  for key in obj-a obj-b obj-c obj-d obj-e xl.meta.txt nested/xl.meta.txt; do
+  for key in obj-a obj-b obj-c obj-d obj-e xl.meta.txt nested/xl.meta.txt "${mixed_keys[@]}"; do
     aws_run s3api delete-object --bucket "s3c401-b1" --key "${key}"
     assert_aws_ok || return 1
   done
