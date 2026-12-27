@@ -9,7 +9,8 @@ export class UsersPage {
   }
 
   async openCreateDialog(): Promise<Locator> {
-    const addUserButton = this.page.getByRole("button", { name: /add user|create user|new user|add/i }).first();
+    // The bulk "Add to Group" action can render before create permissions load.
+    const addUserButton = this.page.getByRole("button", { name: /^(add|create|new) user$/i });
     await expect(addUserButton).toBeVisible();
     await addUserButton.click();
 

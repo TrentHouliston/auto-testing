@@ -1206,9 +1206,10 @@ class NativeTests(unittest.TestCase):
                 incomplete = dict(evidence)
                 del incomplete[key]
                 for row in (incomplete, {**evidence, key: value}):
-                    with self.subTest(identifier=identifier, row=row), self.assertRaises(ProbeError) as error:
-                        evaluate_native_assertion(self.case, identifier, row)
-                    self.assertEqual(error.exception.verdict, "FAIL")
+                    with self.subTest(identifier=identifier, row=row):
+                        with self.assertRaises(ProbeError) as error:
+                            evaluate_native_assertion(self.case, identifier, row)
+                        self.assertEqual(error.exception.verdict, "FAIL")
 
     def test_recreation_preserves_certificates_and_accepts_only_full_source_observations(self):
         self.case, = select_cases("USAGE-11")
@@ -1538,6 +1539,36 @@ class RegistrationTests(unittest.TestCase):
             self.assertEqual(result["exit_code"], 0, result)
             self.assertEqual(len(json.loads(result["stdout"])["cases"]), 25)
             self.assertFalse(destination.exists())
+
+    def test_observations_cannot_change_quota_authority_even_with_a_pass_marker(self):
+        fixtures = [{"protocol": protocol, "primary_baseline": primary, "companion_size": size}
+                    for protocol in range(3)
+                    for primary, size in ((True, 0), (True, 1_000_000), (False, 1_000_000))]
+        cases = [
+            ("USAGE-08-A02", {"primary_buckets": 0, "legacy_bucket_sizes": 0, "quota_baseline_buckets": 0,
+                              "companion_buckets": 1, "partial": True},
+             [{"primary_buckets": 1}, {"legacy_bucket_sizes": 1}, {"quota_baseline_buckets": 1},
+              {"quota_baseline_buckets": False}, {"companion_buckets": 0}, {"partial": False}]),
+            ("USAGE-18-A03", {"admin_and_quota_byte_samples": [[250, 100], [250, 100]],
+                              "rejected_projected_writes": 2, "quota_memory_entries": 0,
+                              "persisted_canonical_unchanged": True},
+             [{"admin_and_quota_byte_samples": [[250, 100], [250, 250]]}, {"quota_memory_entries": 1},
+              {"rejected_projected_writes": 1}, {"persisted_canonical_unchanged": False}]),
+            ("USAGE-19-A02", {"validated_companion_fixtures": list(reversed(fixtures)), "legacy_primary_bytes": 1000,
+                              "durable_limit_bytes": 4096, "companion_only_legacy_admission": "UsageUnavailable"},
+             [{"validated_companion_fixtures": fixtures[:-1] + [fixtures[0]]},
+              {"validated_companion_fixtures": [dict(fixtures[0], protocol=False)] + fixtures[1:]},
+              {"legacy_primary_bytes": 0}, {"durable_limit_bytes": 1_000_000},
+              {"companion_only_legacy_admission": "Allowed"}]),
+        ]
+        for identifier, good, mutations in cases:
+            case, = select_cases(identifier.rsplit("-", 1)[0])
+            evaluate_native_assertion(case, identifier, good)
+            for bad in [dict(good, **mutation) for mutation in mutations] + [{"result": "PASS"}]:
+                with self.subTest(identifier=identifier, evidence=bad):
+                    with self.assertRaisesRegex(ProbeError, "quota isolation") as failure:
+                        evaluate_native_assertion(case, identifier, bad)
+                    self.assertEqual(failure.exception.verdict, "FAIL")
 
     def test_usage_24_contract_oracle_and_native_command_binding(self):
         case, = select_cases("USAGE-24")
