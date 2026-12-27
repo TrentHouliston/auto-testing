@@ -3427,17 +3427,20 @@ test_s3c1003() {
 test_s3c1004() {
   new_bucket "s3c1004-b1" || return 1
   make_test_file ${TEST_TMP}/s3c-v 512
-  local signed_fields policy amz_date credential sig bad_sig code
-  signed_fields="$(S3_ACCESS_KEY="${ACCESS_KEY}" S3_SECRET_KEY="${SECRET_KEY}" \
-    python3 - "s3c1004-b1" "post/f" "${REGION}" <<'PY_POST'
+
+  _s3c1004_sign_post() {
+    local obj_key="$1" age_min="$2" ttl_min="$3"
+    S3_ACCESS_KEY="${ACCESS_KEY}" S3_SECRET_KEY="${SECRET_KEY}" \
+      python3 - "s3c1004-b1" "${obj_key}" "${REGION}" "${age_min}" "${ttl_min}" <<'PY_POST'
 import base64, datetime, hashlib, hmac, json, os, sys
 
 bucket, key, region = sys.argv[1], sys.argv[2], sys.argv[3]
+age_min, ttl_min = int(sys.argv[4]), int(sys.argv[5])
 ak, sk = os.environ["S3_ACCESS_KEY"], os.environ["S3_SECRET_KEY"]
-now = datetime.datetime.now(datetime.timezone.utc)
-amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+signed_at = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=age_min)
+amz_date = signed_at.strftime("%Y%m%dT%H%M%SZ")
 date_stamp = amz_date[:8]
-exp = (now + datetime.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+exp = (signed_at + datetime.timedelta(minutes=ttl_min)).strftime("%Y-%m-%dT%H:%M:%SZ")
 credential = f"{ak}/{date_stamp}/{region}/s3/aws4_request"
 doc = {
     "expiration": exp,
@@ -3458,7 +3461,10 @@ sig = hmac.new(k, policy_b64.encode("ascii"), hashlib.sha256).hexdigest()
 bad_sig = sig[:-1] + ("0" if sig[-1] != "0" else "1")
 print(f"{policy_b64}\t{amz_date}\t{credential}\t{sig}\t{bad_sig}")
 PY_POST
-  )" || { rm_bucket "s3c1004-b1"; return 1; }
+  }
+
+  local signed_fields policy amz_date credential sig bad_sig code
+  signed_fields="$(_s3c1004_sign_post "post/f" 0 60)" || { rm_bucket "s3c1004-b1"; return 1; }
   IFS=$'\t' read -r policy amz_date credential sig bad_sig <<<"${signed_fields}"
 
   code="$(curl -s -o "${TEST_TMP}/post.out" -w '%{http_code}' \
@@ -3481,7 +3487,70 @@ PY_POST
   [ "$(md5_of_file "${TEST_TMP}/post-dl")" = "$(md5_of_file "${TEST_TMP}/s3c-v")" ] \
     || { echo "POST uploaded object MD5 mismatch"; rm_bucket "s3c1004-b1"; return 1; }
 
+  # Regression (#10856): aged SigV4 POST form (signed 60 min ago, policy valid 6 h) must succeed
+  signed_fields="$(_s3c1004_sign_post "post/aged" 60 360)" || { rm_bucket "s3c1004-b1"; return 1; }
+  IFS=$'\t' read -r policy amz_date credential sig bad_sig <<<"${signed_fields}"
+  code="$(curl -s -o "${TEST_TMP}/post-aged.out" -w '%{http_code}' \
+    -F "key=post/aged" \
+    -F "policy=${policy}" \
+    -F "x-amz-algorithm=AWS4-HMAC-SHA256" \
+    -F "x-amz-credential=${credential}" \
+    -F "x-amz-date=${amz_date}" \
+    -F "x-amz-signature=${sig}" \
+    -F "file=@${TEST_TMP}/s3c-v" "${ENDPOINT}/s3c1004-b1")"
+  if [ "${code}" != "204" ] && [ "${code}" != "201" ]; then
+    echo "aged unexpired SigV4 POST policy upload (#10856) failed with HTTP ${code}: $(head -c 300 "${TEST_TMP}/post-aged.out")"
+    rm_bucket "s3c1004-b1"
+    return 1
+  fi
+  aws_run s3api get-object --bucket "s3c1004-b1" --key post/aged "${TEST_TMP}/post-aged-dl"
+  assert_aws_ok || { rm_bucket "s3c1004-b1"; return 1; }
+  [ "$(md5_of_file "${TEST_TMP}/post-aged-dl")" = "$(md5_of_file "${TEST_TMP}/s3c-v")" ] \
+    || { echo "aged POST uploaded object MD5 mismatch"; rm_bucket "s3c1004-b1"; return 1; }
+
+  # Negative (#10856): expired POST policy (signed 20 min ago, 5 min TTL) must be rejected with 403 and not stored
+  signed_fields="$(_s3c1004_sign_post "post/expired" 20 5)" || { rm_bucket "s3c1004-b1"; return 1; }
+  IFS=$'\t' read -r policy amz_date credential sig bad_sig <<<"${signed_fields}"
+  code="$(curl -s -o "${TEST_TMP}/post-exp.out" -w '%{http_code}' \
+    -F "key=post/expired" \
+    -F "policy=${policy}" \
+    -F "x-amz-algorithm=AWS4-HMAC-SHA256" \
+    -F "x-amz-credential=${credential}" \
+    -F "x-amz-date=${amz_date}" \
+    -F "x-amz-signature=${sig}" \
+    -F "file=@${TEST_TMP}/s3c-v" "${ENDPOINT}/s3c1004-b1")"
+  if [ "${code}" != "403" ]; then
+    echo "expired SigV4 POST policy upload expected HTTP 403, got ${code}: $(head -c 300 "${TEST_TMP}/post-exp.out")"
+    rm_bucket "s3c1004-b1"
+    return 1
+  fi
+  aws_run s3api head-object --bucket "s3c1004-b1" --key post/expired
+  if [ "${AWS_CODE}" -eq 0 ]; then
+    echo "expired SigV4 POST policy upload persisted object post/expired"
+    rm_bucket "s3c1004-b1"
+    return 1
+  fi
+
+  # Negative (#10856): future-dated POST form (+20 min ahead) must stay rejected with 403 RequestTimeTooSkewed
+  signed_fields="$(_s3c1004_sign_post "post/future" -20 60)" || { rm_bucket "s3c1004-b1"; return 1; }
+  IFS=$'\t' read -r policy amz_date credential sig bad_sig <<<"${signed_fields}"
+  code="$(curl -s -o "${TEST_TMP}/post-future.out" -w '%{http_code}' \
+    -F "key=post/future" \
+    -F "policy=${policy}" \
+    -F "x-amz-algorithm=AWS4-HMAC-SHA256" \
+    -F "x-amz-credential=${credential}" \
+    -F "x-amz-date=${amz_date}" \
+    -F "x-amz-signature=${sig}" \
+    -F "file=@${TEST_TMP}/s3c-v" "${ENDPOINT}/s3c1004-b1")"
+  if [ "${code}" != "403" ] || ! grep -qiE 'RequestTimeTooSkewed' "${TEST_TMP}/post-future.out"; then
+    echo "future-skewed SigV4 POST policy upload expected 403 RequestTimeTooSkewed, got HTTP ${code}: $(head -c 300 "${TEST_TMP}/post-future.out")"
+    rm_bucket "s3c1004-b1"
+    return 1
+  fi
+
   # Negative: tampered SigV4 POST signature must be rejected with HTTP 403
+  signed_fields="$(_s3c1004_sign_post "post/f" 0 60)" || { rm_bucket "s3c1004-b1"; return 1; }
+  IFS=$'\t' read -r policy amz_date credential sig bad_sig <<<"${signed_fields}"
   code="$(curl -s -o "${TEST_TMP}/post-bad.out" -w '%{http_code}' \
     -F "key=post/f" \
     -F "policy=${policy}" \

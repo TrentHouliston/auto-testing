@@ -9,10 +9,12 @@ Uses stdlib `http.server.ThreadingHTTPServer` and `ssl.SSLContext` fixtures to v
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
+import hmac
 import io
 import ipaddress
 import json
@@ -193,10 +195,88 @@ class MockRustFSNode:
                         return str(sa["secret"]), list(parent.get("policies") or [])
                 return None
 
+            def _parse_multipart_post_form(self, body: bytes) -> tuple[dict[str, str], bytes] | None:
+                ctype = self.headers.get("Content-Type") or ""
+                m = re.search(r'boundary="?([^";\s]+)"?', ctype, re.I)
+                if not m:
+                    return None
+                boundary = b"--" + m.group(1).encode("ascii")
+                fields: dict[str, str] = {}
+                file_bytes = b""
+                for part in body.split(boundary)[1:]:
+                    if part.startswith(b"--"):
+                        break
+                    part = part.lstrip(b"\r\n")
+                    if b"\r\n\r\n" not in part:
+                        continue
+                    head_b, val_b = part.split(b"\r\n\r\n", 1)
+                    if val_b.endswith(b"\r\n"):
+                        val_b = val_b[:-2]
+                    nm = re.search(rb'name="([^"]+)"', head_b)
+                    if not nm:
+                        continue
+                    field_name = nm.group(1).decode("utf-8", errors="replace").lower()
+                    if field_name == "file":
+                        file_bytes = val_b
+                    else:
+                        fields[field_name] = val_b.decode("utf-8", errors="replace")
+                return fields, file_bytes
+
+            def _authenticate_post_form(
+                self, raw_path: str, body: bytes
+            ) -> tuple[int | None, bytes, list[str]]:
+                parsed = self._parse_multipart_post_form(body)
+                if parsed is None:
+                    return 400, _s3_error_xml("MalformedPOSTRequest", "Invalid multipart form"), []
+                fields, _ = parsed
+                cred = fields.get("x-amz-credential") or ""
+                amz_date = fields.get("x-amz-date") or ""
+                policy_b64 = fields.get("policy") or ""
+                sig = fields.get("x-amz-signature") or ""
+                if not (cred and amz_date and policy_b64 and sig):
+                    return 403, _s3_error_xml("AccessDenied", "Missing POST auth fields"), []
+                ak = cred.split("/", 1)[0]
+                principal = self._lookup_principal(ak)
+                if principal is None:
+                    return 403, _s3_error_xml("InvalidAccessKeyId", "Unknown principal"), []
+                secret, policies = principal
+                try:
+                    req_dt = datetime.strptime(amz_date, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+                    policy_doc = json.loads(base64.b64decode(policy_b64).decode("utf-8"))
+                    exp_dt = datetime.strptime(policy_doc["expiration"], "%Y-%m-%dT%H:%M:%SZ").replace(
+                        tzinfo=timezone.utc
+                    )
+                except Exception:
+                    return 400, _s3_error_xml("InvalidPolicyDocument", "Malformed POST policy"), []
+                now_dt = datetime.now(timezone.utc)
+                if node_ref.state.fault_mode == "SEC-RED-105-POST-PAST-SKEW":
+                    if abs((now_dt - req_dt).total_seconds()) > 900:
+                        return 403, _s3_error_xml("RequestTimeTooSkewed", "Buggy past skew on POST"), []
+                if (req_dt - now_dt).total_seconds() > 900:
+                    return 403, _s3_error_xml("RequestTimeTooSkewed", "Future POST date beyond 15m"), []
+                if now_dt >= exp_dt:
+                    return 403, _s3_error_xml("InvalidAccessKeyId", "POST policy expired"), []
+                parts = cred.split("/")
+                if len(parts) < 5:
+                    return 403, _s3_error_xml("InvalidAccessKeyId", "Invalid credential"), []
+                k = ("AWS4" + secret).encode("utf-8")
+                for part in (parts[1], parts[2], parts[3], parts[4]):
+                    k = hmac.new(k, part.encode("utf-8"), hashlib.sha256).digest()
+                expected = hmac.new(k, policy_b64.encode("ascii"), hashlib.sha256).hexdigest()
+                if expected.lower() != sig.lower():
+                    return 403, _s3_error_xml("SignatureDoesNotMatch", "POST signature mismatch"), []
+                return None, b"", policies
+
             def _authenticate_and_verify(
                 self, raw_path: str, raw_query: str, body: bytes
             ) -> tuple[int | None, bytes, list[str]]:
                 auth = self.headers.get("Authorization") or ""
+                if (
+                    not auth
+                    and self.command == "POST"
+                    and (self.headers.get("Content-Type") or "").lower().startswith("multipart/form-data")
+                ):
+                    return self._authenticate_post_form(raw_path, body)
                 if not auth:
                     return 403, _s3_error_xml("AccessDenied", "Missing credentials"), []
 
@@ -539,6 +619,24 @@ class MockRustFSNode:
                             return
                         with node_ref.state.lock:
                             node_ref.state.buckets.pop(bucket, None)
+                        self._send(204, b"")
+                        return
+                    if self.command == "POST" and (
+                        self.headers.get("Content-Type") or ""
+                    ).lower().startswith("multipart/form-data"):
+                        if not can_write:
+                            self._send(403, _s3_error_xml("AccessDenied", "Write denied"))
+                            return
+                        parsed = self._parse_multipart_post_form(body)
+                        if parsed is None or "key" not in parsed[0]:
+                            self._send(400, _s3_error_xml("MalformedPOSTRequest", "Missing key"))
+                            return
+                        fields, file_bytes = parsed
+                        with node_ref.state.lock:
+                            if bucket not in node_ref.state.buckets:
+                                self._send(404, _s3_error_xml("NoSuchBucket", "No such bucket"))
+                                return
+                            node_ref.state.buckets[bucket][fields["key"]] = file_bytes
                         self._send(204, b"")
                         return
                     if self.command == "GET":
@@ -904,6 +1002,13 @@ class SecurityRedteamSuiteTests(unittest.TestCase):
                         msg=f"{case_id} unexpectedly passed against non-compliant mock server",
                     )
                     self.assertEqual(res["cases"][0]["status"], STATUS_FAIL)
+            # Regression (#10856): SEC-RED-105 must fail if a server enforces past 15m skew on PostObject
+            state.fault_mode = "SEC-RED-105-POST-PAST-SKEW"
+            aged_post_bug = run_selected_cases(cfg, ["SEC-RED-105"])
+            self.assertFalse(
+                aged_post_bug["passed"],
+                msg="SEC-RED-105 unexpectedly passed when mock enforced 15m past skew on PostObject (#10856)",
+            )
             state.fault_mode = ""
         finally:
             for n in nodes:
