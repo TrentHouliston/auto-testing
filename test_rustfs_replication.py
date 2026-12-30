@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Run the real replicated-delete case without a cluster."""
 
+import hashlib
+import hmac
 import json
 import os
 import subprocess
@@ -286,6 +288,93 @@ python3() { printf '%s %s\n' "${RUSTFS_ACCESS_KEY}:${RUSTFS_SECRET_KEY}" "$*"; r
 
 
 class SiteReplicationTests(unittest.TestCase):
+    def test_signed_target_body_is_sent_on_stdin(self):
+        script = r'''
+source "$1/rustfs-replication-test.sh"
+ACCESS_KEY=fixture
+SECRET_KEY=fixture-secret
+curl() {
+  [[ "$*" != *fixture-secret* && "$*" == *"--data-binary @-"* ]] || return 1
+  [ "$(cat)" = '{"secretKey":"fixture-secret"}' ] || return 1
+  printf 200
+}
+signed_request http://localhost PUT /rustfs/admin/v3/set-remote-target "bucket=b1" '{"secretKey":"fixture-secret"}'
+[ "$(signed_code)" = 200 ]
+curl() {
+  [[ "$*" != *--data-binary* && "$*" == *"-X GET"* ]] || return 1
+  printf 200
+}
+signed_request http://localhost GET /rustfs/admin/v3/list-remote-targets "bucket=b1"
+[ "$(signed_code)" = 200 ]
+'''
+        result = subprocess.run(["bash", "-c", script, "_", str(ROOT)], capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_combined_target_update_checks_original_ownership_and_readback(self):
+        script = r'''
+source "$1/rustfs-replication-test.sh"
+endpoint_host_prefix() { echo node; }
+SITE2_HOSTPORT=peer:19000
+SITE2_ENDPOINT=http://peer:19000
+ACCESS_KEY=fixture
+SECRET_KEY=fixture-secret
+new_versioned_bucket() { printf '%s' "$2" > "$TEST_TMP/src"; }
+rm_bucket_force() { [ "$2" = "$(cat "$TEST_TMP/src")" ] && echo cleaned; }
+node1_admin_api() {
+  echo 200 > "$SIGNED_CODE_FILE"
+  if [ "$1:$2" = GET:/rustfs/admin/v3/site-replication/info ]; then
+    echo '{"sites":[{"deploymentID":"site-b","endpoint":"http://peer:19000"}]}'
+    return
+  fi
+  local src endpoint=peer:19000
+  src="$(cat "$TEST_TMP/src")"
+  case "$1:$2" in
+    PUT:/rustfs/admin/v3/set-remote-target)
+      jq -e '.type == "replication" and .targetbucket == "site103-b1" and .secure == false
+          and .insecureTLS == false and (has("skipTlsVerify") | not)
+          and .credentials == {accessKey:"fixture",secretKey:"fixture-secret"}' <<<"$4" >/dev/null || return 1
+      if [ "$3" = "bucket=$src" ]; then
+        jq -e '.endpoint == "node2:9000" and (has("arn") | not)' <<<"$4" >/dev/null || return 1
+      else
+        [ "$3" = "bucket=$src&update=true&creds=true&tls=true" ] || return 1
+        if [ -f "$TEST_TMP/updated" ]; then
+          jq -e '.arn == "arn:target" and .endpoint == "node2:9000"' <<<"$4" >/dev/null || return 1
+          touch "$TEST_TMP/rejected"
+          [ "$CASE" != accepted-peer ] || { echo '"arn:target"'; return; }
+          echo 400 > "$SIGNED_CODE_FILE"
+          [ "$CASE" != malformed ] || { echo 'InvalidRequest fixture-secret'; return; }
+          echo 'InvalidRequest: cannot change site-replication peer'
+          return
+        fi
+        jq -e '.arn == "arn:target" and .endpoint == "peer:19000"' <<<"$4" >/dev/null || return 1
+        touch "$TEST_TMP/updated"
+        [ "$CASE" != rejected-ordinary ] || { echo 400 > "$SIGNED_CODE_FILE"; echo fixture-secret; return; }
+        [ "$CASE" != changed-arn ] || { echo '"arn:wrong"'; return; }
+      fi
+      echo '"arn:target"' ;;
+    GET:/rustfs/admin/v3/list-remote-targets)
+      [ "$3" = "bucket=$src" ] || return 1
+      if [ -f "$TEST_TMP/rejected" ]; then
+        [ "$CASE" != persisted-rejection ] || endpoint=node2:9000
+      else
+        [ "$CASE" != ignored-update ] || endpoint=node2:9000
+      fi
+      jq -nc --arg ep "$endpoint" '[{arn:"arn:target",targetbucket:"site103-b1",endpoint:$ep,credentials:{accessKey:"fixture"},
+          deploymentID:"site-b",secure:false,skipTlsVerify:false}]' ;;
+    *) return 1 ;;
+  esac
+}
+check_combined_target_update site103-b1
+'''
+        for case in ("success", "rejected-ordinary", "changed-arn", "ignored-update",
+                     "accepted-peer", "malformed", "persisted-rejection"):
+            with self.subTest(case=case):
+                result = subprocess.run(["bash", "-c", script, "_", str(ROOT)],
+                                        env={**os.environ, "CASE": case}, capture_output=True, text=True, timeout=10)
+                self.assertNotIn("fixture-secret", result.stdout + result.stderr)
+                self.assertIn("cleaned", result.stdout)
+                self.assertEqual(result.returncode == 0, case == "success", result.stdout + result.stderr)
+
     SITE101_HARNESS = r"""
 API_ENDPOINT=http://first
 SITE2_ENDPOINT=http://second
@@ -349,6 +438,162 @@ site2_admin_api() { echo "$SECOND"; }
                 self.assertIn("as the add request did", result.stdout)
         swapped = self.site_info("site1", names=("site2", "site1"))
         self.assertEqual(self.run_site101(swapped, self.site_info("site2")).returncode, 0, "site order is not significant")
+
+
+class SignedEmptyRequestTests(unittest.TestCase):
+    """signed_empty_request must sign exactly the headers it sends, over the empty payload."""
+
+    AMZ_DATE = "20261214T010203Z"
+    EMPTY = hashlib.sha256(b"").hexdigest()
+
+    def run_helper(self, framing, *headers):
+        with tempfile.TemporaryDirectory() as temporary:
+            capture = Path(temporary) / "curl-args"
+            script = r'''
+source "$1/rustfs-replication-test.sh"
+date() { echo "$AMZ_DATE"; }
+curl() { printf '%s\n' "$@" > "$CAPTURE"; printf 200; }
+ACCESS_KEY=access@test
+SECRET_KEY=secret@test
+signed_empty_request http://target:19000 POST /minio/admin/v3/replication/diff "bucket=b1&prefix=a b" "$2" "${@:3}" >/dev/null
+printf 'code=%s\n' "$(signed_code)"
+'''
+            result = subprocess.run(
+                ["bash", "-c", script, "_", str(ROOT), framing, *headers],
+                env={**os.environ, "AMZ_DATE": self.AMZ_DATE, "CAPTURE": str(capture)},
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("code=200", result.stdout)
+            return capture.read_text().splitlines()
+
+    @staticmethod
+    def sent_headers(args):
+        headers = {}
+        for flag, value in zip(args, args[1:]):
+            if flag == "-H":
+                name, _, rest = value.partition(":")
+                headers[name.strip().lower()] = rest.strip()
+        return headers
+
+    def expected_signature(self, signed, headers):
+        canonical_headers = "".join(f"{name}:{headers[name]}\n" for name in signed)
+        canonical_request = "\n".join([
+            "POST", "/minio/admin/v3/replication/diff", "bucket=b1&prefix=a%20b",
+            canonical_headers, ";".join(signed), self.EMPTY,
+        ])
+        scope = f"{self.AMZ_DATE[:8]}/us-east-1/s3/aws4_request"
+        string_to_sign = "\n".join([
+            "AWS4-HMAC-SHA256", self.AMZ_DATE, scope,
+            hashlib.sha256(canonical_request.encode()).hexdigest(),
+        ])
+        key = ("AWS4" + "secret@test").encode()
+        for part in (self.AMZ_DATE[:8], "us-east-1", "s3", "aws4_request"):
+            key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+        return hmac.new(key, string_to_sign.encode(), hashlib.sha256).hexdigest()
+
+    def test_chunked_request_signs_the_empty_payload_and_sends_no_length(self):
+        args = self.run_helper("chunked")
+        headers = self.sent_headers(args)
+        self.assertEqual(headers["transfer-encoding"], "chunked")
+        self.assertEqual(headers["content-type"], "")
+        self.assertNotIn("content-length", headers)
+        self.assertEqual(headers["x-amz-content-sha256"], self.EMPTY)
+        self.assertEqual(args[args.index("--data-binary") + 1], "")
+        auth = headers["authorization"]
+        self.assertIn("SignedHeaders=host;x-amz-content-sha256;x-amz-date,", auth)
+        signed = ["host", "x-amz-content-sha256", "x-amz-date"]
+        self.assertTrue(auth.endswith("Signature=" + self.expected_signature(signed, headers)), auth)
+        # The wire query is the canonical (signed) form, so a space is sent percent-encoded.
+        self.assertEqual(args[-1], "http://target:19000/minio/admin/v3/replication/diff?bucket=b1&prefix=a%20b")
+
+    def run_failing_curl(self, framing):
+        with tempfile.TemporaryDirectory() as temporary:
+            script = r'''
+source "$1/rustfs-replication-test.sh"
+set -euo pipefail
+CAPTURE_DIR="$2"
+curl() {
+  local out=""
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = "-o" ]; then out="$2"; fi
+    shift
+  done
+  printf 'partial' > "${out}"
+  printf '%s\n' "${out}" > "${CAPTURE_DIR}/curl-out"
+  return 7
+}
+printf '200' > "${SIGNED_CODE_FILE}"
+signed_empty_request http://target:19000 POST /x "" "$3" >/dev/null || true
+printf 'code=%s\n' "$(signed_code)"
+printf 'test_tmp=%s\n' "${TEST_TMP}"
+printf 'leftover=%s\n' "$(find "${TEST_TMP}" -name 'signed-empty.*' | wc -l | tr -d ' ')"
+'''
+            result = subprocess.run(
+                ["bash", "-c", script, "_", str(ROOT), temporary, framing],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            values = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+            curl_out = Path(temporary, "curl-out")
+            return values, (curl_out.read_text().strip() if curl_out.exists() else None)
+
+    def test_curl_failure_keeps_errexit_caller_alive_and_cleans_up(self):
+        values, curl_out = self.run_failing_curl("length")
+        self.assertEqual(values["code"], "000")
+        self.assertEqual(values["leftover"], "0")
+        self.assertIsNotNone(curl_out)
+        self.assertTrue(curl_out.startswith(values["test_tmp"] + "/"), curl_out)
+
+    def test_rejected_framing_does_not_report_the_previous_code(self):
+        values, curl_out = self.run_failing_curl("bogus")
+        self.assertEqual(values["code"], "000")
+        self.assertIsNone(curl_out)
+
+    def test_extra_headers_are_sent_lowercased_and_signed_in_order(self):
+        args = self.run_helper("length", "X-Minio-Source-Mtime:2026-12-14T00:00:00Z",
+                               "x-amz-copy-source:b1/k?versionId=v1", "content-type:text/plain")
+        headers = self.sent_headers(args)
+        self.assertNotIn("transfer-encoding", headers)
+        self.assertEqual(headers["content-type"], "text/plain")
+        signed = ["content-type", "host", "x-amz-content-sha256", "x-amz-copy-source", "x-amz-date",
+                  "x-minio-source-mtime"]
+        auth = headers["authorization"]
+        self.assertIn("SignedHeaders=" + ";".join(signed) + ",", auth)
+        self.assertTrue(auth.endswith("Signature=" + self.expected_signature(signed, headers)), auth)
+
+
+class InteropRegressionWiringTests(unittest.TestCase):
+    def test_suites_run_the_interop_regression_cases(self):
+        source = (ROOT / "rustfs-replication-test.sh").read_text()
+        bucket = source[source.index("run_all_bucket_tests() {"):source.index("\ntest_rep101() {")]
+        for case in range(117, 124):
+            self.assertRegex(bucket, rf"run_test REP-{case} \"\w+\" +test_rep{case}\n")
+        site = source[source.index("run_all_site_tests() {"):source.index("\ntest_site101() {")]
+        self.assertLess(site.index("run_test SITE-110"), site.index("run_test SITE-106"),
+                        "SITE-110 needs the site replication group that SITE-106 removes")
+
+    def run_replicator_check(self, body):
+        script = r'''
+source "$1/rustfs-replication-test.sh"
+api() { printf '%s' "$BODY"; }
+signed_code() { echo 200; }
+site_replicator_reads_object_lock api site2
+'''
+        return subprocess.run(["bash", "-c", script, "_", str(ROOT)], env={**os.environ, "BODY": body},
+                              capture_output=True, text=True, timeout=10)
+
+    def test_replicator_policy_must_allow_reading_object_lock_configuration(self):
+        granted = {"Version": "2012-10-17", "Statement": [
+            {"Effect": "Allow", "Action": ["s3:ListBucket", "s3:GetBucketObjectLockConfiguration"],
+             "Resource": ["arn:aws:s3:::*"]}]}
+        missing = {"Version": "2012-10-17", "Statement": [
+            {"Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": ["arn:aws:s3:::*"]},
+            {"Effect": "Deny", "Action": ["s3:GetBucketObjectLockConfiguration"], "Resource": ["arn:aws:s3:::*"]}]}
+        for policy, passes in ((granted, True), (json.dumps(granted), True), (missing, False), (json.dumps(missing), False)):
+            with self.subTest(policy=policy):
+                result = self.run_replicator_check(json.dumps({"parentUser": "root", "policy": policy}))
+                self.assertEqual(result.returncode == 0, passes, result.stdout + result.stderr)
 
 
 class ReplicationPollingTests(unittest.TestCase):

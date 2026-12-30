@@ -9,6 +9,7 @@ Black-box browser E2E tests against a live RustFS Console instance (port `9001`)
 | `CONSOLE-BKT-001` | Create a bucket and upload an object |
 | `CONSOLE-BKT-002` | Reject a bucket name shorter than three characters |
 | `CONSOLE-BKT-003` | Create a bucket with versioning enabled and verify the setting |
+| `CONSOLE-BKT-10810` | Keep a completed estimate across progress resets and exclude it from measured totals |
 | `P0-BKT-001` | Preserve bucket policy input after a failed save |
 | `CONSOLE-IAM-001` | Create an IAM user |
 | `P0-IAM-001` | Keep the user form open and report a policy-binding failure |
@@ -75,7 +76,33 @@ RUSTFS_KMS_KEY_DIR=/data/.kms \
   npm test
 ```
 
-The `Console E2E` GitHub Actions workflow runs on pull requests that change
-`console-e2e/**` and on manual dispatch. It checks out `rustfs/rustfs` separately
-to use its Compose file, runs against the local service, and uploads Playwright
-reports and test results even when a test fails.
+## Console E2E in CI
+
+The workflow runs on Console and scanner usage changes and on manual dispatch.
+It starts the disposable server from the RustFS Compose file. Bucket tests use
+the static export built from `rustfs/console` main. The job logs the exact commit.
+The Console bundled with RustFS 1.1.0 sends an invalid CORS permission action
+([#10673](https://github.com/rustfs/rustfs/issues/10673)) and lacks the
+[completed estimate display](https://github.com/rustfs/console/pull/356).
+Only the bucket tests load the separate UI. Authentication and permission
+checks still use the live server. Other suites use the bundled Console.
+
+CI runs [#10810](https://github.com/rustfs/rustfs/issues/10810) automatically.
+Before building the UI, Node compares the display helper to the pre-fix revision
+and checks that a reset-only regression is detected. The browser test supplies
+four ListBuckets and AccountInfo snapshots after login. It checks partial
+progress, a completed estimate during a larger sample and a reset, and the
+transition to carried usage. It needs no bulk writes or scanner delays.
+
+To reproduce the bucket suite locally, keep the server running and use the same
+credentials as above. Set `CONSOLE_SOURCE` to a checkout of `rustfs/console`.
+Run these commands from `console-e2e` with Node 22 and the Console's pnpm version.
+
+```bash
+(cd "$CONSOLE_SOURCE" && pnpm ci && pnpm build)
+BUCKET_CONSOLE_DIST="$CONSOLE_SOURCE/out/rustfs/console" \
+RUSTFS_CONSOLE_10810=1 npm test -- tests/specs/bucket
+```
+
+Without `BUCKET_CONSOLE_DIST`, bucket tests use the bundled UI. Set
+`RUSTFS_CONSOLE_10810=1` to include the estimate test on a local run.

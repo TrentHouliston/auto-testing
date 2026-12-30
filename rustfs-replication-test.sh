@@ -463,7 +463,6 @@ signed_request() {
   local canonical_headers signed_headers canonical_request string_to_sign
   local scope k_secret k_date k_region k_service k_signing signature auth
   local url tmp code raw_query
-  local curl_body=()
 
   if [ "${DRY_RUN}" -eq 1 ]; then
     log "DRY-RUN: signed ${method} ${endpoint}${path}${query:+?${query}}"
@@ -512,20 +511,22 @@ $(sha256_hex "${canonical_request}")"
 
   url="http://${host_port}${path}${raw_query:+?${raw_query}}"
   tmp="$(mktemp)"
+  set --
   if [ -n "${body}" ]; then
-    curl_body=(-d "${body}")
+    # Target updates carry credentials. Keep the request body out of curl's argv.
+    set -- --data-binary @-
   fi
   # Keep whatever -w printed even when curl exits non-zero (e.g. a reset
   # keep-alive connection after the response arrived): the body below is
   # authoritative proof the transaction completed, and clobbering the code
   # to 000 would fail cases that actually succeeded.
-  code="$(curl -sS --max-time "${API_REQUEST_TIMEOUT}" -o "${tmp}" -w '%{http_code}' \
+  code="$(printf '%s' "${body}" | curl -sS --max-time "${API_REQUEST_TIMEOUT}" -o "${tmp}" -w '%{http_code}' \
     -H "Host: ${host_port}" \
     -H "Content-Type: ${content_type}" \
     -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" \
     -H "x-amz-date: ${amz_date}" \
     -H "Authorization: ${auth}" \
-    "${curl_body[@]}" -X "${method}" "${url}")"
+    "$@" -X "${method}" "${url}")"
   [ -n "${code}" ] || code="000"
   # Publish via a file, not a variable: callers invoke signed_request inside
   # $(...) command substitution, and a variable set in that subshell can never
@@ -536,6 +537,106 @@ $(sha256_hex "${canonical_request}")"
 }
 
 signed_code() { cat "${SIGNED_CODE_FILE}" 2>/dev/null || printf '000'; }
+
+EMPTY_PAYLOAD_SHA256="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+# signed_empty_request <endpoint> <method> <path> <query> <framing> [name:value ...]
+# Sends a body-less request the way MinIO's Go clients do: a SigV4 header
+# signature whose x-amz-content-sha256 is the SHA-256 of the empty payload,
+# with every listed header signed and sent. <framing> is "length"
+# (Content-Length: 0) or "chunked" (a chunked transfer holding only the
+# terminal chunk and no Content-Length, as madmin-go sends body-less PUT and
+# POST requests). Prints the response body; the HTTP code lands in the file
+# read by signed_code().
+signed_empty_request() {
+  local endpoint="$1" method="$2" path="$3" query="${4:-}" framing="$5"
+  shift 5
+  local amz_date date_stamp host_port entry name value
+  local canonical_headers signed_headers canonical_request string_to_sign
+  local scope k_secret k_date k_region k_service k_signing signature auth url tmp code
+  local entries=() curl_args=()
+
+  if [ "${DRY_RUN}" -eq 1 ]; then
+    log "DRY-RUN: signed empty ${method} ${endpoint}${path}${query:+?${query}}"
+    printf '200' > "${SIGNED_CODE_FILE}"
+    return 0
+  fi
+  # Clear the previous request's code first, so any early return below reads
+  # as "no response" rather than the last caller's status.
+  printf '000' > "${SIGNED_CODE_FILE}"
+
+  host_port="${endpoint#*://}"
+  host_port="${host_port%%/*}"
+  amz_date="$(date -u +%Y%m%dT%H%M%SZ)"
+  date_stamp="${amz_date:0:8}"
+  # The canonical form is percent-encoded, so it is both what gets signed and
+  # what goes on the wire; a raw value with a space would not be a valid URL.
+  query="$(canonical_query "${query}")"
+
+  entries=("host:${host_port}" "x-amz-content-sha256:${EMPTY_PAYLOAD_SHA256}" "x-amz-date:${amz_date}")
+  for entry in "$@"; do
+    name="$(printf '%s' "${entry%%:*}" | tr '[:upper:]' '[:lower:]')"
+    value="${entry#*:}"
+    entries+=("${name}:${value}")
+    curl_args+=(-H "${name}: ${value}")
+  done
+  canonical_headers="$(printf '%s\n' "${entries[@]}" | LC_ALL=C sort -t: -k1,1)"
+  signed_headers="$(printf '%s\n' "${canonical_headers}" | cut -d: -f1 | paste -sd ';' -)"
+  canonical_request="${method}
+${path}
+${query}
+${canonical_headers}
+
+${signed_headers}
+${EMPTY_PAYLOAD_SHA256}"
+
+  scope="${date_stamp}/${SIGV4_REGION}/${SIGV4_SERVICE}/aws4_request"
+  string_to_sign="AWS4-HMAC-SHA256
+${amz_date}
+${scope}
+$(sha256_hex "${canonical_request}")"
+  k_secret="$(hex_of_ascii "AWS4${SECRET_KEY}")"
+  k_date="$(hmac_sha256_hexkey "${k_secret}" "${date_stamp}")"
+  k_region="$(hmac_sha256_hexkey "${k_date}" "${SIGV4_REGION}")"
+  k_service="$(hmac_sha256_hexkey "${k_region}" "${SIGV4_SERVICE}")"
+  k_signing="$(hmac_sha256_hexkey "${k_service}" "aws4_request")"
+  signature="$(hmac_sha256_hexkey "${k_signing}" "${string_to_sign}")"
+  auth="AWS4-HMAC-SHA256 Credential=${ACCESS_KEY}/${scope}, SignedHeaders=${signed_headers}, Signature=${signature}"
+
+  # curl adds an unsigned form Content-Type to --data-binary; drop it unless
+  # the caller signed one, and never wait for 100-continue.
+  case " ${entries[*]}" in
+    *" content-type:"*) : ;;
+    *) curl_args+=(-H "Content-Type:") ;;
+  esac
+  case "${framing}" in
+    length) curl_args+=(--data-binary '') ;;
+    chunked) curl_args+=(-H "Transfer-Encoding: chunked" --data-binary '') ;;
+    *) echo "unknown framing: ${framing}" >&2; return 1 ;;
+  esac
+
+  url="http://${host_port}${path}${query:+?${query}}"
+  tmp="$(mktemp "${TEST_TMP}/signed-empty.XXXXXX")" || return 1
+  # A curl failure must not abort the caller under errexit before the body
+  # file is removed; keep whatever code -w printed, as signed_request does.
+  code="$(curl -sS --max-time "${API_REQUEST_TIMEOUT}" -o "${tmp}" -w '%{http_code}' \
+    -H "Host: ${host_port}" \
+    -H "x-amz-content-sha256: ${EMPTY_PAYLOAD_SHA256}" \
+    -H "x-amz-date: ${amz_date}" \
+    -H "Authorization: ${auth}" \
+    -H "Expect:" \
+    "${curl_args[@]}" -X "${method}" "${url}")" || true
+  [ -n "${code}" ] || code="000"
+  printf '%s' "${code}" > "${SIGNED_CODE_FILE}"
+  cat "${tmp}"
+  rm -f "${tmp}"
+}
+
+# node1_endpoint — the first node of the source cluster. Target admin calls
+# and replication-rule writes go here (see node1_admin_api).
+node1_endpoint() {
+  printf 'http://%s1:9000' "$(endpoint_host_prefix)"
+}
 
 # admin_api <method> <path> [query] [body] — signed_request on the main site.
 admin_api() {
@@ -549,7 +650,7 @@ admin_api() {
 # target admin calls and replication-rule writes must stick to one node or
 # they race that refresh window ("replication config has a stale target").
 node1_admin_api() {
-  signed_request "http://$(endpoint_host_prefix)1:9000" "$1" "$2" "${3:-}" "${4:-}" "application/json"
+  signed_request "$(node1_endpoint)" "$1" "$2" "${3:-}" "${4:-}" "application/json"
 }
 
 # site2_admin_api <method> <path> [query] [body] — signed_request on site2.
@@ -592,7 +693,7 @@ aws_run() {
 # the handling node's cached bucket-targets, so it must land on the same node
 # where set-remote-target registered the target (see node1_admin_api).
 aws_run_node1() {
-  AWS_OUT="$(aws --endpoint-url "http://$(endpoint_host_prefix)1:9000" --region "${REGION}" "$@" 2>&1)"; AWS_CODE=$?
+  AWS_OUT="$(aws --endpoint-url "$(node1_endpoint)" --region "${REGION}" "$@" 2>&1)"; AWS_CODE=$?
 }
 
 # node2_admin_api <method> <path> [query] [body] — signed_request straight to
@@ -740,6 +841,42 @@ put_replication_rule() {
   assert_aws_ok "put-bucket-replication ${src}" || return 1
 }
 
+# replication_config_xml <arn> <filter_xml> <delete_marker_status> <delete_status>
+# One-rule configuration as raw XML. The aws CLI cannot express
+# DeleteReplication (version purges) or the filter shapes mc sends.
+replication_config_xml() {
+  printf '<ReplicationConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Role></Role><Rule><ID>rule1</ID><Status>Enabled</Status><Priority>1</Priority><DeleteMarkerReplication><Status>%s</Status></DeleteMarkerReplication><DeleteReplication><Status>%s</Status></DeleteReplication>%s<ExistingObjectReplication><Status>Enabled</Status></ExistingObjectReplication><Destination><Bucket>%s</Bucket></Destination></Rule></ReplicationConfiguration>' \
+    "$3" "$4" "$2" "$1"
+}
+
+# put_replication_xml <src_bucket> <xml> — PutBucketReplication with a raw
+# document on the node that registered the target. Prints the response body;
+# the HTTP code is in signed_code().
+put_replication_xml() {
+  signed_request "$(node1_endpoint)" PUT "/$1" "replication" "$2" "application/xml"
+}
+
+# utc_after <seconds> — an ISO 8601 UTC instant <seconds> from now (GNU or BSD date).
+utc_after() {
+  date -u -d "+$1 seconds" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v+"$1"S +%Y-%m-%dT%H:%M:%SZ
+}
+
+# rm_locked_bucket_force <main|site2> <bucket> — rm_bucket_force for an
+# Object Lock bucket whose versions carry GOVERNANCE retention or a legal hold.
+rm_locked_bucket_force() {
+  local ep="$1" b="$2" url="${API_ENDPOINT}" key version
+  [ "${ep}" = "site2" ] && url="${SITE2_ENDPOINT}"
+  while IFS=$'\t' read -r key version; do
+    [ -n "${key}" ] || continue
+    aws --endpoint-url "${url}" --region "${REGION}" s3api put-object-legal-hold --bucket "${b}" --key "${key}" \
+      --version-id "${version}" --legal-hold Status=OFF >/dev/null 2>&1 || true
+    aws --endpoint-url "${url}" --region "${REGION}" s3api delete-object --bucket "${b}" --key "${key}" \
+      --version-id "${version}" --bypass-governance-retention >/dev/null 2>&1 || true
+  done < <(aws --endpoint-url "${url}" --region "${REGION}" s3api list-object-versions --bucket "${b}" --output json 2>/dev/null \
+      | jq -r '[.Versions[]?, .DeleteMarkers[]?][] | [.Key, .VersionId] | @tsv')
+  rm_bucket_force "${ep}" "${b}"
+}
+
 # ==================== Site replication helpers ====================
 
 site_add_payload() {
@@ -772,7 +909,15 @@ run_all_bucket_tests() {
   run_test REP-113 "ExistingObjectResyncReportsRefusedVersion" test_rep113
   run_test REP-115 "RejectedDeleteMarkerResync"         test_rep115
   run_test REP-116 "ExpiredRetentionStopsAutomaticRetry" test_rep116
+  run_test REP-124 "DeletedTargetStatusStopsPinning"   test_rep124
   run_test REP-114 "ReplicaDeleteMarkerRedelivery"      test_rep114
+  run_test REP-117 "DeleteMarkerPurgeReplicates"        test_rep117
+  run_test REP-118 "AndPrefixNextToEmptyFilterPrefix"   test_rep118
+  run_test REP-119 "DuplicateAndTagKeysRejected"        test_rep119
+  run_test REP-120 "LockedSourceRequiresLockedTarget"   test_rep120
+  run_test REP-121 "DocumentedMinimalTargetPolicy"      test_rep121
+  run_test REP-122 "BodylessChunkedAdminDiff"           test_rep122
+  run_test REP-123 "LockedReplicaMetadataOnlyCopy"      test_rep123
 }
 
 test_rep101() {
@@ -786,6 +931,23 @@ test_rep101() {
   [ "$(signed_code)" = "200" ] || { echo "list-remote-targets HTTP $(signed_code): ${list}"; return 1; }
   printf '%s' "${list}" | jq -e --arg arn "${arn}" '.[0].arn == $arn' >/dev/null 2>&1 \
     || { echo "listing does not contain the ARN: ${list}"; return 1; }
+  # `mc replicate update --healthcheck-seconds 37` sends the listed target back
+  # with `update=true&healthcheck=true` and the interval in Go nanoseconds. The
+  # update must apply and the listing must report the new interval.
+  local update_body updated
+  update_body="$(printf '%s' "${list}" | jq -c --arg arn "${arn}" '.[] | select(.arn == $arn) | .healthCheckDuration = 37000000000')"
+  updated="$(node1_admin_api PUT "/rustfs/admin/v3/set-remote-target" "bucket=rep101-src&update=true&healthcheck=true" "${update_body}")"
+  if [ "$(signed_code)" != "200" ]; then
+    echo "healthcheck update HTTP $(signed_code): ${updated}"
+    node1_admin_api DELETE "/rustfs/admin/v3/remove-remote-target" "bucket=rep101-src&arn=${arn}" >/dev/null 2>&1 || true
+    rm_bucket_force main rep101-src; rm_bucket_force site2 rep101-dst; return 1
+  fi
+  list="$(node1_admin_api GET "/rustfs/admin/v3/list-remote-targets" "bucket=rep101-src")"
+  if ! printf '%s' "${list}" | jq -e --arg arn "${arn}" '[.[] | select(.arn == $arn) | .healthCheckDuration] == [37000000000]' >/dev/null 2>&1; then
+    echo "listing does not report the updated health-check interval: ${list}"
+    node1_admin_api DELETE "/rustfs/admin/v3/remove-remote-target" "bucket=rep101-src&arn=${arn}" >/dev/null 2>&1 || true
+    rm_bucket_force main rep101-src; rm_bucket_force site2 rep101-dst; return 1
+  fi
   node1_admin_api DELETE "/rustfs/admin/v3/remove-remote-target" "bucket=rep101-src&arn=${arn}" >/dev/null
   # The handler replies 204 No Content on success.
   [ "$(signed_code)" = "200" ] || [ "$(signed_code)" = "204" ] || { echo "remove-remote-target HTTP $(signed_code)"; return 1; }
@@ -842,11 +1004,25 @@ test_rep102() {
     || { rm_bucket_force main rep102-src; rm_bucket_force site2 rep102-dst; return 1; }
   put_replication_rule rep102-src "${arn}" \
     || { rm_bucket_force main rep102-src; rm_bucket_force site2 rep102-dst; return 1; }
-  body="$(signed_request "http://$(endpoint_host_prefix)1:9000" GET "/rep102-src" "replication-check")"
+  body="$(signed_request "$(node1_endpoint)" GET "/rep102-src" "replication-check")"
   [ "$(signed_code)" = "200" ] \
     || { echo "replication-check HTTP $(signed_code): ${body}"; rm_bucket_force main rep102-src; rm_bucket_force site2 rep102-dst; return 1; }
   printf '%s' "${body}" | jq -e '.Status == "OK"' >/dev/null 2>&1 \
     || { echo "replication-check not OK: ${body}"; rm_bucket_force main rep102-src; rm_bucket_force site2 rep102-dst; return 1; }
+  # minio-go addresses bucket sub-resources as `/<bucket>/?<sub-resource>`
+  # (`mc replicate status`, `resync status`). The trailing-slash form must reach
+  # the same replication extension handlers instead of the S3 data plane (501).
+  body="$(signed_request "$(node1_endpoint)" GET "/rep102-src/" "replication-check")"
+  [ "$(signed_code)" = "200" ] && printf '%s' "${body}" | jq -e '.Status == "OK"' >/dev/null 2>&1 \
+    || { echo "replication-check with a trailing slash HTTP $(signed_code): ${body}"; rm_bucket_force main rep102-src; rm_bucket_force site2 rep102-dst; return 1; }
+  local query plain_code
+  for query in "replication-metrics=2" "replication-reset-status"; do
+    body="$(signed_request "$(node1_endpoint)" GET "/rep102-src" "${query}")"
+    plain_code="$(signed_code)"
+    body="$(signed_request "$(node1_endpoint)" GET "/rep102-src/" "${query}")"
+    [ "$(signed_code)" = "${plain_code}" ] && [ "${plain_code}" = "200" ] && printf '%s' "${body}" | jq -e 'type == "object"' >/dev/null 2>&1 \
+      || { echo "${query} with a trailing slash HTTP $(signed_code) (without: ${plain_code}): ${body}"; rm_bucket_force main rep102-src; rm_bucket_force site2 rep102-dst; return 1; }
+  done
   rm_bucket_force main rep102-src
   rm_bucket_force site2 rep102-dst
 }
@@ -882,6 +1058,26 @@ test_rep104() {
     || { rm_bucket_force main rep104-src; rm_bucket_force site2 rep104-dst; return 1; }
   [ "$(md5_of_file "${TEST_TMP}/rep104-dl")" = "$(md5_of_file "${TEST_TMP}/rep104-v")" ] \
     || { echo "replicated object MD5 mismatch"; rm_bucket_force main rep104-src; rm_bucket_force site2 rep104-dst; return 1; }
+  # An object stored with an Expires header must replicate and keep the header:
+  # the target refuses an Expires value that is not an HTTP-date.
+  local src_expires dst_expires
+  aws_run s3api put-object --bucket "rep104-src" --key expires.bin --body "${TEST_TMP}/rep104-v" \
+    --expires "Wed, 21 Oct 2037 07:28:00 GMT"
+  assert_aws_ok "put-object expires.bin" \
+    || { rm_bucket_force main rep104-src; rm_bucket_force site2 rep104-dst; return 1; }
+  aws_wait_ep "${SITE2_ENDPOINT}" "object with Expires replicated to rep104-dst" \
+    s3api head-object --bucket rep104-dst --key expires.bin \
+    || { rm_bucket_force main rep104-src; rm_bucket_force site2 rep104-dst; return 1; }
+  aws_run s3api head-object --bucket rep104-src --key expires.bin
+  assert_aws_ok "head source expires.bin" \
+    || { rm_bucket_force main rep104-src; rm_bucket_force site2 rep104-dst; return 1; }
+  src_expires="$(printf '%s' "${AWS_OUT}" | jq -r '.ExpiresString // .Expires // empty')"
+  aws_run_site2 s3api head-object --bucket rep104-dst --key expires.bin
+  assert_aws_ok "head target expires.bin" \
+    || { rm_bucket_force main rep104-src; rm_bucket_force site2 rep104-dst; return 1; }
+  dst_expires="$(printf '%s' "${AWS_OUT}" | jq -r '.ExpiresString // .Expires // empty')"
+  [ -n "${src_expires}" ] && [ "${src_expires}" = "${dst_expires}" ] \
+    || { echo "Expires differs: source '${src_expires}', target '${dst_expires}'"; rm_bucket_force main rep104-src; rm_bucket_force site2 rep104-dst; return 1; }
   rm_bucket_force main rep104-src
   rm_bucket_force site2 rep104-dst
 }
@@ -992,7 +1188,7 @@ test_rep115() {
 # A target-only version stays visible when the marker is refused.
 check_rejected_marker_resync() {
   local src="$1" dst="$2" arn="$3" body id state entry deadline
-  local endpoint="http://$(endpoint_host_prefix)1:9000"
+  local endpoint="$(node1_endpoint)"
   make_test_file "${TEST_TMP}/rep112-v" 128
   aws_run_site2 s3api put-object --bucket "${dst}" --key m.txt --body "${TEST_TMP}/rep112-v"
   assert_aws_ok "seed visible target object" || return 1
@@ -1167,7 +1363,7 @@ test_rep107() {
     || { rep107_cleanup "${user}" "${policy}"; return 1; }
 
   # Existing-object resync: PUT ?replication-reset, response target[0].arn/resetid.
-  body="$(signed_request "http://$(endpoint_host_prefix)1:9000" PUT "/rep107-src" "replication-reset")"
+  body="$(signed_request "$(node1_endpoint)" PUT "/rep107-src" "replication-reset")"
   [ "$(signed_code)" = "200" ] \
     || { echo "replication-reset HTTP $(signed_code): ${body}"; rep107_cleanup "${user}" "${policy}"; return 1; }
   printf '%s' "${body}" | jq -e '.target[0].arn != null and .target[0].resetid != null' >/dev/null 2>&1 \
@@ -1177,7 +1373,7 @@ test_rep107() {
   # counted failed. A pre-fix resync reports Completed with failed 0 and both
   # versions replicated, hiding the missing marker (rustfs#10298).
   while :; do
-    entry="$(signed_request "http://$(endpoint_host_prefix)1:9000" GET "/rep107-src" "replication-reset-status")"
+    entry="$(signed_request "$(node1_endpoint)" GET "/rep107-src" "replication-reset-status")"
     [ "$(signed_code)" = "200" ] \
       || { echo "replication-reset-status HTTP $(signed_code): ${entry}"; rep107_cleanup "${user}" "${policy}"; return 1; }
     status="$(printf '%s' "${entry}" | jq -r '.target[0].resyncStatus // ""')"
@@ -1219,18 +1415,22 @@ test_rep108() {
   put_replication_rule rep108-src "${arn}" \
     || { rm_bucket_force main rep108-src; rm_bucket_force site2 rep108-dst; return 1; }
   make_test_file "${TEST_TMP}/rep108-chunk" 5242880
-  aws_run s3api create-multipart-upload --bucket "rep108-src" --key mp.bin
+  # Upload with a checksum algorithm: the replica must carry the same
+  # composite checksum, not just the payload and part layout.
+  aws_run s3api create-multipart-upload --bucket "rep108-src" --key mp.bin --checksum-algorithm CRC32
   assert_aws_ok "create-multipart-upload" \
     || { rm_bucket_force main rep108-src; rm_bucket_force site2 rep108-dst; return 1; }
-  local upload_id etag parts_json="[]" i
+  local upload_id etag crc parts_json="[]" i src_checksum dst_checksum
   upload_id="$(printf '%s' "${AWS_OUT}" | jq -r '.UploadId')"
   for i in 1 2; do
     aws_run s3api upload-part --bucket "rep108-src" --key mp.bin --upload-id "${upload_id}" \
-      --part-number "${i}" --body "${TEST_TMP}/rep108-chunk"
+      --part-number "${i}" --body "${TEST_TMP}/rep108-chunk" --checksum-algorithm CRC32
     assert_aws_ok "upload-part ${i}" \
       || { rm_bucket_force main rep108-src; rm_bucket_force site2 rep108-dst; return 1; }
     etag="$(printf '%s' "${AWS_OUT}" | jq -r '.ETag | fromjson? // .')"
-    parts_json="$(printf '%s' "${parts_json}" | jq -c --argjson pn "${i}" --arg e "${etag}" '. + [{ETag:$e, PartNumber:$pn}]')"
+    crc="$(printf '%s' "${AWS_OUT}" | jq -r '.ChecksumCRC32 // empty')"
+    [ -n "${crc}" ] || { echo "upload-part ${i} returned no ChecksumCRC32: ${AWS_OUT}"; rm_bucket_force main rep108-src; rm_bucket_force site2 rep108-dst; return 1; }
+    parts_json="$(printf '%s' "${parts_json}" | jq -c --argjson pn "${i}" --arg e "${etag}" --arg c "${crc}" '. + [{ETag:$e, PartNumber:$pn, ChecksumCRC32:$c}]')"
   done
   aws_run s3api complete-multipart-upload --bucket "rep108-src" --key mp.bin --upload-id "${upload_id}" \
       --multipart-upload "{\"Parts\":$(printf '%s' "${parts_json}" | jq -c '.')}"
@@ -1239,6 +1439,17 @@ test_rep108() {
   aws_wait_ep "${SITE2_ENDPOINT}" "multipart object replicated" \
     s3api head-object --bucket rep108-dst --key mp.bin \
     || { rm_bucket_force main rep108-src; rm_bucket_force site2 rep108-dst; return 1; }
+  aws_run s3api head-object --bucket rep108-src --key mp.bin --checksum-mode ENABLED
+  assert_aws_ok "head source mp.bin" \
+    || { rm_bucket_force main rep108-src; rm_bucket_force site2 rep108-dst; return 1; }
+  src_checksum="$(printf '%s' "${AWS_OUT}" | jq -c '{ChecksumCRC32, ChecksumType}')"
+  aws_run_site2 s3api head-object --bucket rep108-dst --key mp.bin --checksum-mode ENABLED
+  assert_aws_ok "head target mp.bin" \
+    || { rm_bucket_force main rep108-src; rm_bucket_force site2 rep108-dst; return 1; }
+  dst_checksum="$(printf '%s' "${AWS_OUT}" | jq -c '{ChecksumCRC32, ChecksumType}')"
+  printf '%s' "${src_checksum}" | jq -e '.ChecksumCRC32 | strings | endswith("-2")' >/dev/null \
+    && [ "${src_checksum}" = "${dst_checksum}" ] \
+    || { echo "multipart checksum differs: source ${src_checksum}, target ${dst_checksum}"; rm_bucket_force main rep108-src; rm_bucket_force site2 rep108-dst; return 1; }
   rm_bucket_force main rep108-src
   rm_bucket_force site2 rep108-dst
 }
@@ -1320,7 +1531,7 @@ test_rep111() {
     || { rm_bucket_force main rep111-src; rm_bucket_force site2 rep111-dst; return 1; }
   # Trigger the existing-object resync the way `mc --replicate
   # existing-objects` does: PUT ?replication-reset on the source bucket.
-  body="$(signed_request "http://$(endpoint_host_prefix)1:9000" PUT "/rep111-src" "replication-reset")"
+  body="$(signed_request "$(node1_endpoint)" PUT "/rep111-src" "replication-reset")"
   [ "$(signed_code)" = "200" ] \
     || { echo "replication-reset HTTP $(signed_code): ${body}"; rm_bucket_force main rep111-src; rm_bucket_force site2 rep111-dst; return 1; }
   printf '%s' "${body}" | jq -e '.target[0].arn != null and .target[0].resetid != null' >/dev/null 2>&1 \
@@ -1431,6 +1642,47 @@ test_rep113() (
 
 )
 
+# A version keeps one replication status per target. After its target is
+# deleted, that target's last FAILED must stop deciding the version's status
+# once the version is on the current target; otherwise HEAD reports FAILED
+# forever and the scanner requeues the version every cycle (rustfs#10476).
+test_rep124() (
+  local src="rep124-src-$$" old_dst="rep124-old-$$" new_dst="rep124-new-$$" old_arn new_arn body
+  trap 'rm_bucket_force main "${src}"; rm_bucket_force site2 "${old_dst}"; rm_bucket_force site2 "${new_dst}"' EXIT
+
+  new_versioned_bucket main "${src}" || return 1
+  new_versioned_bucket site2 "${old_dst}" || return 1
+  new_versioned_bucket site2 "${new_dst}" || return 1
+  old_arn="$(register_replication_target "${src}" "${old_dst}")" || return 1
+  put_replication_rule "${src}" "${old_arn}" || return 1
+  # Without its bucket the old target refuses the write.
+  rm_bucket_force site2 "${old_dst}"
+  if bucket_exists site2 "${old_dst}"; then echo "could not delete ${old_dst} on site2"; return 1; fi
+  printf 'rep124\n' > "${TEST_TMP}/rep124-v"
+  aws_run s3api put-object --bucket "${src}" --key pinned.bin --body "${TEST_TMP}/rep124-v"
+  assert_aws_ok "put pinned.bin" || return 1
+  aws_wait_ep "${API_ENDPOINT}" "pinned.bin FAILED against the old target" --expect-true \
+    s3api head-object --bucket "${src}" --key pinned.bin --query 'ReplicationStatus == `"FAILED"`' --output text \
+    || return 1
+
+  # Move the rule to a new target, delete the old target, and copy the
+  # existing version to the new one.
+  new_arn="$(register_replication_target "${src}" "${new_dst}")" || return 1
+  put_replication_rule "${src}" "${new_arn}" || return 1
+  node1_admin_api DELETE "/rustfs/admin/v3/remove-remote-target" "bucket=${src}&arn=${old_arn}" >/dev/null
+  case "$(signed_code)" in
+    200|204) ;;
+    *) echo "remove-remote-target HTTP $(signed_code)"; return 1 ;;
+  esac
+  body="$(node1_admin_api PUT "/${src}" "replication-reset")"
+  [ "$(signed_code)" = "200" ] || { echo "replication-reset HTTP $(signed_code): ${body}"; return 1; }
+  aws_wait_ep "${SITE2_ENDPOINT}" "pinned.bin replicated to the new target" \
+    s3api head-object --bucket "${new_dst}" --key pinned.bin || return 1
+
+  aws_wait_ep "${API_ENDPOINT}" "pinned.bin reports COMPLETED once the deleted target no longer counts" --expect-true \
+    s3api head-object --bucket "${src}" --key pinned.bin --query 'ReplicationStatus == `"COMPLETED"`' --output text
+)
+
 test_rep114() {
   # A source re-sends a delete-marker creation when the response is lost
   # after the target committed it. The target must keep the marker on every
@@ -1445,6 +1697,268 @@ test_rep114() {
     || return 1
 }
 
+# REP-117: removing a replicated delete marker by its version on the source
+# must remove it on the target too, so the key is readable there again.
+test_rep117() (
+  local src="rep117-src-$$" dst="rep117-dst-$$" key="purged.bin" arn body data marker
+  trap 'rm_bucket_force main "${src}"; rm_bucket_force site2 "${dst}"' EXIT
+  new_versioned_bucket main "${src}" || return 1
+  new_versioned_bucket site2 "${dst}" || return 1
+  arn="$(register_replication_target "${src}" "${dst}")" || return 1
+  body="$(put_replication_xml "${src}" "$(replication_config_xml "${arn}" '<Filter><Prefix></Prefix></Filter>' Enabled Enabled)")"
+  [ "$(signed_code)" = "200" ] || { echo "put-bucket-replication HTTP $(signed_code): ${body}"; return 1; }
+
+  make_test_file "${TEST_TMP}/rep117" 4096
+  aws_run s3api put-object --bucket "${src}" --key "${key}" --body "${TEST_TMP}/rep117"
+  assert_aws_ok "put-object ${key}" || return 1
+  data="$(jq -er '.VersionId | strings | select(length > 0)' <<<"${AWS_OUT}")" || return 1
+  aws_wait_ep "${SITE2_ENDPOINT}" "data version on target" \
+    s3api head-object --bucket "${dst}" --key "${key}" --version-id "${data}" || return 1
+  aws_run s3api delete-object --bucket "${src}" --key "${key}"
+  assert_aws_ok "create delete marker" || return 1
+  marker="$(jq -er 'select(.DeleteMarker == true) | .VersionId | strings | select(length > 0)' <<<"${AWS_OUT}")" || return 1
+  wait_for_delete_marker "${SITE2_ENDPOINT}" "delete marker on target" "${dst}" "${key}" || return 1
+
+  aws_run s3api delete-object --bucket "${src}" --key "${key}" --version-id "${marker}"
+  assert_aws_ok "remove the delete marker by its version on the source" || return 1
+  aws_wait_ep "${SITE2_ENDPOINT}" "delete marker removed from the target" --expect-true \
+    s3api list-object-versions --bucket "${dst}" --prefix "${key}" \
+    --query 'length(DeleteMarkers || `[]`) == `0`' --output text || return 1
+  aws_run_site2 s3api get-object --bucket "${dst}" --key "${key}" "${TEST_TMP}/rep117-read"
+  assert_aws_ok "read the key on the target after the purge" || return 1
+  cmp "${TEST_TMP}/rep117" "${TEST_TMP}/rep117-read" || { echo "target serves other bytes after the purge"; return 1; }
+)
+
+# REP-118: mc sends a prefix rule as `<Filter><Prefix></Prefix><And><Prefix>
+# logs/</Prefix></And><Tag></Tag></Filter>`. The empty Filter.Prefix must not
+# hide And.Prefix: only keys under logs/ replicate.
+test_rep118() (
+  local src="rep118-src-$$" dst="rep118-dst-$$" arn body filter
+  trap 'rm_bucket_force main "${src}"; rm_bucket_force site2 "${dst}"' EXIT
+  new_versioned_bucket main "${src}" || return 1
+  new_versioned_bucket site2 "${dst}" || return 1
+  arn="$(register_replication_target "${src}" "${dst}")" || return 1
+  filter='<Filter><Prefix></Prefix><And><Prefix>logs/</Prefix></And><Tag></Tag></Filter>'
+  body="$(put_replication_xml "${src}" "$(replication_config_xml "${arn}" "${filter}" Enabled Enabled)")"
+  [ "$(signed_code)" = "200" ] || { echo "put-bucket-replication HTTP $(signed_code): ${body}"; return 1; }
+
+  make_test_file "${TEST_TMP}/rep118" 1024
+  aws_run s3api put-object --bucket "${src}" --key other/outside.bin --body "${TEST_TMP}/rep118"
+  assert_aws_ok "put-object outside the prefix" || return 1
+  aws_run s3api put-object --bucket "${src}" --key logs/inside.bin --body "${TEST_TMP}/rep118"
+  assert_aws_ok "put-object inside the prefix" || return 1
+  aws_wait_ep "${SITE2_ENDPOINT}" "object inside the prefix replicated" \
+    s3api head-object --bucket "${dst}" --key logs/inside.bin || return 1
+  # A key outside every rule gets no replication status on the source.
+  aws_run s3api head-object --bucket "${src}" --key other/outside.bin
+  assert_aws_ok "head the object outside the prefix" || return 1
+  jq -e 'has("ReplicationStatus") | not' <<<"${AWS_OUT}" >/dev/null \
+    || { echo "object outside the prefix was selected for replication: ${AWS_OUT}"; return 1; }
+  aws_run_site2 s3api head-object --bucket "${dst}" --key other/outside.bin
+  [ "${AWS_CODE}" -ne 0 ] && [[ "${AWS_OUT}" == *"Not Found"* ]] \
+    || { echo "object outside the prefix reached the target: ${AWS_OUT}"; return 1; }
+)
+
+# REP-119: every Tag inside Filter.And has to match, so two tags with the same
+# key select nothing. PutBucketReplication must refuse such a rule and keep
+# the stored configuration.
+test_rep119() (
+  local src="rep119-src-$$" dst="rep119-dst-$$" arn body
+  trap 'rm_bucket_force main "${src}"; rm_bucket_force site2 "${dst}"' EXIT
+  new_versioned_bucket main "${src}" || return 1
+  new_versioned_bucket site2 "${dst}" || return 1
+  arn="$(register_replication_target "${src}" "${dst}")" || return 1
+  body="$(put_replication_xml "${src}" "$(replication_config_xml "${arn}" \
+    '<Filter><And><Tag><Key>k1</Key><Value>v1</Value></Tag><Tag><Key>k2</Key><Value>v2</Value></Tag></And></Filter>' Disabled Disabled)")"
+  [ "$(signed_code)" = "200" ] || { echo "distinct And tag keys refused, HTTP $(signed_code): ${body}"; return 1; }
+  body="$(put_replication_xml "${src}" "$(replication_config_xml "${arn}" \
+    '<Filter><And><Tag><Key>k1</Key><Value>v1</Value></Tag><Tag><Key>k1</Key><Value>v2</Value></Tag></And></Filter>' Disabled Disabled)")"
+  [ "$(signed_code)" = "400" ] && [[ "${body}" == *InvalidRequest* ]] \
+    || { echo "duplicate And tag keys: expected 400 InvalidRequest, got HTTP $(signed_code): ${body}"; return 1; }
+  aws_run_node1 s3api get-bucket-replication --bucket "${src}"
+  assert_aws_ok "read the stored configuration" || return 1
+  jq -e '[.ReplicationConfiguration.Rules[].Filter.And.Tags[].Key] == ["k1", "k2"]' <<<"${AWS_OUT}" >/dev/null \
+    || { echo "refused configuration replaced the stored one: ${AWS_OUT}"; return 1; }
+)
+
+# REP-120: a source bucket with Object Lock cannot be paired with a target
+# bucket without it (retention and legal holds could never replicate). Two
+# locked buckets pair as before.
+test_rep120() (
+  local src="rep120-src-$$" plain="rep120-plain-$$" locked="rep120-locked-$$" body arn list
+  trap 'node1_admin_api DELETE "/rustfs/admin/v3/remove-remote-target" "bucket=${src}&arn=${arn:-}" >/dev/null 2>&1; rm_bucket_force main "${src}"; rm_bucket_force site2 "${plain}"; rm_bucket_force site2 "${locked}"' EXIT
+  aws_run s3api create-bucket --bucket "${src}" --object-lock-enabled-for-bucket
+  assert_aws_ok "create Object Lock source" || return 1
+  new_versioned_bucket site2 "${plain}" || return 1
+  aws_run_site2 s3api create-bucket --bucket "${locked}" --object-lock-enabled-for-bucket
+  assert_aws_ok "create Object Lock target" || return 1
+  body="$(jq -nc --arg ep "${SITE2_HOSTPORT}" --arg ak "${ACCESS_KEY}" --arg sk "${SECRET_KEY}" --arg tb "${plain}" \
+    '{endpoint:$ep, credentials:{accessKey:$ak, secretKey:$sk}, targetbucket:$tb, secure:false, skipTlsVerify:false, type:"replication"}')"
+  body="$(node1_admin_api PUT "/rustfs/admin/v3/set-remote-target" "bucket=${src}" "${body}")"
+  [ "$(signed_code)" = "400" ] && [[ "${body}" == *ReplicationDestinationMissingLockError* ]] \
+    || { echo "target without Object Lock: expected 400 ReplicationDestinationMissingLockError, got HTTP $(signed_code): ${body}"; return 1; }
+  arn="$(register_replication_target "${src}" "${locked}")" || return 1
+  list="$(node1_admin_api GET "/rustfs/admin/v3/list-remote-targets" "bucket=${src}")"
+  [ "$(signed_code)" = "200" ] || { echo "list-remote-targets HTTP $(signed_code): ${list}"; return 1; }
+  jq -e --arg arn "${arn}" --arg locked "${locked}" '[.[] | {arn, targetbucket}] == [{arn: $arn, targetbucket: $locked}]' <<<"${list}" >/dev/null \
+    || { echo "unexpected targets after the refusal: ${list}"; return 1; }
+)
+
+# REP-121: the target account policy RustFS documents for replication (MinIO's
+# minimal replication policy plus s3:DeleteObjectVersion) uses MinIO's
+# s3:GetEncryptionConfiguration spelling. It must be accepted, and objects and
+# version deletes must replicate under it.
+test_rep121() (
+  local user secret policy binding document src dst arn body first second
+  user="rep121$(openssl rand -hex 6)" || return 1
+  secret="$(openssl rand -hex 20)" || return 1
+  policy="${user}-policy"
+  src="rep121-src-$$" dst="rep121-dst-$$"
+  binding="$(jq -nc --arg p "${policy}" --arg u "${user}" '{policies:[$p], user:$u}')" || return 1
+  trap 'rm_bucket_force main "${src}"; rm_bucket_force site2 "${dst}";
+    site2_admin_api POST "/rustfs/admin/v3/idp/builtin/policy/detach" "" "${binding}" >/dev/null 2>&1;
+    site2_admin_api DELETE "/rustfs/admin/v3/remove-user" "accessKey=${user}" >/dev/null 2>&1;
+    site2_admin_api DELETE "/rustfs/admin/v3/remove-canned-policy" "name=${policy}" >/dev/null 2>&1' EXIT
+  document='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetReplicationConfiguration","s3:ListBucket","s3:ListBucketMultipartUploads","s3:GetBucketLocation","s3:GetBucketVersioning","s3:GetBucketObjectLockConfiguration","s3:GetEncryptionConfiguration"],"Resource":["arn:aws:s3:::*"]},{"Effect":"Allow","Action":["s3:GetReplicationConfiguration","s3:ReplicateTags","s3:AbortMultipartUpload","s3:GetObject","s3:GetObjectVersion","s3:GetObjectVersionTagging","s3:PutObject","s3:PutObjectRetention","s3:PutBucketObjectLockConfiguration","s3:PutObjectLegalHold","s3:DeleteObject","s3:DeleteObjectVersion","s3:ReplicateObject","s3:ReplicateDelete"],"Resource":["arn:aws:s3:::*"]}]}'
+  body="$(site2_admin_api PUT "/rustfs/admin/v3/add-canned-policy" "name=${policy}" "${document}")"
+  [ "$(signed_code)" = "200" ] || { echo "documented target policy refused, HTTP $(signed_code): ${body}"; return 1; }
+  body="$(site2_admin_api PUT "/rustfs/admin/v3/add-user" "accessKey=${user}" "{\"secretKey\":\"${secret}\",\"status\":\"enabled\"}")"
+  [ "$(signed_code)" = "200" ] || { echo "add-user HTTP $(signed_code): ${body}"; return 1; }
+  body="$(site2_admin_api POST "/rustfs/admin/v3/idp/builtin/policy/attach" "" "${binding}")"
+  [ "$(signed_code)" = "200" ] || { echo "policy attach HTTP $(signed_code): ${body}"; return 1; }
+
+  new_versioned_bucket main "${src}" || return 1
+  new_versioned_bucket site2 "${dst}" || return 1
+  arn="$(register_replication_target "${src}" "${dst}" "${user}" "${secret}")" || return 1
+  body="$(put_replication_xml "${src}" "$(replication_config_xml "${arn}" '<Filter><Prefix></Prefix></Filter>' Enabled Enabled)")"
+  [ "$(signed_code)" = "200" ] || { echo "put-bucket-replication HTTP $(signed_code): ${body}"; return 1; }
+
+  make_test_file "${TEST_TMP}/rep121" 4096
+  aws_run s3api put-object --bucket "${src}" --key data.bin --body "${TEST_TMP}/rep121"
+  assert_aws_ok "put first version" || return 1
+  first="$(jq -er '.VersionId | strings | select(length > 0)' <<<"${AWS_OUT}")" || return 1
+  aws_run s3api put-object --bucket "${src}" --key data.bin --body "${TEST_TMP}/rep121"
+  assert_aws_ok "put second version" || return 1
+  second="$(jq -er '.VersionId | strings | select(length > 0)' <<<"${AWS_OUT}")" || return 1
+  aws_wait_ep "${SITE2_ENDPOINT}" "second version on the target" \
+    s3api head-object --bucket "${dst}" --key data.bin --version-id "${second}" || return 1
+  aws_wait_ep "${SITE2_ENDPOINT}" "first version on the target" \
+    s3api head-object --bucket "${dst}" --key data.bin --version-id "${first}" || return 1
+
+  aws_run s3api delete-object --bucket "${src}" --key data.bin --version-id "${first}"
+  assert_aws_ok "delete the first version on the source" || return 1
+  aws_wait_ep "${SITE2_ENDPOINT}" "first version deleted on the target" --expect-true \
+    s3api list-object-versions --bucket "${dst}" --prefix data.bin \
+    --query "Versions[?VersionId=='${first}'] | length(@) == \`0\`" --output text || return 1
+  aws_run_site2 s3api head-object --bucket "${dst}" --key data.bin --version-id "${second}"
+  assert_aws_ok "second version kept on the target" || return 1
+)
+
+# REP-122: madmin-go sends a body-less admin POST as a chunked transfer that
+# holds only the terminal chunk, with no Content-Length and a signature over
+# the empty payload; on the MinIO-compatible path the replication diff carries
+# its options in the query string and no body (`mc replicate backlog --full`).
+# Each shape must reach the diff handler and return its JSON stream.
+test_rep122() (
+  local src="rep122-src-$$" dst="rep122-dst-$$" arn body path framing
+  trap 'node1_admin_api DELETE "/rustfs/admin/v3/remove-remote-target" "bucket=${src}&arn=${arn:-}" >/dev/null 2>&1; rm_bucket_force main "${src}"; rm_bucket_force site2 "${dst}"' EXIT
+  new_versioned_bucket main "${src}" || return 1
+  new_versioned_bucket site2 "${dst}" || return 1
+  arn="$(register_replication_target "${src}" "${dst}")" || return 1
+  put_replication_rule "${src}" "${arn}" || return 1
+  # Remove the destination so the seeded version can never complete: it stays
+  # PENDING or turns FAILED, and the diff must list it. An empty 200 body would
+  # otherwise pass without proving the handler ran.
+  rm_bucket_force site2 "${dst}"
+  printf 'rep122\n' > "${TEST_TMP}/rep122-v"
+  aws_run_node1 s3api put-object --bucket "${src}" --key pending.bin --body "${TEST_TMP}/rep122-v"
+  assert_aws_ok "put unreplicable object" || return 1
+  for path in /rustfs/admin/v3/replication/diff /minio/admin/v3/replication/diff; do
+    for framing in chunked length; do
+      body="$(signed_empty_request "$(node1_endpoint)" POST "${path}" "bucket=${src}" "${framing}")"
+      [ "$(signed_code)" = "200" ] && jq -se 'length > 0 and all(type == "object")
+          and any(.object == "pending.bin" and (.rStatus == "PENDING" or .rStatus == "FAILED"))' \
+          <<<"${body}" >/dev/null 2>&1 \
+        || { echo "body-less diff POST ${path} (${framing}): HTTP $(signed_code): ${body}"; return 1; }
+    done
+  done
+)
+
+# REP-123: a source that delivers a retention extension or a legal-hold
+# release as a metadata-only self-copy of the version (the MinIO transport)
+# must update a locked replica. The copy is played against the target with the
+# headers that source sends; without the replication request marker the same
+# copy stays an ordinary, refused overwrite of a retained version.
+test_rep123() (
+  local src="rep123-src-$$" dst="rep123-dst-$$" arn until extended stamp retained held etag body
+  local copy_headers=()
+  trap 'rm_locked_bucket_force main "${src}"; rm_locked_bucket_force site2 "${dst}"' EXIT
+  aws_run s3api create-bucket --bucket "${src}" --object-lock-enabled-for-bucket
+  assert_aws_ok "create Object Lock source" || return 1
+  aws_run_site2 s3api create-bucket --bucket "${dst}" --object-lock-enabled-for-bucket
+  assert_aws_ok "create Object Lock target" || return 1
+  arn="$(register_replication_target "${src}" "${dst}")" || return 1
+  put_replication_rule "${src}" "${arn}" || return 1
+
+  until="$(utc_after 86400)"
+  extended="$(utc_after 172800)"
+  make_test_file "${TEST_TMP}/rep123" 1024
+  aws_run s3api put-object --bucket "${src}" --key retained.bin --body "${TEST_TMP}/rep123" \
+    --object-lock-mode GOVERNANCE --object-lock-retain-until-date "${until}"
+  assert_aws_ok "put a GOVERNANCE version" || return 1
+  retained="$(jq -er '.VersionId | strings | select(length > 0)' <<<"${AWS_OUT}")" || return 1
+  aws_run s3api put-object --bucket "${src}" --key held.bin --body "${TEST_TMP}/rep123" \
+    --object-lock-legal-hold-status ON
+  assert_aws_ok "put a legal-hold version" || return 1
+  held="$(jq -er '.VersionId | strings | select(length > 0)' <<<"${AWS_OUT}")" || return 1
+  aws_wait_ep "${SITE2_ENDPOINT}" "retained replica" \
+    s3api head-object --bucket "${dst}" --key retained.bin --version-id "${retained}" || return 1
+  aws_wait_ep "${SITE2_ENDPOINT}" "held replica" \
+    s3api head-object --bucket "${dst}" --key held.bin --version-id "${held}" || return 1
+  aws_run_site2 s3api head-object --bucket "${dst}" --key retained.bin --version-id "${retained}"
+  assert_aws_ok "head retained replica" || return 1
+  etag="$(jq -r '.ETag' <<<"${AWS_OUT}")"
+
+  # A source-side change authored after the replica was written.
+  stamp="$(utc_after 60)"
+  copy_headers=(
+    "x-amz-tagging-directive:REPLACE"
+    "x-amz-bucket-replication-status:REPLICA"
+    "x-minio-source-mtime:${stamp}"
+    "content-type:application/octet-stream"
+  )
+  body="$(signed_empty_request "${SITE2_ENDPOINT}" PUT "/${dst}/retained.bin" "versionId=${retained}" length \
+    "x-amz-copy-source:${dst}/retained.bin?versionId=${retained}" "${copy_headers[@]}" \
+    "x-amz-object-lock-mode:GOVERNANCE" "x-amz-object-lock-retain-until-date:${extended}" \
+    "x-minio-source-replication-retention-timestamp:${stamp}")"
+  [ "$(signed_code)" = "403" ] \
+    || { echo "unmarked copy onto a retained replica: expected 403, got HTTP $(signed_code): ${body}"; return 1; }
+
+  body="$(signed_empty_request "${SITE2_ENDPOINT}" PUT "/${dst}/retained.bin" "versionId=${retained}" length \
+    "x-amz-copy-source:${dst}/retained.bin?versionId=${retained}" "${copy_headers[@]}" \
+    "x-minio-source-replication-request:true" \
+    "x-amz-object-lock-mode:GOVERNANCE" "x-amz-object-lock-retain-until-date:${extended}" \
+    "x-minio-source-replication-retention-timestamp:${stamp}")"
+  [ "$(signed_code)" = "200" ] \
+    || { echo "retention extension copy: expected 200, got HTTP $(signed_code): ${body}"; return 1; }
+  aws_run_site2 s3api head-object --bucket "${dst}" --key retained.bin --version-id "${retained}"
+  assert_aws_ok "head retained replica after the extension" || return 1
+  jq -e --arg until "${extended%Z}" --arg etag "${etag}" \
+    '.ObjectLockMode == "GOVERNANCE" and (.ObjectLockRetainUntilDate | startswith($until)) and .ETag == $etag' <<<"${AWS_OUT}" >/dev/null \
+    || { echo "retention not extended in place (want ${extended}): ${AWS_OUT}"; return 1; }
+
+  body="$(signed_empty_request "${SITE2_ENDPOINT}" PUT "/${dst}/held.bin" "versionId=${held}" length \
+    "x-amz-copy-source:${dst}/held.bin?versionId=${held}" "${copy_headers[@]}" \
+    "x-minio-source-replication-request:true" \
+    "x-amz-object-lock-legal-hold:OFF" "x-minio-source-replication-legalhold-timestamp:${stamp}")"
+  [ "$(signed_code)" = "200" ] \
+    || { echo "legal-hold release copy: expected 200, got HTTP $(signed_code): ${body}"; return 1; }
+  aws_run_site2 s3api get-object-legal-hold --bucket "${dst}" --key held.bin --version-id "${held}"
+  assert_aws_ok "read the replica legal hold" || return 1
+  jq -e '.LegalHold.Status == "OFF"' <<<"${AWS_OUT}" >/dev/null \
+    || { echo "legal hold not released on the replica: ${AWS_OUT}"; return 1; }
+)
+
 
 # ==================== Site replication test cases ====================
 
@@ -1454,6 +1968,7 @@ run_all_site_tests() {
   run_test SITE-103 "ObjectConvergenceBothDirections"  test_site103
   run_test SITE-104 "BucketPolicyConvergence"          test_site104
   run_test SITE-105 "SiteStatusAndResync"              test_site105
+  run_test SITE-110 "ObjectLockBucketReplicatorRead"   test_site110
   run_test SITE-106 "SiteReplicationRemove"            test_site106
 }
 
@@ -1519,6 +2034,58 @@ test_site102() {
   admin_wait_user admin_api "user visible on site1" siteuser102 || return 1
 }
 
+# rustfs/rustfs#10932 and #10948. Start with an ordinary target on the second
+# node of site1, then move it to the registered site2 endpoint. Check ownership
+# against the stored target even when the credentials update installs a peer ID
+# before the TLS option is processed. The HTTP fixture requires insecureTLS=false.
+check_combined_target_update() (
+  local dst="$1" src ordinary peer_id body arn response query list
+  src="site103-update-$(openssl rand -hex 6)" || return 1
+  ordinary="$(endpoint_host_prefix)2:9000"
+  response="$(node1_admin_api GET /rustfs/admin/v3/site-replication/info)" || return 1
+  [ "$(signed_code)" = 200 ] || return 1
+  peer_id="$(jq -er --arg ep "${SITE2_ENDPOINT}" '.sites[] | select(.endpoint == $ep)
+      | .deploymentID | strings | select(length > 0)' <<<"${response}")" || return 1
+  trap 'rm_bucket_force main "${src}"' EXIT
+  new_versioned_bucket main "${src}" || return 1
+  body="$(printf '%s' "${SECRET_KEY}" | jq -Rsc --arg ak "${ACCESS_KEY}" --arg ep "${ordinary}" --arg dst "${dst}" \
+      '{type:"replication",endpoint:$ep,targetbucket:$dst,secure:false,insecureTLS:false,
+        credentials:{accessKey:$ak,secretKey:.}}')" || return 1
+  response="$(node1_admin_api PUT /rustfs/admin/v3/set-remote-target "bucket=${src}" "${body}")" || return 1
+  [ "$(signed_code)" = 200 ] || { echo "ordinary target setup failed, HTTP $(signed_code)"; return 1; }
+  arn="$(jq -er 'strings | select(startswith("arn:"))' <<<"${response}")" || return 1
+  query="bucket=${src}&update=true&creds=true&tls=true"
+  body="$(jq -c --arg arn "${arn}" '.arn = $arn' <<<"${body}")" || return 1
+  local replacement
+  replacement="$(jq -c --arg ep "${SITE2_HOSTPORT}" '.endpoint = $ep' <<<"${body}")" || return 1
+  response="$(node1_admin_api PUT /rustfs/admin/v3/set-remote-target "${query}" "${replacement}")" || return 1
+  if [ "$(signed_code)" != 200 ] || ! jq -e --arg arn "${arn}" '. == $arn' <<<"${response}" >/dev/null; then
+    echo "combined credentials and TLS update failed, HTTP $(signed_code)"
+    return 1
+  fi
+
+  # Read back both the successful update and the subsequent rejected reversal.
+  local stage
+  for stage in updated rejected; do
+    if [ "${stage}" = rejected ]; then
+      response="$(node1_admin_api PUT /rustfs/admin/v3/set-remote-target "${query}" "${body}")" || return 1
+      if [[ "$(signed_code)" != 400 || "${response}" != *InvalidRequest* || "${response}" != *site-replication* ]]; then
+        echo "expected a site peer connection refusal, HTTP $(signed_code)"
+        return 1
+      fi
+    fi
+    list="$(node1_admin_api GET /rustfs/admin/v3/list-remote-targets "bucket=${src}")" || return 1
+    if [ "$(signed_code)" != 200 ] || ! jq -e --arg arn "${arn}" --arg ep "${SITE2_HOSTPORT}" \
+        --arg dst "${dst}" --arg id "${peer_id}" --arg ak "${ACCESS_KEY}" '[.[] | select(.arn == $arn)] | length == 1
+          and .[0].endpoint == $ep and .[0].targetbucket == $dst and .[0].deploymentID == $id
+          and .[0].credentials.accessKey == $ak and (.[0].credentials.secretKey // "") == ""
+          and .[0].secure == false and .[0].skipTlsVerify == false' <<<"${list}" >/dev/null; then
+      echo "peer binding changed or missing after ${stage} request"
+      return 1
+    fi
+  done
+)
+
 test_site103() {
   aws_run s3api create-bucket --bucket site103-b1
   assert_aws_ok "create-bucket site103-b1" || return 1
@@ -1534,6 +2101,7 @@ test_site103() {
   aws_wait_ep "${API_ENDPOINT}" "object from site2 on site1" \
     s3api head-object --bucket site103-b1 --key from2.bin \
     || { rm_bucket_force main site103-b1; return 1; }
+  check_combined_target_update site103-b1 || { rm_bucket_force main site103-b1; return 1; }
   rm_bucket_force main site103-b1
 }
 
@@ -1621,6 +2189,48 @@ test_site105() {
     && wait_for_delete_marker "${SITE2_ENDPOINT}" "delete marker after resync" site105-b1 gone.txt \
     || { rm_bucket_force main site105-b1; return 1; }
   rm_bucket_force main site105-b1
+}
+
+# SITE-110: an Object Lock bucket created on one site reaches the peer with the
+# same lock configuration, and the site-replicator account on every site may
+# read a bucket's Object Lock configuration. A MinIO peer reads it with that
+# account before it saves the bucket's replication rule and treats a refusal
+# as a bucket without Object Lock, so nothing in the bucket would replicate.
+site_replicator_reads_object_lock() {
+  local api_fn="$1" site="$2" body
+  body="$("${api_fn}" GET "/rustfs/admin/v3/info-service-account" "accessKey=site-replicator-0")"
+  [ "$(signed_code)" = "200" ] || { echo "${site}: info-service-account HTTP $(signed_code): ${body}"; return 1; }
+  jq -e '
+    (.policy | if type == "string" then fromjson else . end) as $policy
+    | [$policy.Statement[]
+        | select(.Effect == "Allow")
+        | (.Action | if type == "string" then [.] else . end)[]
+        | select(. == "s3:GetBucketObjectLockConfiguration" or . == "s3:*")]
+    | length > 0' <<<"${body}" >/dev/null 2>&1 \
+    || { echo "${site}: site-replicator-0 may not read Object Lock configuration: ${body}"; return 1; }
+}
+
+test_site110() {
+  local b="site110-lock-$$" src_cfg dst_cfg
+  aws_run s3api create-bucket --bucket "${b}" --object-lock-enabled-for-bucket
+  assert_aws_ok "create Object Lock bucket on site1" || return 1
+  aws_run s3api put-object-lock-configuration --bucket "${b}" \
+    --object-lock-configuration '{"ObjectLockEnabled":"Enabled","Rule":{"DefaultRetention":{"Mode":"GOVERNANCE","Days":1}}}'
+  assert_aws_ok "set default retention" || { rm_bucket_force main "${b}"; return 1; }
+  aws_wait_ep "${SITE2_ENDPOINT}" "Object Lock configuration on site2" --expect-true \
+    s3api get-object-lock-configuration --bucket "${b}" \
+    --query 'ObjectLockConfiguration.Rule.DefaultRetention.Days == `1`' --output text \
+    || { rm_bucket_force main "${b}"; return 1; }
+  aws_run s3api get-object-lock-configuration --bucket "${b}"
+  src_cfg="$(jq -cS '.ObjectLockConfiguration' <<<"${AWS_OUT}" 2>/dev/null)"
+  aws_run_site2 s3api get-object-lock-configuration --bucket "${b}"
+  dst_cfg="$(jq -cS '.ObjectLockConfiguration' <<<"${AWS_OUT}" 2>/dev/null)"
+  [ -n "${src_cfg}" ] && [ "${src_cfg}" = "${dst_cfg}" ] \
+    || { echo "Object Lock configuration differs: site1 ${src_cfg}, site2 ${dst_cfg}"; rm_bucket_force main "${b}"; return 1; }
+  site_replicator_reads_object_lock admin_api site1 \
+    && site_replicator_reads_object_lock site2_admin_api site2 \
+    || { rm_bucket_force main "${b}"; return 1; }
+  rm_bucket_force main "${b}"
 }
 
 test_site106() {

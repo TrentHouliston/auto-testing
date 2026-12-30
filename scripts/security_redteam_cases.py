@@ -2082,15 +2082,142 @@ def case_sec_red_105(cfg: SuiteConfig) -> tuple[str, dict[str, Any]]:
             f"mismatched content-sha256 PUT persisted object (HEAD returned HTTP {verify_head.status})",
         )
 
+        # SigV4 PostObject policy-lifetime vs future-skew boundary (#10856):
+        # Unlike header-signed requests (bounded +/-15m), a POST policy signs its own
+        # expiration, so an aged form (-16m) with an unexpired policy (+1h) must succeed,
+        # while a future-dated form (+16m) stays 403 RequestTimeTooSkewed and an expired
+        # form (-20m signed, -5m expired) is rejected with 403 and stores nothing.
+        def _send_signed_post_form(
+            obj_key: str,
+            payload: bytes,
+            *,
+            signed_at: datetime,
+            expires_at: datetime,
+        ) -> HttpResponse:
+            amz_ts = signed_at.strftime("%Y%m%dT%H%M%SZ")
+            day = amz_ts[:8]
+            cred = f"{cfg.access_key}/{day}/{cfg.region}/s3/aws4_request"
+            policy_doc = {
+                "expiration": expires_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "conditions": [
+                    {"bucket": bucket},
+                    {"key": obj_key},
+                    {"x-amz-algorithm": "AWS4-HMAC-SHA256"},
+                    {"x-amz-credential": cred},
+                    {"x-amz-date": amz_ts},
+                ],
+            }
+            policy_b64 = base64.b64encode(
+                json.dumps(policy_doc, separators=(",", ":")).encode("utf-8")
+            ).decode("ascii")
+            k = ("AWS4" + cfg.secret_key).encode("utf-8")
+            for part in (day, cfg.region, "s3", "aws4_request"):
+                k = hmac.new(k, part.encode("utf-8"), hashlib.sha256).digest()
+            sig = hmac.new(k, policy_b64.encode("ascii"), hashlib.sha256).hexdigest()
+            boundary = "----RustfsRedteamPost10856"
+            fields = (
+                ("key", obj_key),
+                ("policy", policy_b64),
+                ("x-amz-algorithm", "AWS4-HMAC-SHA256"),
+                ("x-amz-credential", cred),
+                ("x-amz-date", amz_ts),
+                ("x-amz-signature", sig),
+            )
+            parts = [
+                f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{val}\r\n'
+                for name, val in fields
+            ]
+            file_part = (
+                f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="payload.bin"\r\n'
+                "Content-Type: application/octet-stream\r\n\r\n"
+            )
+            form_body = ("".join(parts) + file_part).encode("utf-8") + payload + f"\r\n--{boundary}--\r\n".encode("utf-8")
+            return send_s3_request(
+                cfg.endpoint,
+                "POST",
+                f"/{bucket}",
+                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                body=form_body,
+                ssl_context=ctx,
+            )
+
+        aged_post_key = "post-aged-ok.txt"
+        aged_post_payload = b"aged-presigned-post-payload-10856"
+        aged_post_resp = _send_signed_post_form(
+            aged_post_key,
+            aged_post_payload,
+            signed_at=now - timedelta(minutes=16),
+            expires_at=now + timedelta(hours=1),
+        )
+        _require(
+            aged_post_resp.status in (200, 201, 204),
+            f"aged unexpired SigV4 POST form (-16m, +1h policy) expected 204/201/200, got HTTP {aged_post_resp.status} ({extract_s3_error_code(aged_post_resp.body)!r})",
+        )
+        aged_get_resp = send_s3_request(
+            cfg.endpoint,
+            "GET",
+            f"/{bucket}/{aged_post_key}",
+            access_key=cfg.access_key,
+            secret_key=cfg.secret_key,
+            region=cfg.region,
+            ssl_context=ctx,
+        )
+        _require(
+            aged_get_resp.status == 200 and aged_get_resp.body == aged_post_payload,
+            f"aged SigV4 POST object readback failed: HTTP {aged_get_resp.status}",
+        )
+
+        future_post_key = "post-future-skew.txt"
+        future_post_resp = _send_signed_post_form(
+            future_post_key,
+            b"future-post-payload",
+            signed_at=now + timedelta(minutes=16),
+            expires_at=now + timedelta(hours=2),
+        )
+        future_post_code = extract_s3_error_code(future_post_resp.body)
+        _require(
+            future_post_resp.status == 403 and future_post_code == "RequestTimeTooSkewed",
+            f"future-dated SigV4 POST form (+16m) expected 403 RequestTimeTooSkewed, got HTTP {future_post_resp.status} ({future_post_code!r})",
+        )
+
+        expired_post_key = "post-aged-expired.txt"
+        expired_post_resp = _send_signed_post_form(
+            expired_post_key,
+            b"expired-post-payload",
+            signed_at=now - timedelta(minutes=20),
+            expires_at=now - timedelta(minutes=5),
+        )
+        _require(
+            expired_post_resp.status == 403,
+            f"expired SigV4 POST form (-20m signed, -5m expired) expected HTTP 403, got HTTP {expired_post_resp.status}",
+        )
+        for absent_key in (future_post_key, expired_post_key):
+            absent_head = send_s3_request(
+                cfg.endpoint,
+                "HEAD",
+                f"/{bucket}/{absent_key}",
+                access_key=cfg.access_key,
+                secret_key=cfg.secret_key,
+                region=cfg.region,
+                ssl_context=ctx,
+            )
+            _require(
+                absent_head.status == 404,
+                f"rejected SigV4 POST persisted object {absent_key} (HEAD HTTP {absent_head.status})",
+            )
+
         check_health_ready(cfg.endpoint, ssl_context=ctx)
         return (
-            "SigV4 +/-16m skew, tampered signature/header, and content-sha256 mismatch strictly rejected",
+            "SigV4 +/-16m header skew, PostObject policy-lifetime vs +16m future skew, tampered signature/header, and content-sha256 mismatch strictly verified",
             {
                 "skew_status": 403,
                 "tampered_sig_status": tampered_sig_resp.status,
                 "tampered_header_status": tampered_hdr_resp.status,
                 "bad_sha256_put_status": bad_put_resp.status,
                 "post_put_head_status": verify_head.status,
+                "aged_post_status": aged_post_resp.status,
+                "future_post_status": future_post_resp.status,
+                "expired_post_status": expired_post_resp.status,
             },
         )
     finally:

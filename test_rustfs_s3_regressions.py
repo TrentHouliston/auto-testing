@@ -131,7 +131,10 @@ aws_run() {
       fi
       ;;
     put-object)
-      if [ "$CASE" = 1407 ]; then
+      if [ "$CASE" = 401 ] && [[ "$key" = dir/* ]]; then
+        AWS_OUT="$(jq -nc --arg key "$key" '{ETag: $key}')"
+        [ "$SCENARIO" != missing-put-etag ] || AWS_OUT='{}'
+      elif [ "$CASE" = 1407 ]; then
         VERSION_PRESENT=1
         AWS_OUT='{"VersionId":"v1"}'
         [ "$SCENARIO" != missing-version ] || AWS_OUT='{}'
@@ -212,14 +215,17 @@ aws_run() {
         AWS_OUT='{"Contents":[{"Key":"source"}]}'
         [ "$SCENARIO" != leaked-object ] || AWS_OUT='{"Contents":[{"Key":"source"},{"Key":"xl.meta"}]}'
       else
-        AWS_OUT='{"Contents":[{"Key":"nested/xl.meta.txt"},{"Key":"obj-a"},{"Key":"obj-b"},{"Key":"obj-c"},{"Key":"obj-d"},{"Key":"obj-e"},{"Key":"xl.meta.txt"}]}'
+        AWS_OUT='{"Contents":[{"Key":"dir/a/one","ETag":"dir/a/one"},{"Key":"dir/b","ETag":"dir/b"},{"Key":"dir/c/two","ETag":"dir/c/two"},{"Key":"nested/xl.meta.txt"},{"Key":"obj-a"},{"Key":"obj-b"},{"Key":"obj-c"},{"Key":"obj-d"},{"Key":"obj-e"},{"Key":"xl.meta.txt"}]}'
         case "$SCENARIO:$method" in
           missing-v1:list-objects|missing-v2:list-objects-v2)
-            AWS_OUT='{"Contents":[{"Key":"obj-a"},{"Key":"obj-b"},{"Key":"obj-c"},{"Key":"obj-d"},{"Key":"obj-e"}]}' ;;
+            AWS_OUT="$(jq 'del(.Contents[3])' <<< "$AWS_OUT")" ;;
+          dropped-subtree:*) AWS_OUT="$(jq '.Contents[2] = {Key:"dir/c",ETag:"dir/b"}' <<< "$AWS_OUT")" ;;
+          shifted-etag-v1:list-objects|shifted-etag-v2:list-objects-v2)
+            AWS_OUT="$(jq '.Contents[2].ETag = .Contents[1].ETag' <<< "$AWS_OUT")" ;;
           malformed-list:*) AWS_OUT='not JSON' ;;
           list-failure:*) AWS_CODE=255; AWS_OUT='LIST failed' ;;
-          misordered:*) AWS_OUT='{"Contents":[{"Key":"xl.meta.txt"},{"Key":"obj-a"},{"Key":"obj-b"},{"Key":"obj-c"},{"Key":"obj-d"},{"Key":"obj-e"},{"Key":"nested/xl.meta.txt"}]}' ;;
-          leaked-sidecar:*) AWS_OUT='{"Contents":[{"Key":"nested/xl.meta.txt"},{"Key":"obj-a"},{"Key":"obj-b"},{"Key":"obj-c"},{"Key":"obj-d"},{"Key":"obj-e"},{"Key":"xl.meta"},{"Key":"xl.meta.txt"}]}' ;;
+          misordered:*) AWS_OUT="$(jq '.Contents[3:5] |= reverse' <<< "$AWS_OUT")" ;;
+          leaked-sidecar:*) AWS_OUT="$(jq '.Contents[-1:-1] = [{Key:"xl.meta"}]' <<< "$AWS_OUT")" ;;
         esac
       fi
       ;;
@@ -388,6 +394,7 @@ exit "$result"
 
     def test_listing_keeps_ordinary_keys_and_rejects_missing_or_extra_entries(self):
         for scenario in ("missing-v1", "missing-v2", "malformed-list", "list-failure",
+                         "missing-put-etag", "dropped-subtree", "shifted-etag-v1", "shifted-etag-v2",
                          "put-failure", "get-failure", "corrupt-body", "misordered", "leaked-sidecar"):
             with self.subTest(scenario=scenario):
                 self.assert_case(401, scenario, False)
@@ -621,7 +628,7 @@ test_s3c1001
 ''')
         self.assertEqual(s3c1001_ok.returncode, 0, s3c1001_ok.stdout + s3c1001_ok.stderr)
 
-        # S3C-1004: fails if valid SigV4 POST returns 403; passes on 204 + tampered 403
+        # S3C-1004: fails if valid SigV4 POST returns 403; verifies aged unexpired (#10856), expired, future-skewed, and tampered forms
         s3c1004_fail_403 = run_bash('''
 make_test_file() { printf 'hello' > "$1"; }
 aws_run() { AWS_CODE=0; AWS_OUT='{}'; }
@@ -629,6 +636,71 @@ curl() { printf '403'; }
 test_s3c1004
 ''')
         self.assertNotEqual(s3c1004_fail_403.returncode, 0)
+
+        s3c1004_harness = '''
+make_test_file() { printf 'hello' > "$1"; }
+md5_of_file() { printf 'abc123'; }
+aws_run() {
+  AWS_CODE=0; AWS_OUT='{}'
+  if [ "$2" = head-object ] && [[ "$*" == *"post/expired"* ]]; then
+    AWS_CODE=254; AWS_OUT='404 Not Found'
+  elif [ "$2" = get-object ]; then
+    cp "${TEST_TMP}/s3c-v" "${@: -1}"
+  fi
+}
+curl() {
+  local out="" key=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -o) out="$2"; shift 2 ;;
+      -F)
+        case "$2" in
+          key=*) key="${2#key=}" ;;
+        esac
+        shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  case "${key}" in
+    post/aged)
+      if [ "${DEFECT:-}" = "aged_skew" ]; then
+        printf '<Error><Code>RequestTimeTooSkewed</Code></Error>' > "${out}"
+        printf '403'
+      else
+        : > "${out}"
+        printf '204'
+      fi ;;
+    post/expired)
+      printf '<Error><Code>InvalidAccessKeyId</Code></Error>' > "${out}"
+      printf '403' ;;
+    post/future)
+      if [ "${DEFECT:-}" = "future_accept" ]; then
+        : > "${out}"
+        printf '204'
+      else
+        printf '<Error><Code>RequestTimeTooSkewed</Code></Error>' > "${out}"
+        printf '403'
+      fi ;;
+    post/f)
+      if [ "${out}" = "${TEST_TMP}/post-bad.out" ]; then
+        printf '<Error><Code>SignatureDoesNotMatch</Code></Error>' > "${out}"
+        printf '403'
+      else
+        : > "${out}"
+        printf '204'
+      fi ;;
+    *) printf '500' ;;
+  esac
+}
+test_s3c1004 2>&1
+'''
+        s3c1004_ok = run_bash(s3c1004_harness)
+        self.assertEqual(s3c1004_ok.returncode, 0, s3c1004_ok.stdout + s3c1004_ok.stderr)
+        s3c1004_aged_bug = run_bash("DEFECT=aged_skew\n" + s3c1004_harness)
+        self.assertNotEqual(s3c1004_aged_bug.returncode, 0)
+        self.assertIn("aged unexpired SigV4 POST policy upload", s3c1004_aged_bug.stdout)
+        s3c1004_future_bug = run_bash("DEFECT=future_accept\n" + s3c1004_harness)
+        self.assertNotEqual(s3c1004_future_bug.returncode, 0)
 
         # S3C-1104: requires --checksum-mode ENABLED across PUT/HEAD/GET + corrupted checksum returns 400
         checksum_case = '''

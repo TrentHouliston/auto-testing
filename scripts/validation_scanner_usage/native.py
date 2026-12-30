@@ -8,13 +8,14 @@ from pathlib import Path
 import re
 import time
 
-from .client import ProbeError, run_command, sha256
+from .client import ProbeError, integer, run_command, sha256
 from .contracts import assertion_id
 
 
 NATIVE_ASSERTION_TESTS = {
     "USAGE-11-A03": "data_usage::tests::persisted_bucket_usage_rejects_stale_bucket_incarnation",
     "USAGE-11-A04": "prefix_usage::tests::bucket_prefix_usage_reads_live_disk_incarnation_and_fails_closed",
+    "USAGE-11-A05": "data_usage::tests::companion_projection::post_baseline_observation_only_companion_retains_certified_buckets_and_full_source_observations",
 }
 
 NATIVE_TEST_BINDINGS = {
@@ -61,8 +62,44 @@ def validate_native_binding(case, name: str, assertions=()) -> None:
         )
 
 
+def quota_isolation(identifier, evidence):
+    """Verify the ECStore companion_projection and native_compatibility fixtures (INV-06)."""
+    if identifier == "USAGE-08-A02":
+        return (evidence.get("partial") is True and integer(evidence.get("companion_buckets"))
+                and evidence["companion_buckets"] > 0
+                and all(integer(evidence.get(key)) and evidence[key] == 0
+                        for key in ("primary_buckets", "legacy_bucket_sizes", "quota_baseline_buckets")))
+    if identifier == "USAGE-18-A03":
+        samples = evidence.get("admin_and_quota_byte_samples")
+        return (isinstance(samples, list) and len(samples) >= 2
+                and all(pair == [250, 100] and all(integer(n) for n in pair) for pair in samples)
+                and integer(evidence.get("rejected_projected_writes"))
+                and evidence["rejected_projected_writes"] == len(samples)
+                and integer(evidence.get("quota_memory_entries")) and evidence["quota_memory_entries"] == 0
+                and evidence.get("persisted_canonical_unchanged") is True)
+    # The legacy fallback and both durable quota protocols must each cover
+    # a low and high estimate and the absence of a primary measurement.
+    fixtures = evidence.get("validated_companion_fixtures")
+    if not (isinstance(fixtures, list) and all(
+            isinstance(row, dict) and integer(row.get("protocol"))
+            and type(row.get("primary_baseline")) is bool and integer(row.get("companion_size"))
+            for row in fixtures)):
+        return False
+    seen = {(row["protocol"], row["primary_baseline"], row["companion_size"]) for row in fixtures}
+    required = {(protocol, primary, size) for protocol in (0, 1, 2)
+                for primary, size in ((True, 0), (True, 1_000_000), (False, 1_000_000))}
+    return (required <= seen and integer(evidence.get("legacy_primary_bytes"))
+            and evidence["legacy_primary_bytes"] == 1000 and integer(evidence.get("durable_limit_bytes"))
+            and evidence["durable_limit_bytes"] == 4096
+            and evidence.get("companion_only_legacy_admission") == "UsageUnavailable")
+
+
 def evaluate_native_assertion(case, identifier: str, evidence: dict) -> None:
     """Evaluate case-specific oracle invariants on structured native assertion evidence."""
+    if identifier in ("USAGE-08-A02", "USAGE-18-A03", "USAGE-19-A02"):
+        if not quota_isolation(identifier, evidence):
+            raise ProbeError(f"{identifier} does not prove quota isolation for observed usage",
+                             "FAIL", cleanup_status="FAIL")
     if identifier == "USAGE-11-A03":
         # Only an explicit null proves the lookup returned None. Zero is an
         # actual quota value, and missing evidence is not a rejection.
@@ -80,6 +117,24 @@ def evaluate_native_assertion(case, identifier: str, evidence: dict) -> None:
             and all(type(evidence.get(key)) is int and evidence[key] == 0 for key in ("sets_reporting", "objects", "bytes"))
         ):
             raise ProbeError("USAGE-11 prefix usage did not isolate the recreated bucket", "FAIL", cleanup_status="FAIL")
+    if identifier == "USAGE-11-A05":
+        # The fixture certifies four objects and 400 bytes before observing the
+        # 5,000-byte hot bucket on two sets. Only the admin view may add it.
+        expected = {"sets": 2, "incomplete_sources": 1, "complete_sources": 2,
+                    "observed_bytes": 5000, "display_bytes": 5400, "quota_bytes": 400}
+        if (evidence.get("incarnation_changed") is not True or evidence.get("observed") is not True
+                or any(type(evidence.get(k)) is not int or evidence[k] != v for k, v in expected.items())):
+            raise ProbeError("USAGE-11 missing full-source projection or quota isolation", "FAIL", cleanup_status="FAIL")
+        for scenario in ("missing_set", "stale_identity", "recreated"):
+            snapshot = evidence.get(scenario)
+            if not (
+                isinstance(snapshot, dict)
+                and type(snapshot.get("objects")) is int and snapshot["objects"] == 4
+                and type(snapshot.get("bytes")) is int and snapshot["bytes"] == 400
+                and all(snapshot.get(k) is True for k in ("timestamp_preserved", "converged", "complete", "certified"))
+                and snapshot.get("hot_visible") is False and snapshot.get("partial_visible") is False
+            ):
+                raise ProbeError(f"USAGE-11 changed certified baseline for {scenario}", "FAIL", cleanup_status="FAIL")
     if case.design_id == "USAGE-24" and identifier == "USAGE-24-A01":
         hard_failures = evidence.get("hard_failures")
         if (

@@ -107,10 +107,11 @@ The [seed archive](../testdata/scanner-usage/paged-checkpoint-1.0.7.tgz) was wri
 
 ## Same-name bucket recreation (USAGE-11)
 
-Keep the public S3 recreation check (A01) and the existing carry, overlay, certificate and ACK check (A02). Add two separate entries to the same candidate's `cases.USAGE-11.tests` native manifest. Each test uses its own temporary disks and emits its assertion and cleanup milestones. No fault is injected into the configured endpoint.
+Keep the public S3 recreation check (A01) and the existing carry, overlay, certificate and ACK check (A02). Add separate entries for A03 through A05 to the same candidate's `cases.USAGE-11.tests` native manifest. Each test uses its own temporary disks and emits its assertion and cleanup milestones. No fault is injected into the configured endpoint.
 
 - Bind `USAGE-11-A03` to `data_usage::tests::persisted_bucket_usage_rejects_stale_bucket_incarnation` in `rustfs-ecstore`. The matching snapshot must yield positive bytes. Both the stale snapshot and the lookup after corrupting the sidecar with the matching identity cached must yield explicit JSON null. An independent disk lookup must fail.
 - Bind `USAGE-11-A04` to `prefix_usage::tests::bucket_prefix_usage_reads_live_disk_incarnation_and_fails_closed` in `rustfs-scanner`. After deletion and recreation, the UUID must change and an identity-less set cache must contribute zero sets, objects and bytes. Require positive controls for the previous incarnation and for a live legacy bucket without a sidecar.
+- Bind `USAGE-11-A05` to `data_usage::tests::companion_projection::post_baseline_observation_only_companion_retains_certified_buckets_and_full_source_observations` in `rustfs-ecstore`. Missing one of two set sources, a stale identity on cold load, or bucket recreation on a cache hit must preserve the complete, converged four-object, 400-byte certificate and its timestamp. A valid observation from both sets adds 5,000 bytes to the admin view while quota remains at 400 bytes.
 
 Run `--cases USAGE-11` with the candidate and native manifests. A single PR build may expose just one of these hooks. Preserve partial evidence and leave missing coverage unsupported. Never combine binaries built from different source revisions into a single candidate report.
 
@@ -212,7 +213,7 @@ The public-probe column identifies executable probes in this repository. USAGE-0
 | USAGE-08 | Unique absent bucket and eventual exactness | Cold cluster, no LKG, legacy primary/quota isolation |
 | USAGE-09 | Carried/observed metadata sampling | Multi-round timestamps, source mixing and certificate provenance |
 | USAGE-10 | None | Crash before/after EOF CAS and successor fencing |
-| USAGE-11 | Same-name owned bucket recreation and exact successor | Old-incarnation carry/overlay/ACK rejection, stamped quota and prefix cache isolation |
+| USAGE-11 | Same-name owned bucket recreation and exact successor | Old-incarnation carry/overlay/ACK rejection, stamped quota, prefix cache isolation and multi-set admin observations |
 | USAGE-12 | None | Watch gaps, install race, expiry, restart, overflow and ABA |
 | USAGE-13 | None | Lease/CAS/companion failure and budget/terminal/drain races |
 | USAGE-14 | None | Lost/reordered/duplicate ACK and post-walk mutation |
@@ -317,3 +318,90 @@ now enforces these additional boundaries:
 Pure inventory checks live in `scripts/validation_ilm/oracles.py` and are
 covered by `test_validation_ilm.py`. The live harness writes each inventory
 and timing observation as evidence under the selected case directory.
+
+## First complete observation under continuous writes (rustfs/rustfs#10810)
+
+The existing freshness probe starts with a measured bucket. This standalone regression starts with **no certificate**, then adds new keys until at least two complete publications have left the same bucket pending. It compares the authenticated snapshot routes the scanner and Console use. The browser check covers rendering separately.
+
+The new candidate contract is additive. Each eligible AccountInfo bucket row includes `observed_usage` with `objects`, `size` in bytes and `completed_at` in Unix milliseconds, projected from the verified `datausageinfo?view=snapshot` observation. The wire clock there is a Rust SystemTime, converted to milliseconds here. Preserve `initial_scan` and `scan_progress` for diagnostics. The estimate cannot populate measured counters, obtain a certificate, clear dirty work or enter measured totals. Console should show measured usage first, then a clearly labelled estimate, then initial progress. RustFS 1.1.0 is expected to **fail** these candidate checks.
+
+### Offline and single-drive checks
+
+From the repository root, run the offline contract and S3 tests. They need no server, credentials or third-party dependencies. The validation catalog workflow discovers both modules.
+
+```bash
+python3 -B -m unittest -v test_validation_hot_bucket test_validation_hot_bucket_s3
+```
+
+For live checks install the SDK in a test environment, set `RUSTFS_BIN` to an executable binary, and choose a new results directory per run.
+
+```bash
+python3 -m pip install 'boto3>=1.36,<2'
+python3 -B -m scripts.validation_scanner_usage.hot_bucket smoke \
+  --binary "$RUSTFS_BIN" --require-reset --results "$RUN_DIR/hot-smoke"
+```
+
+The isolated loopback fixture seeds 2,048 keys and a one-object control with scanning off. It reopens the same disposable volume with scanning enabled, a six-hour cycle ceiling and a 400 IOPS scanner cap. It issues a new key approximately every 0.5 s. The fixture uses one folder per 1,024 seed keys and appends in the last existing folder. A lower `--iops` can increase overlap. The initial delay, IOPS cap and volume lifecycle apply only to the local binary.
+
+A passing run needs a measured cold control, two different completed cycles in one epoch, newer completion times and intervening acknowledged appends. The runner brackets AccountInfo with two DataUsageInfo reads to discard pairs straddling a publication. It checks count and byte bounds, excludes observations from totals, stops writes, paginates the entire S3 inventory and verifies the exact quiet measurement on both routes. `--require-reset` additionally requires a later partial progress sample smaller than a retained observation. Without it, API coverage alone cannot establish that the displayed counter would have dropped.
+
+### Paired regression controls
+
+Use the **same** smoke probe against a trusted 1.1.0 baseline and a local candidate. Both paths must point to executable binaries. This runs three isolated trials, each with a new directory and fresh credentials. No cloud services are needed.
+
+```bash
+python3 -B -m scripts.validation_scanner_usage.hot_bucket_controls \
+  --baseline "$OLD_RUSTFS_BIN" --candidate "$RUSTFS_BIN" \
+  --results "$RUN_DIR/controls"
+```
+
+The command succeeds only on a specific baseline failure, a candidate pass and a failure when the candidate response loses `observed_usage` at the next smaller partial sample. The third trial changes only the in-memory AccountInfo response after the original HTTP exchange has been logged. Inspect `controls.json` for the mutation count, binary hashes and accepted phases. In each phase inspect `result.json` for the effective sample. A timeout, missing reset, missing quiet certificate or incomplete cleanup cannot stand in for detecting the bug. The command exits early on an unexpected result. An ordinary unmodified smoke run still returns failure on the old server.
+
+For the display selector, use Node.js 22.13+ and two trusted local Console checkouts. This invokes their real usage helpers on identical rows. It checks the old partial fallback, the corrected result, measured totals and the effect of removing the estimate only on reset. A newer complete estimate can legitimately decrease after deletion, including to zero.
+
+```bash
+node scripts/validation_scanner_usage/check_display_controls.mjs \
+  "$OLD_CONSOLE/lib/account-bucket-usage.js" "$CONSOLE/lib/account-bucket-usage.js"
+```
+
+| Invariant | Evidence here | Negative control |
+| --- | --- | --- |
+| INV-01 | Two distinct completed cycles under new writes | Repeated publication or no intervening append |
+| INV-02 | Verified complete traversal before first certification | Remove the observation while pending |
+| INV-03 | Retained estimate through a smaller live sample | Drop it on that refresh only |
+| INV-04 | Same observation and time on both Admin routes | Alter count, bytes or completion time independently |
+| INV-05 | Real display helper and Playwright rendering in Console CI | Restore the partial fallback on reset |
+| INV-06 | Measured rows and totals exclude the estimate | Promote an estimate or double count its bytes |
+| INV-07 | Post-write S3 pagination and exact quiet measurement | Stale hot, control or account value |
+| INV-08 | Covered separately by DST, Jepsen and s3chaos | A restart between seeding and scanning here does not establish fault recovery |
+
+For quota isolation the native runner also validates the ECStore evidence in `USAGE-08-A02`, `USAGE-18-A03` and `USAGE-19-A02`. It requires a companion without a primary to leave the quota baseline empty, repeated Admin and quota reads to remain distinct (250 and 100 bytes in the native fixture), rejected writes of the Admin projection and all nine legacy and durable admission fixtures. A successful test exit and a `PASS` label alone are insufficient. These are separate native tests. The live smoke measures totals and never configures quotas. The single-epoch API check deliberately rejects epoch changes. Use separate recovery workloads for leadership changes and expansion.
+
+### Separate million-object soak
+
+Run this explicitly on a disposable host. It is excluded from ordinary CI. Reserve disk space and inodes for at least one million object directories, metadata files, checkpoints, extra writes and cleanup. The default 1 KiB body is a logical payload size, not a disk estimate. Account for request, storage and runtime cost before launch.
+
+```bash
+python3 -B -m scripts.validation_scanner_usage.hot_bucket soak-million \
+  --binary "$RUSTFS_BIN" --scratch "$EMPTY_VOLUME" --require-reset \
+  --results "$RUN_DIR/hot-million"
+```
+
+The soak seeds exactly 1,000,000 hot keys, appends one new key about every 20 s, polls every 5 s, and caps the local scanner at 800 IOPS. Defaults allow 13.5 hours of writes and 7 hours of quiet reconciliation, plus seed, listing and cleanup time. Supply an outer job deadline and a cleanup reserve. Adjust `--workers`, `--size`, `--live-timeout` and `--quiet-timeout` for a qualified host. The driver holds one future per worker and verifies sorted keys one page at a time.
+
+### Existing isolated deployment
+
+Replace `--binary` and `--scratch` with `--endpoint "$S3_ORIGIN"` for a dedicated lab deployment serving the Admin API at the same origin. Set `RUSTFS_ACCESS_KEY` and `RUSTFS_SECRET_KEY` for that deployment. Configure scanner startup externally so the first sweep begins after seeding, with writes already in flight. The runner never resets or restarts this deployment. An already measured hot bucket blocks coverage. Use a fresh fixture and adjust timing.
+
+Each invocation writes a filtered `samples.jsonl` and `result.json`. Inspect the verdict, distinct cycles, first mismatch, smaller live progress, quiet certificate and cleanup separately. For remote runs, `owned-buckets.json` lists pending create receipts and confirmed buckets. Cleanup is limited to acknowledged buckets and the random test prefix. Investigate interrupted cleanup or unconfirmed creates before reusing a host. Local runs remove the entire private temporary directory after server shutdown.
+
+### Browser check
+
+The [Console E2E workflow](../console-e2e/README.md#console-e2e-in-ci) runs this check by default on Console and scanner usage changes. For local runs, use a Console build with the new field support and enable the case explicitly.
+
+```bash
+cd console-e2e
+RUSTFS_CONSOLE_10810=1 npm test -- tests/specs/bucket-usage-10810.spec.ts
+```
+
+This Playwright case retains real login, intercepts the bucket namespace and snapshot rows, and changes the control row on each refresh. An estimate of 1,000 must win over progress of both 1,100 and 7, remain outside measured totals, and yield to a carried value. Run the live API check too. A browser fixture alone cannot prove that the deployed server produced the estimate.
